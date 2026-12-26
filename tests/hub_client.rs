@@ -19,7 +19,7 @@ use kino_donor::config::Config;
 use kino_donor::hub::http::{Heartbeat, HubClient, HubError};
 use kino_donor::hub::pool::{PoolHandle, Supervisor, SupervisorCtx, TunnelHandler};
 use kino_donor::hub::tunnel::{
-    ConnectError, TlsSetup, connect, connect_with_deadline, connect_with_timeouts,
+    ConnectError, RefusedCommand, TlsSetup, connect, connect_with_deadline, connect_with_timeouts,
     load_ca_certificates,
 };
 use kino_donor::shutdown::Stop;
@@ -636,6 +636,20 @@ fn hub_tunnel_trickling_command_respects_deadline() {
 }
 
 #[test]
+fn hub_tunnel_write_timeout_is_260_seconds() {
+    let (port, _captured) = start_plain_tunnel_server();
+    let cfg = make_http_config("127.0.0.1", port, None);
+    let tls = tls_for(&cfg);
+    let mut tunnel = connect(&cfg, &tls).unwrap();
+    let expected = Some(Duration::from_secs(260));
+    assert_eq!(tunnel.write_timeout().unwrap(), expected);
+    tunnel.read_command(Duration::from_secs(5)).unwrap();
+    assert_eq!(tunnel.write_timeout().unwrap(), expected);
+    tunnel.write_all(b"x").unwrap();
+    assert_eq!(tunnel.write_timeout().unwrap(), expected);
+}
+
+#[test]
 fn hub_tunnel_stalled_transfer_times_out() {
     let cert = make_cert();
     let (port, _captured) = start_tunnel_server(&cert, "127.0.0.1", TunnelResponse::StopReading);
@@ -690,6 +704,26 @@ fn hub_tunnel_read_command_timeout() {
 }
 
 #[test]
+fn hub_tunnel_read_command_never_times_out_early() {
+    let cert = make_cert();
+    let (port, _captured) = start_tunnel_server(
+        &cert,
+        "127.0.0.1",
+        TunnelResponse::Upgrade { glued: Vec::new() },
+    );
+    let cfg = make_config("127.0.0.1", port, Some(cert.ca_file.clone()));
+    let tls = tls_for(&cfg);
+    let mut tunnel = connect(&cfg, &tls).unwrap();
+    let timeout = Duration::from_millis(5);
+    for _ in 0..100 {
+        let started = Instant::now();
+        let error = tunnel.read_command(timeout).unwrap_err();
+        assert!(started.elapsed() >= timeout);
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    }
+}
+
+#[test]
 fn hub_tunnel_oversized_command_line_is_error() {
     let cert = make_cert();
     let mut glued = vec![b'a'; 9_000];
@@ -699,7 +733,9 @@ fn hub_tunnel_oversized_command_line_is_error() {
     let cfg = make_config("127.0.0.1", port, Some(cert.ca_file.clone()));
     let tls = tls_for(&cfg);
     let mut tunnel = connect(&cfg, &tls).unwrap();
-    assert!(tunnel.read_command(Duration::from_secs(5)).is_err());
+    let error = tunnel.read_command(Duration::from_secs(5)).unwrap_err();
+    assert_ne!(error.kind(), std::io::ErrorKind::InvalidData);
+    assert!(error.get_ref().unwrap().is::<RefusedCommand>());
 }
 
 #[test]
