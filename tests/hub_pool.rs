@@ -197,6 +197,72 @@ fn pool_state_idle_end_is_not_a_failure_and_full_pool_has_no_timer() {
     );
 }
 
+#[test]
+fn pool_state_loss_waits_once_then_refills_with_recovery_gaps() {
+    let started = Instant::now();
+    let mut state = PoolState::new(
+        8,
+        Duration::from_millis(100),
+        Duration::from_secs(1),
+        Duration::from_secs(5),
+    );
+    let attempts: Vec<_> = (0..8).map(|_| state.start_connect(started)).collect();
+    for attempt in attempts {
+        assert!(state.connect_succeeded(started, attempt));
+    }
+    let lost_at = started + Duration::from_secs(5);
+    for index in 0..8 {
+        let at = lost_at + Duration::from_millis(index * 100);
+        state.idle_lost(at, if index == 0 { 0.5 } else { 1.0 });
+    }
+    assert_eq!(state.idle(), 0);
+    assert_eq!(state.failures(), 0);
+    assert_eq!(state.wanted(lost_at), 0);
+    let wake = lost_at + Duration::from_millis(1500);
+    assert_eq!(state.next_wake(lost_at), Some(wake));
+    assert_eq!(state.wanted(wake), 1);
+    let replacement = state.try_start_connect(wake).unwrap();
+    assert!(state.connect_succeeded(wake, replacement));
+    assert_eq!(state.idle(), 1);
+    assert_eq!(state.wanted(wake), 7);
+    assert_eq!(state.connect_gap(0.0), Duration::from_millis(100));
+    assert_eq!(state.connect_gap(1.0), Duration::from_millis(500));
+    let refill: Vec<_> = (0..7).map(|_| state.start_connect(wake)).collect();
+    assert_eq!(refill.len(), 7);
+    assert_eq!(state.connecting(), 7);
+}
+
+#[test]
+fn pool_state_auth_pause_includes_random_jitter() {
+    let started = Instant::now();
+    let mut base = PoolState::new(
+        1,
+        Duration::from_millis(100),
+        Duration::from_secs(1),
+        Duration::from_millis(500),
+    );
+    base.auth_rejected_with_jitter(started, 401, 0.0);
+    assert_eq!(base.auth_pause(), Duration::from_millis(500));
+    assert_eq!(
+        base.next_wake(started),
+        Some(started + Duration::from_millis(500))
+    );
+
+    let mut jittered = PoolState::new(
+        1,
+        Duration::from_millis(100),
+        Duration::from_secs(1),
+        Duration::from_millis(500),
+    );
+    jittered.auth_rejected_with_jitter(started, 403, 1.0);
+    assert_eq!(jittered.auth_pause(), Duration::from_millis(600));
+    assert_eq!(
+        jittered.next_wake(started),
+        Some(started + Duration::from_millis(600))
+    );
+    assert_ne!(base.auth_pause(), jittered.auth_pause());
+}
+
 struct TestCert {
     ca_file: PathBuf,
     cert_der: Vec<u8>,
