@@ -357,7 +357,7 @@ fn a_state_folder_that_cannot_be_created_is_named_under_landlock() {
 #[test]
 fn healthcheck_reads_a_blank_tmpdir_as_the_settings_do() {
     let fixture = Fixture::new();
-    fixture.write_status(unix_now(), None);
+    fixture.write_status(unix_now(), Default::default());
     let healthy = fixture.output(&["healthcheck"], &[]);
     assert!(healthy.status.success(), "{healthy:?}");
     for blank in ["", " "] {
