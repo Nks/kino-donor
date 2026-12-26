@@ -5,20 +5,30 @@ use std::process::ExitCode;
 fn main() -> ExitCode {
     let mut args = std::env::args_os();
     let _ = args.next();
-    let command = args.next();
-    match command.as_deref().and_then(|arg| arg.to_str()) {
-        Some("sandbox-exec") => {
-            kino_donor::media::sandbox::exec_main(&args.collect::<Vec<_>>())
-        }
-        Some("run") | None => kino_donor::run::run(),
-        Some("healthcheck") => kino_donor::run::healthcheck(),
-        Some("version") => {
+    let Some(command) = args.next() else {
+        return kino_donor::run::run();
+    };
+    let rest = args.collect::<Vec<_>>();
+    let Some(command) = command.to_str() else {
+        return kino_donor::cli::usage_error();
+    };
+    match command {
+        "sandbox-exec" => kino_donor::media::sandbox::exec_main(&rest),
+        "run" if rest.is_empty() => kino_donor::run::run(),
+        "check-config" if rest.is_empty() => kino_donor::cli::check_config(),
+        "healthcheck" if rest.is_empty() => kino_donor::run::healthcheck(),
+        "scan" if rest.is_empty() => kino_donor::cli::scan(),
+        "pause" if rest.is_empty() => kino_donor::cli::pause(),
+        "resume" if rest.is_empty() => kino_donor::cli::resume(),
+        "stats" => match rest.as_slice() {
+            [] => kino_donor::cli::stats(false),
+            [option] if option.to_str() == Some("--json") => kino_donor::cli::stats(true),
+            _ => kino_donor::cli::usage_error(),
+        },
+        "version" if rest.is_empty() => {
             println!("{}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
-        _ => {
-            eprintln!("usage: kino-donor run|healthcheck|version|sandbox-exec");
-            ExitCode::from(2)
-        }
+        _ => kino_donor::cli::usage_error(),
     }
 }

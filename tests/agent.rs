@@ -627,7 +627,7 @@ fn active_hours_block_tunnels_and_heartbeats_but_healthcheck_stays_zero() {
     assert!(
         wait_until(
             || std::fs::read_to_string(dirs.scratch.join("status.json"))
-                .is_ok_and(|status| status.contains("OutsideHours")),
+                .is_ok_and(|status| status.contains("\"outside_hours\"")),
             Duration::from_secs(10)
         ),
         "outside-hours status was not written"
@@ -648,6 +648,164 @@ fn active_hours_block_tunnels_and_heartbeats_but_healthcheck_stays_zero() {
     );
     let (status, _, _) = stop_agent(&mut child);
     assert!(status.success(), "agent exit status was {status}");
+}
+
+#[test]
+fn scan_command_lists_exactly_what_the_hub_receives() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let cert = make_cert();
+    let hub = AgentHub::start(&cert);
+    let dirs = AgentDirs::new();
+    let video = |path: &str, size: usize| {
+        let path = dirs.movies.parent().unwrap().join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::File::create(path)
+            .unwrap()
+            .set_len(size as u64)
+            .unwrap();
+    };
+    for path in [
+        "tv/Show/S01E01.mkv",
+        "tv/Show/Extras/cut.mkv",
+        "movies/new\nline.mkv",
+        "movies/back\\slash.mkv",
+        "movies/locked.mkv",
+        "movies/.hidden.mkv",
+        "movies/.private/film.mkv",
+        "movies/Film/film-sample.mkv",
+        "movies/Private/film.mkv",
+        "movies/Kids/open.mkv",
+        "movies/Kids/secret.mkv",
+        "movies/Whole/film.mkv",
+        "movies/Film/poster.jpg",
+        "outside.mkv",
+    ] {
+        video(path, FILE_SIZE);
+    }
+    video("movies/small.mkv", 1_048_575);
+    std::fs::write(dirs.movies.join("Kids/.kinoignore"), "secret*\n").unwrap();
+    std::fs::write(dirs.movies.join("Whole/.kinoignore"), "").unwrap();
+    std::fs::set_permissions(
+        dirs.movies.join("locked.mkv"),
+        std::fs::Permissions::from_mode(0o000),
+    )
+    .unwrap();
+    for (target, link) in [
+        ("movie.mkv", "link.mkv"),
+        ("Private/film.mkv", "link-private.mkv"),
+        ("Kids/secret.mkv", "link-secret.mkv"),
+        ("../outside.mkv", "link-outside.mkv"),
+        ("missing.mkv", "link-broken.mkv"),
+        ("Kids", "link-folder"),
+    ] {
+        symlink(target, dirs.movies.join(link)).unwrap();
+    }
+    symlink(
+        dirs.movies.join("movie.mkv"),
+        dirs.movies.join("link-absolute.mkv"),
+    )
+    .unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_kino-donor"))
+        .arg("scan")
+        .env_clear()
+        .env("MOVIES_DIR", &dirs.movies)
+        .env("TV_DIR", &dirs.tv)
+        .env("STATE_DIR", &dirs.state)
+        .env("EXCLUDE_DIRS", "Private")
+        .output()
+        .unwrap();
+    assert_eq!(std::fs::read_dir(&dirs.state).unwrap().count(), 0);
+    let mut child = spawn_agent(&dirs, &hub, &cert, &[("EXCLUDE_DIRS", "Private")]);
+    assert!(
+        wait_until(|| hub.catalog_seen(), Duration::from_secs(25)),
+        "catalog was not sent to the hub"
+    );
+    let body: serde_json::Value = serde_json::from_slice(&hub.heartbeat_body().unwrap()).unwrap();
+    let (status, _, _) = stop_agent(&mut child);
+    assert!(status.success(), "agent exit status was {status}");
+
+    let mut received = body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| {
+            format!(
+                "publish\t{}\t{}\t{}",
+                item["kind"].as_str().unwrap(),
+                item["size"],
+                item["rel_path"].as_str().unwrap().replace('\n', "\\n")
+            )
+        })
+        .collect::<Vec<_>>();
+    received.sort();
+    let printed = String::from_utf8(output.stdout).unwrap();
+    let mut listed = printed
+        .lines()
+        .filter(|line| line.starts_with("publish\t"))
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    listed.sort();
+    assert_eq!(listed, received);
+    assert_eq!(
+        listed,
+        [
+            "movies\t1048592\tKids/open.mkv",
+            "movies\t1048592\tlink.mkv",
+            "movies\t1048592\tmovie.mkv",
+            "movies\t1048592\tnew\\nline.mkv",
+            "tv\t1048592\tShow/S01E01.mkv",
+        ]
+        .map(|line| format!("publish\t{line}"))
+    );
+    let link = "link is broken, absolute or leaves the library";
+    for (kind, reason, path) in [
+        (
+            "tv",
+            "hidden, sample, extras or system name",
+            "Show/Extras/",
+        ),
+        (
+            "movies",
+            "hidden, sample, extras or system name",
+            ".hidden.mkv",
+        ),
+        (
+            "movies",
+            "hidden, sample, extras or system name",
+            ".private/",
+        ),
+        (
+            "movies",
+            "hidden, sample, extras or system name",
+            "Film/film-sample.mkv",
+        ),
+        ("movies", "EXCLUDE_DIRS", "Private/"),
+        ("movies", ".kinoignore", "Kids/secret.mkv"),
+        ("movies", ".kinoignore", "Whole/"),
+        ("movies", "smaller than 1 MiB", "small.mkv"),
+        ("movies", "not a video file", "Film/poster.jpg"),
+        ("movies", "cannot be opened", "locked.mkv"),
+        ("movies", "cannot be opened", "back\\slash.mkv"),
+        ("movies", "link to an excluded file", "link-private.mkv"),
+        ("movies", "link to an excluded file", "link-secret.mkv"),
+        ("movies", "link to a folder", "link-folder"),
+        ("movies", link, "link-outside.mkv"),
+        ("movies", link, "link-broken.mkv"),
+        ("movies", link, "link-absolute.mkv"),
+    ] {
+        let line = format!("exclude\t{kind}\t{reason}\t{path}");
+        assert!(
+            printed.lines().any(|printed| printed == line),
+            "{line}: {printed}"
+        );
+    }
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "unreadable files were not reported"
+    );
 }
 
 #[test]
@@ -699,6 +857,11 @@ fn access_log_is_independent_and_controls_path_output() {
         }),
         "access log lacked transfer details: {access:?}"
     );
+    for line in &access {
+        let (time, rest) = line.split_once(' ').unwrap();
+        assert!(time.parse::<jiff::Timestamp>().is_ok(), "no time: {line}");
+        assert!(rest.starts_with("[donor] INFO access kind="), "{line}");
+    }
 
     let quiet_hub = AgentHub::start(&cert);
     let quiet_dirs = AgentDirs::new();
@@ -818,7 +981,7 @@ fn daily_limit_cuts_transfer_and_survives_restart() {
     assert!(
         wait_until(
             || std::fs::read_to_string(dirs.scratch.join("status.json"))
-                .is_ok_and(|status| status.contains("DailyQuota")),
+                .is_ok_and(|status| status.contains("\"daily_quota\"")),
             Duration::from_secs(10)
         ),
         "restart did not restore the daily limit"

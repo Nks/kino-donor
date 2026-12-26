@@ -20,12 +20,13 @@ use kino_donor::heartbeat::{
 };
 use kino_donor::hub::http::{Heartbeat, HeartbeatReply, HubError};
 use kino_donor::shutdown::Stop;
+use kino_donor::usage::PauseReason;
 
 type SendClosure =
     dyn Fn(&Heartbeat, Option<&Publish>) -> Result<HeartbeatReply, HubError> + Send + Sync;
 type RttClosure = dyn Fn() -> Result<f64, HubError> + Send + Sync;
 type PublishClosure = dyn Fn() -> Option<Publish> + Send + Sync;
-type BlockedClosure = dyn Fn() -> Option<String> + Send + Sync;
+type BlockedClosure = dyn Fn() -> Option<PauseReason> + Send + Sync;
 type TickClosure = dyn Fn() + Send + Sync;
 type StreamsClosure = dyn Fn() -> usize + Send + Sync;
 type CountsClosure = dyn Fn() -> (usize, usize) + Send + Sync;
@@ -271,7 +272,7 @@ fn heartbeat_run_blocked_ticks_and_resumes() {
         let blocked = Arc::clone(&blocked);
         harness.usage_blocked = Box::new(move || {
             if blocked.load(Ordering::SeqCst) {
-                Some("owner".to_owned())
+                Some(PauseReason::Owner)
             } else {
                 None
             }
@@ -588,7 +589,7 @@ fn heartbeat_run_stop_interrupts_wait_within_one_second() {
     settings.usage_tick_interval = Duration::from_secs(60);
     settings.status_interval = Duration::from_secs(60);
     let mut harness = Harness::new(settings);
-    harness.usage_blocked = Box::new(|| Some("owner".to_owned()));
+    harness.usage_blocked = Box::new(|| Some(PauseReason::Owner));
     let stop = harness.stop.clone();
     let watcher = thread::spawn(move || {
         thread::sleep(Duration::from_millis(50));
@@ -618,7 +619,7 @@ fn heartbeat_housekeeping_continues_while_send_hangs() {
         let blocked = Arc::clone(&blocked);
         harness.usage_blocked = Box::new(move || {
             if blocked.load(Ordering::SeqCst) {
-                Some("owner".to_owned())
+                Some(PauseReason::Owner)
             } else {
                 None
             }

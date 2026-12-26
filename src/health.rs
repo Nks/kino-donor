@@ -5,10 +5,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
+use crate::usage::PauseReason;
+
 pub const STATUS_FILE: &str = "status.json";
 
 const MAX_STATUS_BYTES: usize = 64 * 1024;
-const STALE_AFTER_SEC: u64 = 120;
+pub const STALE_AFTER_SEC: u64 = 120;
 const STARTUP_GRACE_SEC: u64 = 120;
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -19,7 +21,7 @@ pub struct Status {
     pub active_since: u64,
     pub last_heartbeat_ok: Option<u64>,
     pub interval_sec: u64,
-    pub blocked: Option<String>,
+    pub blocked: Option<PauseReason>,
     pub active_streams: u64,
     pub observed_mbps: f64,
     pub movies: u64,
