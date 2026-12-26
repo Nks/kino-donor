@@ -7,12 +7,14 @@
     clippy::unimplemented
 )]
 
-use std::fs;
+use std::fs::{self, OpenOptions};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use kino_donor::catalog::ids::merge::{ProviderIndex, ProviderIndexEntry, merge, path_suffix_keys};
-use kino_donor::catalog::ids::nfo::{for_video, parse_guid_ids, parse_provider_urls_only};
+use kino_donor::catalog::ids::nfo::{
+    clear_cache, for_video, parse, parse_guid_ids, parse_provider_urls_only,
+};
 use kino_donor::fsroot::MediaRoot;
 use kino_donor::types::{Kind, ProviderIds};
 use serde_json::{Map, Value};
@@ -260,4 +262,59 @@ fn tv_nfo_candidates_are_merged() {
     let actual = for_video(&root, "show/season/episode.mkv");
     assert_eq!(actual.imdb.as_deref(), Some("tt1234567"));
     assert_eq!(actual.tmdb.as_deref(), Some("123"));
+}
+
+#[test]
+fn narrative_tags_are_stripped_left_to_right() {
+    let nested = "<outline> http://imdb.com/title/tt1234567 <plot> </outline> </plot>";
+    assert!(parse(nested).imdb.is_none());
+    let outside = "<plot>ignored</plot> http://imdb.com/title/tt1234567";
+    assert_eq!(parse(outside).imdb.as_deref(), Some("tt1234567"));
+}
+
+#[test]
+fn nfo_cache_uses_file_state_and_can_be_cleared() {
+    clear_cache();
+    let temp = tempfile::tempdir().unwrap();
+    let root_path = temp.path().join("root");
+    let show_path = root_path.join("show");
+    fs::create_dir_all(&show_path).unwrap();
+    fs::write(show_path.join("episode.mkv"), b"video").unwrap();
+    let nfo_path = show_path.join("tvshow.nfo");
+    fs::write(&nfo_path, b"<imdbid>tt1234567</imdbid>").unwrap();
+    let root = MediaRoot::open(Kind::Tv, &root_path).unwrap();
+    let first = for_video(&root, "show/episode.mkv");
+    assert_eq!(first.imdb.as_deref(), Some("tt1234567"));
+    let modified = fs::metadata(&nfo_path).unwrap().modified().unwrap();
+    fs::write(&nfo_path, b"<imdbid>tt7654321</imdbid>").unwrap();
+    let file = OpenOptions::new().write(true).open(&nfo_path).unwrap();
+    file.set_modified(modified).unwrap();
+    drop(file);
+    let cached = for_video(&root, "show/episode.mkv");
+    assert_eq!(cached.imdb.as_deref(), Some("tt1234567"));
+    clear_cache();
+    let refreshed = for_video(&root, "show/episode.mkv");
+    assert_eq!(refreshed.imdb.as_deref(), Some("tt7654321"));
+    clear_cache();
+}
+
+#[test]
+fn nfo_limit_applies_to_metadata_and_read() {
+    let temp = tempfile::tempdir().unwrap();
+    let root_path = temp.path().join("root");
+    fs::create_dir(&root_path).unwrap();
+    fs::write(root_path.join("movie.mkv"), b"video").unwrap();
+    let nfo_path = root_path.join("movie.nfo");
+    let mut bytes = b"<imdbid>tt1234567</imdbid>".to_vec();
+    bytes.resize(256 * 1024, b' ');
+    fs::write(&nfo_path, bytes).unwrap();
+    let root = MediaRoot::open(Kind::Movies, &root_path).unwrap();
+    assert_eq!(
+        for_video(&root, "movie.mkv").imdb.as_deref(),
+        Some("tt1234567")
+    );
+    let mut bytes = b"<imdbid>tt1234567</imdbid>".to_vec();
+    bytes.resize(256 * 1024 + 1, b' ');
+    fs::write(&nfo_path, bytes).unwrap();
+    assert!(for_video(&root, "movie.mkv").is_empty());
 }

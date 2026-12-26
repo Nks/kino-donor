@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::path::{Component, Path};
 
 use crate::types::ProviderIds;
 
@@ -66,6 +67,28 @@ impl ProviderIndex {
             }
         }
         None
+    }
+
+    pub fn lookup_in_root(
+        &self,
+        root: &Path,
+        relative: &str,
+        size: u64,
+    ) -> Option<ProviderIds> {
+        let relative = Path::new(relative);
+        if relative.as_os_str().is_empty()
+            || relative.is_absolute()
+            || relative.components().any(|component| {
+                matches!(
+                    component,
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                )
+            })
+        {
+            return None;
+        }
+        let path = root.join(relative);
+        self.lookup(path.to_str()?, size)
     }
 
     pub fn path_entries(&self) -> impl Iterator<Item = (&str, &ProviderIndexEntry)> + '_ {

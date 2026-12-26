@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::Path;
+use std::time::Duration;
 
 use super::database::{self, IntegerValue, TextValue};
 use super::merge::ProviderIndex;
@@ -13,7 +14,11 @@ const MEDIA_PARTS_WITH_SIZE: &str = "SELECT mp.file, COALESCE(mp.size, 0), mi.me
 const MEDIA_PARTS_WITHOUT_SIZE: &str = "SELECT mp.file, mi.metadata_item_id FROM media_parts mp JOIN media_items mi ON mi.id = mp.media_item_id WHERE mp.file IS NOT NULL";
 
 pub fn load(path: &Path) -> Option<ProviderIndex> {
-    let connection = database::open_database(path)?;
+    load_with_timeout(path, database::LOAD_TIMEOUT)
+}
+
+pub fn load_with_timeout(path: &Path, timeout: Duration) -> Option<ProviderIndex> {
+    let connection = database::open_database(path, timeout)?;
     let mut index = ProviderIndex::new();
     let mut item_guids: HashMap<i64, ProviderIds> = HashMap::new();
     let mut parent_map: HashMap<i64, i64> = HashMap::new();
@@ -25,7 +30,8 @@ pub fn load(path: &Path) -> Option<ProviderIndex> {
         loop {
             let row = match rows.next() {
                 Ok(Some(row)) => row,
-                Ok(None) | Err(_) => break,
+                Ok(None) => break,
+                Err(_) => return None,
             };
             let id = match database::integer(row, 0) {
                 IntegerValue::Value(value) => value,
@@ -62,7 +68,8 @@ pub fn load(path: &Path) -> Option<ProviderIndex> {
             loop {
                 let row = match rows.next() {
                     Ok(Some(row)) => row,
-                    Ok(None) | Err(_) => break,
+                    Ok(None) => break,
+                    Err(_) => return None,
                 };
                 let id = match database::integer(row, 0) {
                     IntegerValue::Value(value) => value,
@@ -82,13 +89,16 @@ pub fn load(path: &Path) -> Option<ProviderIndex> {
     }
 
     let mut loaded_with_size = false;
+    let mut loaded_parts = false;
     if let Ok(mut statement) = connection.prepare(MEDIA_PARTS_WITH_SIZE) {
         if let Ok(mut rows) = statement.query([]) {
             loaded_with_size = true;
+            loaded_parts = true;
             loop {
                 let row = match rows.next() {
                     Ok(Some(row)) => row,
-                    Ok(None) | Err(_) => break,
+                    Ok(None) => break,
+                    Err(_) => return None,
                 };
                 let file = match database::text(row, 0) {
                     TextValue::Value(value) => value,
@@ -118,10 +128,12 @@ pub fn load(path: &Path) -> Option<ProviderIndex> {
     if !loaded_with_size {
         if let Ok(mut statement) = connection.prepare(MEDIA_PARTS_WITHOUT_SIZE) {
             if let Ok(mut rows) = statement.query([]) {
+                loaded_parts = true;
                 loop {
                     let row = match rows.next() {
                         Ok(Some(row)) => row,
-                        Ok(None) | Err(_) => break,
+                        Ok(None) => break,
+                        Err(_) => return None,
                     };
                     let file = match database::text(row, 0) {
                         TextValue::Value(value) => value,
@@ -143,6 +155,9 @@ pub fn load(path: &Path) -> Option<ProviderIndex> {
                 }
             }
         }
+    }
+    if !loaded_parts {
+        return None;
     }
     Some(index)
 }
