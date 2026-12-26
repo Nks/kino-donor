@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use kino_donor::config::LandlockMode;
 use kino_donor::media::sandbox::{
-    ChildError, ChildOutput, ChildSpec, Limits, run, run_with_landlock, set_test_sandbox_exe,
+    ChildError, ChildOutput, ChildSpec, Limits, run_with_landlock, set_test_sandbox_exe,
 };
 
 static SANDBOX_EXE_INIT: Once = Once::new();
@@ -77,15 +77,18 @@ fn run_child(
     limits: Limits,
 ) -> Result<ChildOutput, ChildError> {
     ensure_sandbox_exe();
-    run(ChildSpec {
-        program,
-        args: args.iter().map(OsString::from).collect(),
-        input,
-        out_dir: None,
-        timeout,
-        max_stdout,
-        limits,
-    })
+    run_with_landlock(
+        ChildSpec {
+            program,
+            args: args.iter().map(OsString::from).collect(),
+            input,
+            out_dir: None,
+            timeout,
+            max_stdout,
+            limits,
+        },
+        LandlockMode::Auto,
+    )
 }
 
 fn run_mode(
@@ -757,15 +760,18 @@ fn writes_into_out_dir() {
     let target = out.path().join("out.txt");
     let script = format!("echo hi > {}", target.display());
     ensure_sandbox_exe();
-    let output = run(ChildSpec {
-        program: Path::new("/bin/sh"),
-        args: vec![OsString::from("-c"), OsString::from(script)],
-        input,
-        out_dir: Some(out.path()),
-        timeout: Duration::from_secs(10),
-        max_stdout: 65_536,
-        limits: Limits::default(),
-    })
+    let output = run_with_landlock(
+        ChildSpec {
+            program: Path::new("/bin/sh"),
+            args: vec![OsString::from("-c"), OsString::from(script)],
+            input,
+            out_dir: Some(out.path()),
+            timeout: Duration::from_secs(10),
+            max_stdout: 65_536,
+            limits: Limits::default(),
+        },
+        LandlockMode::Auto,
+    )
     .expect("run");
     assert!(output.status_ok);
     assert_eq!(std::fs::read(out.path().join("out.txt")).unwrap(), b"hi\n");
@@ -987,6 +993,165 @@ fn prlimit_on_self_works_inside_cage() {
 }
 
 #[test]
+fn prlimit_that_sets_a_limit_is_refused_inside_cage() {
+    for target in ["0", "os.getpid()"] {
+        let script = python_attempt(&format!(
+            "    import os, resource\n    limit = resource.getrlimit(resource.RLIMIT_NOFILE)\n    resource.prlimit({target}, resource.RLIMIT_NOFILE, limit)\n    print(\"ALLOWED\")"
+        ));
+        assert_direct_allowed(&script);
+        assert_epperm(&run_python(&script, LandlockMode::Off));
+    }
+}
+
+#[test]
+fn opening_for_writing_is_refused_without_out_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("existing");
+    let literal = path_literal(&path);
+    let created = path_literal(&dir.path().join("created"));
+    for (target, flags) in [
+        (&literal, "os.O_WRONLY"),
+        (&literal, "os.O_RDWR"),
+        (&created, "os.O_RDONLY | os.O_CREAT"),
+        (&literal, "os.O_RDONLY | os.O_TRUNC"),
+    ] {
+        let script = python_attempt(&format!(
+            "    import os\n    os.close(os.open({target}, {flags}))\n    print(\"ALLOWED\")"
+        ));
+        std::fs::write(&path, b"x").unwrap();
+        assert_direct_allowed(&script);
+        let _ = std::fs::remove_file(dir.path().join("created"));
+        std::fs::write(&path, b"x").unwrap();
+        assert_epperm(&run_python(&script, LandlockMode::Off));
+        assert_eq!(std::fs::read(&path).unwrap(), b"x", "{flags}");
+        assert!(!dir.path().join("created").exists(), "{flags}");
+    }
+}
+
+fn raw_syscall(number: i64, arguments: &str) -> String {
+    format!(
+        "import ctypes, mmap, os\nlibc = ctypes.CDLL(None, use_errno=True)\nlibc.syscall.restype = ctypes.c_long\nresult = libc.syscall(ctypes.c_long({number}), {arguments})\nprint(\"OK\" if result >= 0 else ctypes.get_errno(), flush=True)\nos._exit(0)\n"
+    )
+}
+
+fn assert_raw_syscall(number: i64, arguments: &str, direct: &str, caged: &str) {
+    let script = raw_syscall(number, arguments);
+    let output = run_direct(&script);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        direct,
+        "direct {arguments}: {output:?}"
+    );
+    let output = run_python(&script, LandlockMode::Off);
+    assert_eq!(
+        stdout_text(&output).trim(),
+        caged,
+        "caged {arguments}: {output:?}"
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn old_open_call_cannot_write_without_out_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("existing");
+    std::fs::write(&path, b"x").unwrap();
+    let literal = path_literal(&path);
+    for (flags, caged) in [
+        (libc::O_RDONLY, "OK"),
+        (libc::O_WRONLY, "1"),
+        (libc::O_RDWR, "1"),
+        (libc::O_CREAT, "1"),
+        (libc::O_TRUNC, "1"),
+    ] {
+        assert_raw_syscall(
+            libc::SYS_open,
+            &format!("{literal}.encode(), ctypes.c_long({flags}), ctypes.c_long(0o600)"),
+            "OK",
+            caged,
+        );
+    }
+}
+
+#[test]
+fn openat2_is_refused_inside_cage() {
+    assert_raw_syscall(
+        libc::SYS_openat2,
+        "ctypes.c_long(-100), b\"/\", ctypes.byref((ctypes.c_uint64 * 3)()), ctypes.c_long(24)",
+        "OK",
+        "1",
+    );
+}
+
+fn seccomp_filters(status: &[u8]) -> u32 {
+    String::from_utf8_lossy(status)
+        .lines()
+        .find_map(|line| line.strip_prefix("Seccomp_filters:"))
+        .and_then(|count| count.trim().parse().ok())
+        .unwrap()
+}
+
+#[test]
+fn clone3_is_reported_as_missing_inside_cage() {
+    let script = raw_syscall(libc::SYS_clone3, "ctypes.c_long(0), ctypes.c_long(0)");
+    let direct = run_direct(&script);
+    let direct = String::from_utf8_lossy(&direct.stdout).trim().to_owned();
+    assert!(["22", "38"].contains(&direct.as_str()), "direct: {direct}");
+    let caged = run_python(&script, LandlockMode::Off);
+    assert_eq!(stdout_text(&caged).trim(), "38", "{caged:?}");
+
+    let own = seccomp_filters(&std::fs::read("/proc/self/status").unwrap());
+    let (_dir, input) = write_input(b"");
+    let caged = run_mode(
+        Path::new("/bin/cat"),
+        &["/proc/self/status"],
+        input,
+        LandlockMode::Off,
+    )
+    .expect("run");
+    assert_eq!(seccomp_filters(&caged.stdout), own + 2);
+}
+
+#[test]
+fn new_executable_memory_is_refused_inside_cage() {
+    let anonymous = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
+    let read_exec = libc::PROT_READ | libc::PROT_EXEC;
+    let all = read_exec | libc::PROT_WRITE;
+    let file = "os.open(\"/usr/bin/python3\", os.O_RDONLY)";
+    for (protection, flags, descriptor, caged) in [
+        (libc::PROT_READ | libc::PROT_WRITE, anonymous, "-1", "OK"),
+        (read_exec, anonymous, "-1", "1"),
+        (all, anonymous, "-1", "1"),
+        (read_exec, libc::MAP_PRIVATE, file, "OK"),
+        (all, libc::MAP_PRIVATE, file, "1"),
+    ] {
+        assert_raw_syscall(
+            libc::SYS_mmap,
+            &format!(
+                "ctypes.c_long(0), ctypes.c_long(4096), ctypes.c_long({protection}), ctypes.c_long({flags}), ctypes.c_long({descriptor}), ctypes.c_long(0)"
+            ),
+            "OK",
+            caged,
+        );
+    }
+    for (protection, caged) in [(libc::PROT_READ, "OK"), (read_exec, "1")] {
+        assert_raw_syscall(
+            libc::SYS_mprotect,
+            &format!(
+                "ctypes.c_void_p(ctypes.addressof(ctypes.c_char.from_buffer(memory := mmap.mmap(-1, 4096)))), ctypes.c_long(4096), ctypes.c_long({protection})"
+            ),
+            "OK",
+            caged,
+        );
+    }
+}
+
+#[test]
+fn restart_syscall_is_allowed_inside_cage() {
+    assert_raw_syscall(libc::SYS_restart_syscall, "ctypes.c_long(0)", "4", "4");
+}
+
+#[test]
 fn threads_work_inside_cage() {
     let script = python_attempt(
         "    import threading\n    result = []\n    def worker():\n        result.append(1)\n    thread = threading.Thread(target=worker)\n    thread.start()\n    thread.join()\n    print(\"ALLOWED\" if result == [1] else \"BLOCKED\")",
@@ -1110,7 +1275,11 @@ fn ffmpeg_writes_subtitle_formats_inside_cage() {
             &output_path,
         );
         assert!(output.status_ok, "ffmpeg {input:?}: {output:?}");
-        assert!(std::fs::metadata(&output_path).unwrap().len() > 0);
+        let converted = std::fs::read_to_string(&output_path).unwrap();
+        assert!(
+            converted.contains("KD-CAGE"),
+            "{output_path:?}: {converted}"
+        );
     }
     let broken = dir.path().join("broken.bin");
     std::fs::write(&broken, b"not a media file").unwrap();

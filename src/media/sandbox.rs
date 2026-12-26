@@ -59,10 +59,6 @@ pub enum ChildError {
 
 static MEDIA_CHILD_LOCK: Mutex<()> = Mutex::new(());
 
-pub fn run(spec: ChildSpec) -> Result<ChildOutput, ChildError> {
-    run_with_landlock(spec, LandlockMode::Auto)
-}
-
 pub fn run_with_landlock(
     spec: ChildSpec,
     landlock: LandlockMode,
@@ -284,7 +280,7 @@ pub fn exec_main(args: &[OsString]) -> ExitCode {
         eprintln!("{message}");
         return ExitCode::from(1);
     }
-    if let Err(message) = apply_seccomp() {
+    if let Err(message) = apply_seccomp(out_dir.is_some()) {
         eprintln!("{message}");
         return ExitCode::from(1);
     }
@@ -414,13 +410,12 @@ fn apply_landlock(
 }
 
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-fn apply_seccomp() -> Result<(), String> {
+fn apply_seccomp(_may_write: bool) -> Result<(), String> {
     Err("sandbox-exec: seccomp is not supported on this architecture".to_owned())
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-fn apply_seccomp() -> Result<(), String> {
+fn apply_seccomp(may_write: bool) -> Result<(), String> {
     let self_pid = rustix::process::getpid().as_raw_pid();
-    let self_tid = rustix::thread::gettid().as_raw_pid();
-    super::syscalls::apply_seccomp(self_pid, self_tid)
+    super::syscalls::apply_seccomp(self_pid, may_write)
 }
