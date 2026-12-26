@@ -23,24 +23,19 @@ struct NfoCacheKey {
 static NFO_CACHE: LazyLock<Mutex<HashMap<NfoCacheKey, ProviderIds>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-static NARRATIVE_REGEX: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(concat!(
-        r"(?is)(?:",
-        r"<plot\b[^>]*>.*?</plot>|",
-        r"<outline\b[^>]*>.*?</outline>|",
-        r"<tagline\b[^>]*>.*?</tagline>|",
-        r"<review\b[^>]*>.*?</review>|",
-        r"<biography\b[^>]*>.*?</biography>|",
-        r"<credits\b[^>]*>.*?</credits>|",
-        r"<title\b[^>]*>.*?</title>|",
-        r"<originaltitle\b[^>]*>.*?</originaltitle>|",
-        r"<sorttitle\b[^>]*>.*?</sorttitle>|",
-        r"<studio\b[^>]*>.*?</studio>|",
-        r"<tag\b[^>]*>.*?</tag>",
-        r")"
-    ))
-    .ok()
-});
+const NARRATIVE_TAGS: [&str; 11] = [
+    "plot",
+    "outline",
+    "tagline",
+    "review",
+    "biography",
+    "credits",
+    "title",
+    "originaltitle",
+    "sorttitle",
+    "studio",
+    "tag",
+];
 
 macro_rules! regex {
     ($pattern:literal) => {{
@@ -289,10 +284,40 @@ fn valid_numeric(value: &str) -> bool {
 }
 
 fn strip_narrative(text: &str) -> String {
-    let Some(regex) = NARRATIVE_REGEX.as_ref() else {
-        return text.to_owned();
-    };
-    regex.replace_all(text, " ").into_owned()
+    let lowered = text.to_ascii_lowercase();
+    let mut closable = NARRATIVE_TAGS.to_vec();
+    let mut output = String::with_capacity(text.len());
+    let mut copied = 0;
+    let mut position = 0;
+    while let Some((before, rest)) = lowered
+        .get(position..)
+        .and_then(|rest| rest.split_once('<'))
+    {
+        let start = position + before.len();
+        position = start + 1;
+        let Some(tag) = closable.iter().copied().find(|tag| opens(rest, tag)) else {
+            continue;
+        };
+        let Some((attributes, body)) = rest.split_once('>') else {
+            break;
+        };
+        let closing = format!("</{tag}>");
+        let Some((narrative, _)) = body.split_once(closing.as_str()) else {
+            closable.retain(|other| *other != tag);
+            continue;
+        };
+        output.push_str(text.get(copied..start).unwrap_or_default());
+        output.push(' ');
+        position += attributes.len() + 1 + narrative.len() + closing.len();
+        copied = position;
+    }
+    output.push_str(text.get(copied..).unwrap_or_default());
+    output
+}
+
+fn opens(text: &str, tag: &str) -> bool {
+    text.strip_prefix(tag)
+        .is_some_and(|rest| !rest.starts_with(|next: char| next.is_alphanumeric() || next == '_'))
 }
 
 fn overlay_missing(out: &mut ProviderIds, source: ProviderIds) {

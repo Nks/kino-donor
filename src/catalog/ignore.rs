@@ -75,6 +75,7 @@ enum Limit {
     Rules,
     PatternLength,
     Memory,
+    Encoding,
 }
 
 impl fmt::Display for Limit {
@@ -90,6 +91,7 @@ impl fmt::Display for Limit {
                 "all loaded rules need more than {} MiB",
                 MAX_LOADED_BYTES / (1024 * 1024)
             ),
+            Self::Encoding => write!(formatter, "it is not UTF-8 text"),
         }
     }
 }
@@ -259,6 +261,10 @@ fn parse_within_limits(
     scope: &[String],
     total: &'static AtomicUsize,
 ) -> Result<KinoIgnore, Limit> {
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    if bytes.contains(&0) || bytes.starts_with(b"\xFF\xFE") || bytes.starts_with(b"\xFE\xFF") {
+        return Err(Limit::Encoding);
+    }
     if bytes.is_empty() {
         return Ok(KinoIgnore {
             skip_all: true,

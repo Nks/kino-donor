@@ -7,8 +7,7 @@ use super::merge::ProviderIndex;
 use super::nfo::parse_guid_ids;
 use crate::types::ProviderIds;
 
-const METADATA_ITEMS: &str =
-    "SELECT id, metadata_type, parent_id, COALESCE(guid, '') FROM metadata_items";
+const METADATA_ITEMS: &str = "SELECT id, metadata_type, parent_id, COALESCE(guid, '') FROM metadata_items WHERE metadata_type IN (1, 2, 3, 4) OR metadata_type IS NULL";
 const TAGGINGS: &str = "SELECT tg.metadata_item_id, t.tag FROM taggings tg JOIN tags t ON t.id = tg.tag_id WHERE t.tag LIKE 'imdb://%' OR t.tag LIKE 'tmdb://%' OR t.tag LIKE 'tvdb://%'";
 const MEDIA_PARTS_WITH_SIZE: &str = "SELECT mp.file, COALESCE(mp.size, 0), mi.metadata_item_id FROM media_parts mp JOIN media_items mi ON mi.id = mp.media_item_id WHERE mp.file IS NOT NULL";
 const MEDIA_PARTS_WITHOUT_SIZE: &str = "SELECT mp.file, mi.metadata_item_id FROM media_parts mp JOIN media_items mi ON mi.id = mp.media_item_id WHERE mp.file IS NOT NULL";
