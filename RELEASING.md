@@ -12,15 +12,23 @@ The steps here need the owner of the repository. The release workflow does the r
 ## Every release
 
 1. Set the version in `Cargo.toml` and `Cargo.lock`, merge it, and wait until CI is green.
-2. Check the pins that Dependabot does not update: the BuildKit image (`driver-opts`, three times) and the SBOM scanner (`sbom`, two times) in `.github/workflows/release.yml`. Change the version and the digest together. This command prints the digest:
+2. Check the pins that Dependabot does not update. Change the version and the hash together.
 
-   ```sh
-   docker buildx imagetools inspect moby/buildkit:<version>
-   ```
+   - `.github/workflows/release.yml`: the BuildKit image (`driver-opts`, three times) and the SBOM scanner (`sbom`, two times). This command prints the digest:
+
+     ```sh
+     docker buildx imagetools inspect moby/buildkit:<version>
+     ```
+
+   - `.github/workflows/ci.yml`: `CARGO_DENY_VERSION` with `CARGO_DENY_SHA256`.
+   - `Dockerfile`: `FFMPEG_VERSION` with `FFMPEG_SHA256`. Nothing reports a security release of FFmpeg, so look at ffmpeg.org. Check the archive against its PGP signature before you pin the hash.
+   - `Dockerfile`: the musl archive for the licence text, with its checksum.
 
 3. Push the tag `vX.Y.Z`. Wait until its workflow ends before you push the next tag, because GitHub cancels a waiting release when a newer one arrives.
 
-The workflow pushes `X.Y.Z`, signs it, and only then moves `X.Y`, `X` and `latest`. If signing fails, `X.Y.Z` exists without a signature and the other tags stay where they were. Run the failed jobs again.
+The workflow pushes `X.Y.Z`, signs it, and only then moves `X.Y`, `X` and `latest`. If signing fails, `X.Y.Z` exists without a signature and the other tags stay where they were. Use "Re-run failed jobs".
+
+"Re-run failed jobs" is safe. Never use "Re-run all jobs" on a finished release: it builds the image again and puts another digest behind a version that people have already checked and pinned.
 
 ## Once, after the first release
 
