@@ -7,6 +7,7 @@
     clippy::unimplemented
 )]
 
+use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -14,9 +15,12 @@ use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
 
 use kino_donor::catalog::state::Publish;
-use kino_donor::config::{Config, HubUrl, Secret};
+use kino_donor::config::Config;
 use kino_donor::hub::http::{Heartbeat, HubClient, HubError};
-use kino_donor::hub::tunnel::{ConnectError, TlsSetup, connect};
+use kino_donor::hub::tunnel::{
+    ConnectError, TlsSetup, connect, connect_with_deadline, connect_with_timeouts,
+    load_ca_certificates,
+};
 
 const TOKEN: &str = "tok-secret-abc123";
 
@@ -51,55 +55,40 @@ fn make_cert() -> TestCert {
 }
 
 fn make_config(host: &str, port: u16, ca_file: Option<PathBuf>) -> Config {
-    Config {
-        hub: HubUrl {
-            https: true,
-            host: host.to_owned(),
-            port,
-            base: String::new(),
-        },
-        token: Secret::from(TOKEN),
-        allow_insecure_http: false,
-        pledged_mbps: 300.0,
-        rate_limit_enabled: true,
-        pool_size: 8,
-        max_active_transfers: 8,
-        max_sub_extractions: 2,
-        transfer_semaphore_timeout: Duration::from_secs(2),
-        heartbeat_interval: Duration::from_secs(60),
-        rescan_interval: Duration::from_secs(86400),
-        mtime_check_interval: Duration::from_secs(3600),
-        catalog_refresh_interval: Duration::from_secs(86400),
-        paused_catalog_retry: Duration::from_secs(600),
-        probe_cache_flush_every: 25,
-        probe_fail_retry: Duration::from_secs(1800),
-        sub_fail_retry: Duration::from_secs(1800),
-        pool_backoff_base: Duration::from_secs(1),
-        pool_backoff_max: Duration::from_secs(60),
-        auth_revoked_retry: Duration::from_secs(300),
-        movies_dir: PathBuf::from("/media/movies"),
-        tv_dir: PathBuf::from("/media/tv"),
-        exclude_dirs: String::new(),
-        plex_db: None,
-        jellyfin_db: None,
-        probe_cache: None,
-        allowlist_cache: None,
-        log_level: log::LevelFilter::Info,
-        state_dir: PathBuf::from("/state"),
-        tmpdir: PathBuf::from("/tmp"),
-        log_format: "text".to_owned(),
-        ffmpeg_path: PathBuf::from("/usr/local/bin/ffmpeg"),
-        ffprobe_path: PathBuf::from("/usr/local/bin/ffprobe"),
-        probe_timeout: Duration::from_secs(20),
-        sub_min_read_mbytes_per_sec: 30.0,
-        sub_timeout_max: Duration::from_secs(3600),
-        scan_yield_to_streams: true,
-        root_missing_grace: Duration::from_secs(21600),
-        hub_ca_file: ca_file,
-        landlock: "auto".to_owned(),
-        allow_root: false,
-        child_memory_limit_mb: 512,
-    }
+    make_config_with_scheme(host, port, ca_file, true)
+}
+
+fn make_http_config(host: &str, port: u16, ca_file: Option<PathBuf>) -> Config {
+    make_config_with_scheme(host, port, ca_file, false)
+}
+
+fn make_config_with_scheme(host: &str, port: u16, ca_file: Option<PathBuf>, https: bool) -> Config {
+    let scheme = if https { "https" } else { "http" };
+    let hub_url = format!("{scheme}://{host}:{port}");
+    config_from_parts(&hub_url, TOKEN, ca_file, !https)
+}
+
+fn config_from_parts(
+    hub_url: &str,
+    token: &str,
+    ca_file: Option<PathBuf>,
+    allow_insecure_http: bool,
+) -> Config {
+    let ca_file = ca_file.map(|path| path.to_string_lossy().into_owned());
+    let (config, warnings) = Config::from_lookup(&|name| match name {
+        "HUB_URL" => Some(OsString::from(hub_url)),
+        "DONOR_TOKEN" => Some(OsString::from(token)),
+        "ALLOW_INSECURE_HTTP" => Some(OsString::from(if allow_insecure_http {
+            "true"
+        } else {
+            "false"
+        })),
+        "HUB_CA_FILE" => ca_file.clone().map(OsString::from),
+        _ => None,
+    })
+    .unwrap();
+    assert!(warnings.is_empty(), "config warnings: {warnings:?}");
+    config
 }
 
 fn tls_for(cfg: &Config) -> TlsSetup {
@@ -211,6 +200,9 @@ enum TunnelResponse {
     Status(u16),
     Oversized,
     Stall,
+    TrickleHandshake,
+    TrickleCommand,
+    StopReading,
 }
 
 fn start_tunnel_server(
@@ -225,12 +217,24 @@ fn start_tunnel_server(
     let config = server_config(cert);
     std::thread::spawn(move || {
         for stream in listener.incoming() {
-            let Ok(stream) = stream else {
+            let Ok(mut stream) = stream else {
                 continue;
             };
-            if matches!(response, TunnelResponse::Stall) {
+            if matches!(&response, TunnelResponse::TrickleHandshake) {
+                for _ in 0..4 {
+                    if stream.write_all(&[0x16]).is_err() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+                continue;
+            }
+            if matches!(&response, TunnelResponse::Stall) {
                 std::thread::sleep(Duration::from_secs(30));
                 continue;
+            }
+            if matches!(&response, TunnelResponse::StopReading) {
+                let _ = socket2::SockRef::from(&stream).set_recv_buffer_size(4096);
             }
             let mut tls = tls_stream(&config, stream);
             let head = read_head(&mut tls);
@@ -266,7 +270,58 @@ fn start_tunnel_server(
                     oversized.extend_from_slice(b"\r\n\r\n");
                     let _ = tls.write_all(&oversized);
                 }
-                TunnelResponse::Stall => {}
+                TunnelResponse::Stall | TunnelResponse::TrickleHandshake => {}
+                TunnelResponse::TrickleCommand => {
+                    let _ = tls.write_all(
+                        b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: vas3k-donor\r\nConnection: Upgrade\r\n\r\n",
+                    );
+                    let _ = tls.flush();
+                    for _ in 0..20 {
+                        if tls.write_all(b"x").is_err() {
+                            break;
+                        }
+                        let _ = tls.flush();
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                }
+                TunnelResponse::StopReading => {
+                    let _ = tls.write_all(
+                        b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: vas3k-donor\r\nConnection: Upgrade\r\n\r\n",
+                    );
+                    let _ = tls.flush();
+                    std::thread::sleep(Duration::from_secs(30));
+                }
+            }
+        }
+    });
+    (port, captured)
+}
+
+fn start_plain_tunnel_server() -> (u16, CapturedList) {
+    let listener = TcpListener::bind(("127.0.0.1", 0u16)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let captured: CapturedList = Arc::new(Mutex::new(Vec::new()));
+    let captured_inner = Arc::clone(&captured);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else {
+                continue;
+            };
+            let head = read_head(&mut stream);
+            captured_inner.lock().unwrap().push(Captured {
+                head,
+                body: Vec::new(),
+            });
+            let _ = stream.write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: vas3k-donor\r\nConnection: Upgrade\r\n\r\n{\"op\":\"ping\"}\n",
+            );
+            let _ = stream.flush();
+            let mut sink = [0u8; 1024];
+            loop {
+                match stream.read(&mut sink) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
             }
         }
     });
@@ -280,10 +335,19 @@ enum HttpResponse {
     },
     Status(u16),
     Redirect,
+    Transport,
 }
 
 fn start_http_server(cert: &TestCert, response: HttpResponse) -> (u16, CapturedList) {
-    let listener = TcpListener::bind(("127.0.0.1", 0u16)).unwrap();
+    start_http_server_on(cert, "127.0.0.1", response)
+}
+
+fn start_http_server_on(
+    cert: &TestCert,
+    bind: &str,
+    response: HttpResponse,
+) -> (u16, CapturedList) {
+    let listener = TcpListener::bind((bind, 0u16)).unwrap();
     let port = listener.local_addr().unwrap().port();
     let captured: CapturedList = Arc::new(Mutex::new(Vec::new()));
     let captured_inner = Arc::clone(&captured);
@@ -330,6 +394,7 @@ fn start_http_server(cert: &TestCert, response: HttpResponse) -> (u16, CapturedL
                             b"HTTP/1.1 302 Found\r\nLocation: https://example.invalid/\r\nContent-Length: 0\r\n\r\n",
                         );
                     }
+                    HttpResponse::Transport => {}
                 }
             }
             let _ = tls.flush();
@@ -428,6 +493,90 @@ fn hub_tunnel_connect_stall_times_out() {
 }
 
 #[test]
+fn hub_tunnel_trickling_handshake_respects_deadline() {
+    let cert = make_cert();
+    let (port, _captured) =
+        start_tunnel_server(&cert, "127.0.0.1", TunnelResponse::TrickleHandshake);
+    let cfg = make_config("127.0.0.1", port, Some(cert.ca_file.clone()));
+    let tls = tls_for(&cfg);
+    let started = Instant::now();
+    let error =
+        connect_with_deadline(&cfg, &tls, started + Duration::from_millis(400)).unwrap_err();
+    assert_eq!(error, ConnectError::Timeout);
+    assert!(started.elapsed() < Duration::from_secs(3));
+}
+
+#[test]
+fn hub_tunnel_plain_http_uses_socket() {
+    let (port, captured) = start_plain_tunnel_server();
+    let cfg = make_http_config("127.0.0.1", port, None);
+    let tls = tls_for(&cfg);
+    let mut tunnel = connect(&cfg, &tls).unwrap();
+    assert_eq!(
+        tunnel.read_command(Duration::from_secs(5)).unwrap(),
+        b"{\"op\":\"ping\"}".to_vec()
+    );
+    let requests = captured.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(
+        String::from_utf8_lossy(&requests[0].head).contains(TOKEN),
+        "request head contains token"
+    );
+}
+
+#[test]
+fn hub_tunnel_trickling_command_respects_deadline() {
+    let cert = make_cert();
+    let (port, _captured) = start_tunnel_server(&cert, "127.0.0.1", TunnelResponse::TrickleCommand);
+    let cfg = make_config("127.0.0.1", port, Some(cert.ca_file.clone()));
+    let tls = tls_for(&cfg);
+    let mut tunnel = connect(&cfg, &tls).unwrap();
+    let started = Instant::now();
+    let error = tunnel.read_command(Duration::from_millis(500)).unwrap_err();
+    assert!(matches!(
+        error.kind(),
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+    ));
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+fn hub_tunnel_stalled_transfer_times_out() {
+    let cert = make_cert();
+    let (port, _captured) = start_tunnel_server(&cert, "127.0.0.1", TunnelResponse::StopReading);
+    let cfg = make_config("127.0.0.1", port, Some(cert.ca_file.clone()));
+    let tls = tls_for(&cfg);
+    let mut tunnel = connect_with_timeouts(
+        &cfg,
+        &tls,
+        Instant::now() + Duration::from_secs(5),
+        Duration::from_millis(200),
+    )
+    .unwrap();
+    let payload = vec![b'x'; 1024 * 1024];
+    let started = Instant::now();
+    let mut write_error = None;
+    for _ in 0..64 {
+        if let Err(error) = tunnel.write_all(&payload) {
+            write_error = Some(error);
+            break;
+        }
+    }
+    assert!(write_error.is_some());
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn damaged_ca_file_is_rejected() {
+    let cert = make_cert();
+    let pem = std::fs::read_to_string(&cert.ca_file).unwrap();
+    let damaged = pem.replace("-----END CERTIFICATE-----", "");
+    let path = cert.ca_file.with_extension("damaged.pem");
+    std::fs::write(&path, damaged).unwrap();
+    assert!(load_ca_certificates(&path).is_err());
+}
+
+#[test]
 fn hub_tunnel_read_command_timeout() {
     let cert = make_cert();
     let (port, _captured) = start_tunnel_server(
@@ -492,6 +641,44 @@ fn hub_tunnel_untrusted_certificate_is_refused() {
 }
 
 #[test]
+fn hub_http_untrusted_certificate_is_refused() {
+    let server_cert = make_cert();
+    let other_cert = make_cert();
+    let (port, _captured) = start_http_server(
+        &server_cert,
+        HttpResponse::Json {
+            paused: false,
+            hub_url: None,
+        },
+    );
+    let cfg = make_config("127.0.0.1", port, Some(other_cert.ca_file.clone()));
+    let tls = tls_for(&cfg);
+    let client = HubClient::new(&cfg, &tls);
+    let error = client.heartbeat(&Heartbeat::default(), None).unwrap_err();
+    assert!(matches!(error, HubError::Transport(_)));
+    assert!(!format!("{error}").contains(TOKEN));
+}
+
+#[test]
+fn hub_http_wrong_hostname_is_refused() {
+    let cert = make_cert();
+    let (port, _captured) = start_http_server_on(
+        &cert,
+        "0.0.0.0",
+        HttpResponse::Json {
+            paused: false,
+            hub_url: None,
+        },
+    );
+    let cfg = make_config("127.0.0.2", port, Some(cert.ca_file.clone()));
+    let tls = tls_for(&cfg);
+    let client = HubClient::new(&cfg, &tls);
+    let error = client.heartbeat(&Heartbeat::default(), None).unwrap_err();
+    assert!(matches!(error, HubError::Transport(_)));
+    assert!(!format!("{error}").contains(TOKEN));
+}
+
+#[test]
 fn hub_tunnel_closer_shuts_down_socket_from_another_thread() {
     let cert = make_cert();
     let (port, _captured) = start_tunnel_server(
@@ -521,7 +708,7 @@ fn hub_heartbeat_body_matches_publish_file() {
         &cert,
         HttpResponse::Json {
             paused: true,
-            hub_url: Some("https://kino.vas3k.cloud".to_owned()),
+            hub_url: None,
         },
     );
     let cfg = make_config("127.0.0.1", port, Some(cert.ca_file.clone()));
@@ -593,6 +780,36 @@ fn hub_heartbeat_body_matches_publish_file() {
     let parsed: serde_json::Value = serde_json::from_slice(&requests[1].body).unwrap();
     assert!(parsed.get("items").is_none());
     assert_eq!(parsed["scanning"], true);
+}
+
+#[test]
+fn hub_heartbeat_rejects_publish_length_mismatch() {
+    let cert = make_cert();
+    let (port, captured) = start_http_server(
+        &cert,
+        HttpResponse::Json {
+            paused: false,
+            hub_url: None,
+        },
+    );
+    let cfg = make_config("127.0.0.1", port, Some(cert.ca_file.clone()));
+    let tls = tls_for(&cfg);
+    let client = HubClient::new(&cfg, &tls);
+    let temp = tempfile::tempdir().unwrap();
+    let publish_path = temp.path().join("publish.v1.json");
+    let publish_bytes = b"[]".to_vec();
+    std::fs::write(&publish_path, &publish_bytes).unwrap();
+    let publish = Publish {
+        path: publish_path,
+        len: publish_bytes.len() as u64 + 1,
+        sha256: "abc".to_owned(),
+        items: 0,
+    };
+    let error = client
+        .heartbeat(&Heartbeat::default(), Some(&publish))
+        .unwrap_err();
+    assert!(matches!(error, HubError::Transport(_)));
+    assert!(captured.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -701,7 +918,7 @@ fn hub_token_never_appears_in_errors_or_logs() {
         &cert,
         HttpResponse::Json {
             paused: false,
-            hub_url: Some("https://kino.vas3k.cloud".to_owned()),
+            hub_url: Some(TOKEN.to_owned()),
         },
     );
     let cfg = make_config("127.0.0.1", port, Some(cert.ca_file.clone()));
@@ -718,6 +935,17 @@ fn hub_token_never_appears_in_errors_or_logs() {
             None,
         )
         .unwrap();
+
+    let cert = make_cert();
+    let (port, _captured) = start_http_server(&cert, HttpResponse::Transport);
+    let cfg = make_config("127.0.0.1", port, Some(cert.ca_file.clone()));
+    let tls = tls_for(&cfg);
+    let client = HubClient::new(&cfg, &tls);
+    let error = client.heartbeat(&Heartbeat::default(), None).unwrap_err();
+    assert!(matches!(error, HubError::Transport(_)));
+    assert!(!format!("{error:?}").contains(TOKEN));
+    assert!(!format!("{error}").contains(TOKEN));
+
     let logs = CAPTURED_LOGS.lock().unwrap();
     for entry in logs.iter() {
         assert!(!entry.contains(TOKEN), "log entry contains token: {entry}");
