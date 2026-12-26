@@ -1065,7 +1065,10 @@ fn hub_heartbeat_body_matches_publish_file() {
     );
     assert!(!head.contains("transfer-encoding"), "{head}");
     let parsed: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
-    assert_eq!(parsed["agent_version"], "3.0.0-rust");
+    assert_eq!(
+        parsed["agent_version"],
+        concat!(env!("CARGO_PKG_VERSION"), "-rust")
+    );
     assert_eq!(parsed["measured_mbps"], 300.0);
     assert_eq!(parsed["pledged_mbps"], 300.0);
     assert_eq!(parsed["rtt_ms"], 12.3);
