@@ -215,6 +215,26 @@ fn subs_command(path: &str) -> Vec<u8> {
     .unwrap()
 }
 
+struct FailAfterWriter {
+    accepted: usize,
+    fail_after: usize,
+}
+
+impl std::io::Write for FailAfterWriter {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        if self.accepted >= self.fail_after {
+            return Err(std::io::Error::other("injected write failure"));
+        }
+        let count = buffer.len().min(self.fail_after - self.accepted);
+        self.accepted += count;
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 #[test]
 fn reply_vectors_match_handle_line() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vectors/reply.json");
@@ -405,6 +425,45 @@ fn dispatch_kinoignore_filters_sidecars_after_index_load() {
     let mut after = Vec::new();
     handle_line(&app, &mut after, &subs_command("movie.mkv")).unwrap();
     assert!(!String::from_utf8_lossy(&after).contains("\"source\": \"external\""));
+}
+
+#[test]
+fn dispatch_linked_subtitle_folder_checks_the_linked_path() {
+    let temp = tempfile::tempdir().unwrap();
+    let app = single_file_app(&temp, "Movie/movie.mkv", b"abcdef".to_vec(), false, None);
+    let movies = temp.path().join("movies");
+    fs::create_dir_all(movies.join("pool")).unwrap();
+    fs::write(
+        movies.join("pool/secret.srt"),
+        b"1\n00:00:00,000 --> 00:00:01,000\nHello\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink("../pool", movies.join("Movie/Subs")).unwrap();
+
+    let mut before = Vec::new();
+    handle_line(&app, &mut before, &subs_command("Movie/movie.mkv")).unwrap();
+    assert!(String::from_utf8_lossy(&before).contains("\"source\": \"external\""));
+
+    fs::write(movies.join("Movie/.kinoignore"), b"secret.srt\n").unwrap();
+    let mut after = Vec::new();
+    handle_line(&app, &mut after, &subs_command("Movie/movie.mkv")).unwrap();
+    assert!(!String::from_utf8_lossy(&after).contains("\"source\": \"external\""));
+}
+
+#[test]
+fn dispatch_failed_subtitle_send_counts_only_accepted_bytes() {
+    let temp = tempfile::tempdir().unwrap();
+    let app = single_file_app(&temp, "movie.mkv", b"abcdef".to_vec(), false, None);
+    fs::write(temp.path().join("movies/movie.en.srt"), vec![b'x'; 20_000]).unwrap();
+    let before = app.usage.snapshot().day_bytes;
+    let mut writer = FailAfterWriter {
+        accepted: 0,
+        fail_after: 8 * 1024,
+    };
+    let result = handle_line(&app, &mut writer, &subs_command("movie.mkv"));
+    assert!(result.is_err());
+    let expected = u64::try_from(writer.accepted).unwrap();
+    assert_eq!(app.usage.snapshot().day_bytes - before, expected);
 }
 
 #[test]

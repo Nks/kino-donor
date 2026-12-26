@@ -259,22 +259,31 @@ pub fn extract(
                     && is_subtitle_directory(&entry.name)
                     && !entry.excluded
                 {
-                    candidate_dirs.push((resolved.rel.clone(), None));
+                    let alias = if parent.is_empty() {
+                        entry.name.clone()
+                    } else {
+                        format!("{parent}/{}", entry.name)
+                    };
+                    candidate_dirs.push((resolved.rel.clone(), alias, None));
                 }
             }
         }
         candidate_dirs.insert(
             0,
-            (parent.clone(), Some(parent_entries.unwrap_or_default())),
+            (
+                parent.clone(),
+                parent.clone(),
+                Some(parent_entries.unwrap_or_default()),
+            ),
         );
     }
     let mut listed_dirs = HashSet::new();
-    candidate_dirs.retain(|(dir, _)| listed_dirs.insert(dir.clone()));
-    'dirs: for (dir, cached_entries) in candidate_dirs {
+    candidate_dirs.retain(|(dir, _, _)| listed_dirs.insert(dir.clone()));
+    'dirs: for (dir, alias, cached_entries) in candidate_dirs {
         let mut entries = match cached_entries {
             Some(entries) => entries,
             None => {
-                let Some(entries) = list_entries(ctx, root, &dir) else {
+                let Some(entries) = list_entries_at(ctx, root, &dir, &alias) else {
                     continue;
                 };
                 entries
@@ -460,7 +469,7 @@ pub fn extract(
             ..Default::default()
         },
     };
-    let output = match sandbox::run(spec) {
+    let output = match sandbox::run_with_landlock(spec, ctx.config.landlock) {
         Ok(output) => output,
         Err(error) => {
             let cached = matches!(error, ChildError::Timeout | ChildError::OutputTooLarge);
@@ -619,7 +628,7 @@ fn run_ffprobe(
             ..Default::default()
         },
     };
-    let output = match sandbox::run(spec) {
+    let output = match sandbox::run_with_landlock(spec, ctx.config.landlock) {
         Ok(output) => output,
         Err(error) => {
             let error_name = match error {
@@ -876,6 +885,15 @@ fn resolve_path(root: &MediaRoot, rel: &str) -> Option<ResolvedNode> {
 }
 
 fn list_entries(ctx: &SubsCtx<'_>, root: &MediaRoot, dir: &str) -> Option<Vec<EntryInfo>> {
+    list_entries_at(ctx, root, dir, dir)
+}
+
+fn list_entries_at(
+    ctx: &SubsCtx<'_>,
+    root: &MediaRoot,
+    dir: &str,
+    logical_dir: &str,
+) -> Option<Vec<EntryInfo>> {
     let path = if dir.is_empty() {
         Path::new(".")
     } else {
@@ -890,10 +908,10 @@ fn list_entries(ctx: &SubsCtx<'_>, root: &MediaRoot, dir: &str) -> Option<Vec<En
         let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
-        let rel = if dir.is_empty() {
+        let rel = if logical_dir.is_empty() {
             name.clone()
         } else {
-            format!("{dir}/{name}")
+            format!("{logical_dir}/{name}")
         };
         if name.contains('\\') {
             if is_subtitle_name(&name) || is_subtitle_directory(&name) {
