@@ -653,18 +653,15 @@ fn path_excluded(app: &App, root: &MediaRoot, path: &str, is_dir: bool, size: u6
     let Some(parts) = path_parts(path) else {
         return true;
     };
-    let mut rules = app.rules.clone();
-    for folder in ignore_folders(path, is_dir) {
-        let (mut loaded, _) = read_ignore(root, Path::new(&folder));
-        if loaded.unreadable {
-            return true;
-        }
-        if !folder.is_empty() && loaded.ignore.skip_all {
-            return true;
-        }
-        rules.append(&mut loaded.ignore.rules);
+    if excluded_by_rules(&parts, &app.rules, is_dir, Some(size)) {
+        return true;
     }
-    excluded_by_rules(&parts, &rules, is_dir, Some(size))
+    ignore_folders(path, is_dir).iter().any(|folder| {
+        let (loaded, _) = read_ignore(root, Path::new(folder));
+        loaded.unreadable
+            || (!folder.is_empty() && loaded.ignore.skip_all)
+            || excluded_by_rules(&parts, &loaded.ignore.rules, is_dir, Some(size))
+    })
 }
 
 fn has_extension(path: &str, mode: PathMode) -> bool {
