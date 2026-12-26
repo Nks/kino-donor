@@ -1212,7 +1212,7 @@ fn grace_of_an_empty_mount_point_ends() {
         &state_path,
         ProbeMode::Ok,
         "",
-        Duration::from_millis(500),
+        Duration::from_secs(2),
     );
     assert!(scanner.scan_once().published);
     std::fs::remove_file(movies.join("ep1.mkv")).unwrap();
@@ -1221,7 +1221,7 @@ fn grace_of_an_empty_mount_point_ends() {
     assert_eq!(scanner.scan_once().roots_failed, vec![Kind::Movies]);
     assert_eq!(published_paths(&state_path), vec!["ep1.mkv"]);
     assert!(!scanner.scan_once().published);
-    std::thread::sleep(Duration::from_millis(600));
+    std::thread::sleep(Duration::from_millis(2_100));
     let summary = scanner.scan_once();
     assert!(summary.roots_failed.is_empty());
     assert!(published_paths(&state_path).is_empty());
@@ -1385,8 +1385,14 @@ fn file_dropped_by_a_retry_comes_back_with_its_folder() {
 fn every_pass_tells_whether_it_completed() {
     let (_temp, movies, tv, state_path) = fixture();
     write_sparse(&movies.join("a.mkv"), BROKEN);
-    let (scanner, counters, stop) =
-        build_scanner(&movies, &tv, &state_path, ProbeMode::FailBroken, "");
+    let (scanner, counters, stop) = build_scanner_with_retry_timing(
+        &movies,
+        &tv,
+        &state_path,
+        ProbeMode::FailBroken,
+        "",
+        Duration::from_secs(2),
+    );
     let ended = || std::mem::take(&mut *counters.ended.lock().unwrap());
     set_mode(&state_path, 0o500);
     scanner.scan_once();
@@ -1398,12 +1404,29 @@ fn every_pass_tells_whether_it_completed() {
     assert_eq!(ended(), vec![true]);
     assert_eq!(scanner.retry_failed_probes().found, 0);
     assert!(ended().is_empty());
-    std::thread::sleep(Duration::from_millis(80));
+    std::thread::sleep(Duration::from_millis(2_100));
     assert_eq!(scanner.retry_failed_probes().found, 1);
     assert_eq!(ended(), vec![true]);
     stop.request();
     assert!(scanner.scan_once().aborted);
     assert!(ended().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn unopenable_videos_do_not_keep_a_saved_empty_catalog_unconfirmed() {
+    let (_temp, movies, tv, state_path) = fixture();
+    let (scanner, _counters, _stop) = build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
+    assert!(scanner.scan_once().published);
+    drop(scanner);
+    let locked = movies.join("locked.mkv");
+    write_sparse(&locked, BIG);
+    set_mode(&locked, 0o000);
+    let (restarted, counters, _stop) = build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
+    let summary = restarted.scan_once();
+    set_mode(&locked, 0o600);
+    assert_eq!((summary.found, summary.items), (1, 0));
+    assert_eq!(*counters.ended.lock().unwrap(), vec![true]);
 }
 
 #[test]

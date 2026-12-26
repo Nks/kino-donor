@@ -156,7 +156,7 @@ enum Checked {
 struct CatalogPlan<'a> {
     state: &'a StateDir,
     unwritten: Vec<u64>,
-    writer: Option<CatalogWriter>,
+    writer: std::io::Result<CatalogWriter>,
     changed: bool,
     items: usize,
 }
@@ -166,7 +166,7 @@ impl<'a> CatalogPlan<'a> {
         Self {
             state,
             unwritten: Vec::new(),
-            writer: None,
+            writer: Err(std::io::Error::other("nothing written")),
             changed: false,
             items: 0,
         }
@@ -192,7 +192,7 @@ impl<'a> CatalogPlan<'a> {
             return;
         }
         self.changed = true;
-        self.writer = self.state.writer().ok();
+        self.writer = self.state.writer();
         for offset in std::mem::take(&mut self.unwritten) {
             self.copy(offset);
         }
@@ -206,10 +206,10 @@ impl<'a> CatalogPlan<'a> {
     }
 
     fn write(&mut self, record: &Record) {
-        if let Some(writer) = self.writer.as_mut()
-            && writer.push(record).is_err()
+        if let Ok(writer) = self.writer.as_mut()
+            && let Err(error) = writer.push(record)
         {
-            self.writer = None;
+            self.writer = Err(error);
         }
     }
 
@@ -218,10 +218,7 @@ impl<'a> CatalogPlan<'a> {
             return Ok(None);
         }
         self.start_writing();
-        let writer = self
-            .writer
-            .ok_or_else(|| std::io::Error::other("catalog writer failed"))?;
-        let (index, _) = writer.finish()?;
+        let (index, _) = self.writer?.finish()?;
         Ok(Some(index))
     }
 }
@@ -509,7 +506,8 @@ impl Scanner {
         }
         pass.summary.changed_meanwhile = !completed && self.dirs_changed(&dirs);
         let unsaved = lock(&self.state).saved_dirs != dirs;
-        if unsaved && self.ctx.state.save_dirs(&dirs).is_err() {
+        if unsaved && let Err(error) = self.ctx.state.save_dirs(&dirs) {
+            warn!("cannot save the scanned folders: {error}");
             pass.summary.scan_errors += 1;
             self.write_failed.store(true, Ordering::Release);
             return pass.summary;
