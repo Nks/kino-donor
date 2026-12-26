@@ -83,7 +83,6 @@ pub struct ScanSummary {
     pub published: bool,
     pub completed: bool,
     pub changed_meanwhile: bool,
-    pub newly_excluded: bool,
     pub aborted: bool,
 }
 
@@ -177,6 +176,76 @@ enum Checked {
     Record(Record),
 }
 
+struct Library {
+    root: Arc<MediaRoot>,
+    unreadable_dirs: HashSet<String>,
+    kept: bool,
+}
+
+enum LateState {
+    Present,
+    Hidden,
+    Gone,
+}
+
+struct LateCheck<'a> {
+    library: Library,
+    walk: WalkState<'a>,
+    listed_dirs: HashSet<PathBuf>,
+}
+
+impl<'a> LateCheck<'a> {
+    fn new(library: Library, env_rules: &'a [Rule]) -> Self {
+        Self {
+            library,
+            walk: new_walk_state(env_rules),
+            listed_dirs: HashSet::new(),
+        }
+    }
+
+    fn film(&mut self, rel: &str, size: u64) -> LateState {
+        if self.hides(rel, size) {
+            return LateState::Hidden;
+        }
+        if self.library.kept {
+            return LateState::Present;
+        }
+        let path = Path::new(rel);
+        match canonical_relative(&self.library.root, path) {
+            Some(resolved) => {
+                if resolved != path
+                    && resolved
+                        .to_str()
+                        .is_some_and(|resolved| self.hides(resolved, size))
+                {
+                    return LateState::Hidden;
+                }
+                LateState::Present
+            }
+            None => match self.library.root.dir().metadata(path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => LateState::Gone,
+                _ => LateState::Present,
+            },
+        }
+    }
+
+    fn hides(&mut self, rel: &str, size: u64) -> bool {
+        let root = &self.library.root;
+        let unreadable_dirs = &mut self.library.unreadable_dirs;
+        for dir in Path::new(rel).ancestors().skip(1) {
+            if self.listed_dirs.contains(dir) {
+                break;
+            }
+            self.listed_dirs.insert(dir.to_owned());
+            if !can_list(root, dir) {
+                unreadable_dirs.insert(dir.to_string_lossy().into_owned());
+            }
+        }
+        let readable = (!unreadable_dirs.contains("")).then_some(root.as_ref());
+        kept_path_excluded(readable, &mut self.walk, unreadable_dirs, rel, size)
+    }
+}
+
 struct CatalogPlan<'a> {
     state: &'a StateDir,
     unwritten: Vec<u64>,
@@ -237,19 +306,38 @@ impl<'a> CatalogPlan<'a> {
         }
     }
 
-    fn any(&self, previous: &Index, mut test: impl FnMut(Kind, &str, u64) -> bool) -> bool {
+    fn visit(&self, previous: &Index, mut visit: impl FnMut(Kind, &str, u64)) {
         if self.changed {
-            return self.writer.as_ref().is_ok_and(|writer| {
-                writer
-                    .index()
-                    .iter()
-                    .any(|((kind, rel), entry)| test(*kind, rel, entry.size))
-            });
+            if let Ok(writer) = self.writer.as_ref() {
+                for ((kind, rel), entry) in writer.index().iter() {
+                    visit(*kind, rel, entry.size);
+                }
+            }
+            return;
         }
         let planned: HashSet<u64> = self.unwritten.iter().copied().collect();
-        previous.iter().any(|((kind, rel), entry)| {
-            planned.contains(&entry.offset) && test(*kind, rel, entry.size)
-        })
+        for ((kind, rel), entry) in previous.iter() {
+            if planned.contains(&entry.offset) {
+                visit(*kind, rel, entry.size);
+            }
+        }
+    }
+
+    fn leave_out(&mut self, previous: &Index, films: &HashSet<(Kind, String)>) {
+        if self.changed {
+            let nothing = Err(std::io::Error::other("nothing written"));
+            self.writer = std::mem::replace(&mut self.writer, nothing)
+                .and_then(|writer| writer.without(films));
+            self.items = self.items.saturating_sub(films.len());
+        } else {
+            let offsets: HashSet<u64> = films
+                .iter()
+                .filter_map(|(kind, rel)| previous.get(*kind, rel))
+                .map(|entry| entry.offset)
+                .collect();
+            self.unwritten.retain(|offset| !offsets.contains(offset));
+            self.items = self.unwritten.len();
+        }
     }
 
     fn finish(mut self, previous_len: usize, had_catalog: bool) -> std::io::Result<Option<Index>> {
@@ -398,13 +486,7 @@ impl Scanner {
             };
         }
         let started = Instant::now();
-        let summary = loop {
-            let summary = self.run_pass(|pass| self.scan_library(pass));
-            if !summary.newly_excluded {
-                break summary;
-            }
-            info!("Exclusion rules changed during the scan; scanning again");
-        };
+        let summary = self.run_pass(|pass| self.scan_library(pass));
         if summary.completed {
             if summary.excluded_dirs > 0 {
                 info!(
@@ -452,6 +534,7 @@ impl Scanner {
         let mut dirs: HashMap<String, i64> = HashMap::new();
         let mut plan = CatalogPlan::new(&self.ctx.state);
         let mut any_root = false;
+        let mut libraries = Vec::new();
 
         for kind in Kind::ALL {
             let root = self.ctx.roots.get(kind);
@@ -470,6 +553,13 @@ impl Scanner {
                 }
             }
             let mut files = walked.files;
+            if let Some(root) = root.as_ref() {
+                libraries.push(Library {
+                    root: Arc::clone(root),
+                    unreadable_dirs: walked.unreadable_dirs.clone(),
+                    kept: files.is_empty(),
+                });
+            }
             let Some(root) = root.as_deref().filter(|_| !files.is_empty()) else {
                 if !read_kinds.contains(&kind) {
                     self.set_aside(&mut pass, &previous_index, kind, &mut first_missing);
@@ -565,12 +655,19 @@ impl Scanner {
             return pass.summary;
         }
         let changed = self.dirs_changed(&dirs);
-        if changed && self.hides_planned(&plan, &previous_index, &env_rules) {
-            pass.summary.newly_excluded = true;
-            return pass.summary;
+        if changed {
+            self.leave_out_hidden(&mut plan, &previous_index, libraries, &env_rules);
+            if self.ctx.stop.is_set() {
+                pass.summary.aborted = true;
+                return pass.summary;
+            }
         }
         pass.summary.changed_meanwhile = !completed && changed;
-        let unsaved = lock(&self.state).saved_dirs != dirs;
+        let unsaved = {
+            let mut guard = lock(&self.state);
+            guard.first_missing = first_missing;
+            guard.saved_dirs != dirs
+        };
         if unsaved && let Err(error) = self.ctx.state.save_dirs(&dirs) {
             warn!("cannot save the scanned folders: {error}");
             pass.summary.scan_errors += 1;
@@ -579,7 +676,6 @@ impl Scanner {
         }
         self.finish_pass(pass, plan, previous_index.len(), had_catalog, |state| {
             state.saved_dirs = dirs;
-            state.first_missing = first_missing;
             state.read_kinds = read_kinds;
             state.completed = true;
         })
@@ -595,11 +691,7 @@ impl Scanner {
                 ..ScanSummary::default()
             };
         }
-        let summary = self.run_pass(|pass| self.retry_files(pass, started));
-        if summary.newly_excluded {
-            return self.scan_once();
-        }
-        summary
+        self.run_pass(|pass| self.retry_files(pass, started))
     }
 
     fn retry_files(&self, mut pass: Pass, started: Instant) -> ScanSummary {
@@ -667,9 +759,21 @@ impl Scanner {
                 Checked::Record(record) => plan.put(&record),
             }
         }
-        if self.mtime_changed() && self.hides_planned(&plan, &previous_index, &env_rules) {
-            pass.summary.newly_excluded = true;
-            return pass.summary;
+        if self.mtime_changed() {
+            let libraries = Kind::ALL
+                .into_iter()
+                .filter_map(|kind| self.ctx.roots.get(kind))
+                .map(|root| Library {
+                    kept: lock(&self.state).first_missing.contains_key(&root.kind()),
+                    root,
+                    unreadable_dirs: HashSet::new(),
+                })
+                .collect();
+            self.leave_out_hidden(&mut plan, &previous_index, libraries, &env_rules);
+            if self.ctx.stop.is_set() {
+                pass.summary.aborted = true;
+                return pass.summary;
+            }
         }
         self.finish_pass(pass, plan, previous_index.len(), had_catalog, |state| {
             for key in locked_dirs {
@@ -998,18 +1102,42 @@ impl Scanner {
         }
     }
 
-    fn hides_planned(&self, plan: &CatalogPlan<'_>, previous: &Index, env_rules: &[Rule]) -> bool {
-        let mut roots = HashMap::new();
-        for kind in Kind::ALL {
-            if let Some(root) = self.ctx.roots.get(kind) {
-                roots.insert(kind, (root, new_walk_state(env_rules)));
+    fn leave_out_hidden(
+        &self,
+        plan: &mut CatalogPlan<'_>,
+        previous: &Index,
+        libraries: Vec<Library>,
+        env_rules: &[Rule],
+    ) {
+        let mut hidden = HashSet::new();
+        for library in libraries {
+            let mut check = LateCheck::new(library, env_rules);
+            let mut gone = Vec::new();
+            let mut present = false;
+            plan.visit(previous, |kind, rel, size| {
+                if kind != check.library.root.kind() || self.ctx.stop.is_set() {
+                    return;
+                }
+                match check.film(rel, size) {
+                    LateState::Present => present = true,
+                    LateState::Hidden => {
+                        present = true;
+                        hidden.insert((kind, rel.to_owned()));
+                    }
+                    LateState::Gone => gone.push((kind, rel.to_owned())),
+                }
+            });
+            if present {
+                hidden.extend(gone);
             }
         }
-        plan.any(previous, |kind, rel, size| {
-            roots
-                .get_mut(&kind)
-                .is_some_and(|(root, state)| path_excluded(root, state, rel, size))
-        })
+        if !hidden.is_empty() {
+            info!(
+                "Leaving out {} file(s) hidden or removed during the scan",
+                hidden.len()
+            );
+            plan.leave_out(previous, &hidden);
+        }
     }
 
     fn carry_failed(&self, pass: &mut Pass, record: &Record) {
@@ -1151,7 +1279,7 @@ fn visit_dir(
             }
         }
     }
-    let mut loaded = load_ignore(root, state, path);
+    let mut loaded = load_ignore(root, state, path, false);
     if path.as_os_str().is_empty() || !(loaded.unreadable || loaded.ignore.skip_all) {
         state.dirs.push(ScannedDir {
             kind: root.kind(),
@@ -1380,7 +1508,7 @@ fn target_is_excluded(
 ) -> bool {
     let mut check = PathCheck::default();
     let mut excluded = |rules: &[Rule]| check.excludes(resolved_parts, rules, false, Some(size));
-    let root_load = load_ignore(root, state, Path::new(""));
+    let root_load = load_ignore(root, state, Path::new(""), true);
     if root_load.unreadable || excluded(state.env_rules) || excluded(&root_load.ignore.rules) {
         return true;
     }
@@ -1394,7 +1522,7 @@ fn target_is_excluded(
             Component::CurDir => {}
             _ => return true,
         }
-        let loaded = load_ignore(root, state, &ancestor);
+        let loaded = load_ignore(root, state, &ancestor, true);
         if loaded.unreadable || loaded.ignore.skip_all || excluded(&loaded.ignore.rules) {
             return true;
         }
@@ -1402,7 +1530,12 @@ fn target_is_excluded(
     false
 }
 
-fn load_ignore(root: &MediaRoot, state: &mut WalkState<'_>, path: &Path) -> IgnoreLoad {
+fn load_ignore(
+    root: &MediaRoot,
+    state: &mut WalkState<'_>,
+    path: &Path,
+    remember_missing: bool,
+) -> IgnoreLoad {
     let rel = path.to_string_lossy().into_owned();
     if let Some(cached) = state.ignore_cache.get(&rel) {
         return cached.clone();
@@ -1411,10 +1544,10 @@ fn load_ignore(root: &MediaRoot, state: &mut WalkState<'_>, path: &Path) -> Igno
     if loaded.unreadable {
         state.counts.scan_errors += 1;
     }
-    if let Some(scanned) = scanned {
-        state.dirs.push(scanned);
+    if scanned.is_some() || remember_missing {
         state.ignore_cache.insert(rel, loaded.clone());
     }
+    state.dirs.extend(scanned);
     loaded
 }
 
@@ -1659,6 +1792,17 @@ fn new_walk_state(env_rules: &[Rule]) -> WalkState<'_> {
     }
 }
 
+fn can_list(root: &MediaRoot, dir: &Path) -> bool {
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    root.dir()
+        .read_dir(dir)
+        .is_ok_and(|mut entries| entries.next().is_none_or(|entry| entry.is_ok()))
+}
+
 fn kept_path_excluded(
     root: Option<&MediaRoot>,
     state: &mut WalkState<'_>,
@@ -1770,6 +1914,18 @@ mod schedule_tests {
         }
         let took = started.elapsed();
         assert!(took < Duration::from_secs(5), "{took:?}");
+    }
+
+    #[allow(clippy::unwrap_used)]
+    #[test]
+    fn folders_without_a_kinoignore_are_looked_up_once_for_all_films() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = MediaRoot::open(Kind::Tv, temp.path()).unwrap();
+        let mut state = new_walk_state(&[]);
+        for film in ["Show/Season 1/a.mkv", "Show/Season 1/b.mkv"] {
+            assert!(!path_excluded(&root, &mut state, film, MIN_FILE_SIZE));
+        }
+        assert_eq!(state.ignore_cache.len(), 3);
     }
 
     #[test]
