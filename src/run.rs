@@ -411,13 +411,11 @@ impl HeartbeatHandlers {
             (index.count(Kind::Movies), index.count(Kind::Tv))
         });
         let throughput = shared.throughput.clone();
-        let observed_mbps: Arc<ObservedHandler> =
-            Arc::new(move || throughput.observed_mbps());
+        let observed_mbps: Arc<ObservedHandler> = Arc::new(move || throughput.observed_mbps());
         let pool = shared.pool.clone();
         let auth_ok: Arc<TickHandler> = Arc::new(move || pool.auth_ok());
         let pool = shared.pool.clone();
-        let auth_rejected: Arc<RejectedHandler> =
-            Arc::new(move |code| pool.auth_rejected(code));
+        let auth_rejected: Arc<RejectedHandler> = Arc::new(move |code| pool.auth_rejected(code));
         let wake = Arc::clone(&shared.wake);
         let wake_handler: Arc<WakeHandler> = Arc::new(move |duration| wake.wait(duration));
         let tmpdir = shared.tmpdir.clone();
@@ -620,10 +618,7 @@ impl ActiveTunnels {
     }
 
     fn close_all(&self) {
-        let closers = lock(&self.closers)
-            .values()
-            .cloned()
-            .collect::<Vec<_>>();
+        let closers = lock(&self.closers).values().cloned().collect::<Vec<_>>();
         for closer in closers {
             closer.close();
         }

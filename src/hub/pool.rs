@@ -319,15 +319,15 @@ impl PoolState {
         if self.phase == PoolPhase::AuthPaused || self.auth_until.is_some_and(|until| now < until) {
             return Duration::ZERO;
         }
-        if let Some(until) = self.backoff_until {
-            if now < until {
-                return until.saturating_duration_since(now);
-            }
+        if let Some(until) = self.backoff_until
+            && now < until
+        {
+            return until.saturating_duration_since(now);
         }
-        if let Some(set_at) = self.backoff_set_at {
-            if started < set_at {
-                return Duration::ZERO;
-            }
+        if let Some(set_at) = self.backoff_set_at
+            && started < set_at
+        {
+            return Duration::ZERO;
         }
         self.failures = self.failures.saturating_add(1);
         let delay = self.delay(self.failures, factor);

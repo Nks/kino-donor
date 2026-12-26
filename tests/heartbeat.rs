@@ -339,10 +339,9 @@ fn heartbeat_run_blocked_ticks_and_resumes() {
         }
         thread::sleep(Duration::from_millis(120));
         unblock.store(false, Ordering::SeqCst);
-        thread::sleep(Duration::from_millis(300));
+        thread::sleep(Duration::from_millis(1_500));
         stop.request();
     });
-    let started = Instant::now();
     run_loops(&harness);
     watcher.join().unwrap();
     assert_eq!(sends.load(Ordering::SeqCst), 2);
@@ -357,7 +356,24 @@ fn heartbeat_run_blocked_ticks_and_resumes() {
         .unwrap();
     assert!(resumed.active_since > harness.started_at);
     assert!(statuses.len() >= 3);
-    assert!(started.elapsed() < Duration::from_secs(1));
+}
+
+#[test]
+fn blocked_beats_look_again_only_once_a_second() {
+    let mut harness = Harness::new(settings());
+    let checks = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&checks);
+    harness.usage_blocked = Box::new(move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+        vec![PauseReason::Owner]
+    });
+    thread::scope(|scope| {
+        scope.spawn(|| beats(harness.ctx()));
+        thread::sleep(Duration::from_millis(1_200));
+        harness.stop.request();
+    });
+    let checks = checks.load(Ordering::SeqCst);
+    assert!((1..=3).contains(&checks), "{checks}");
 }
 
 #[test]
@@ -839,6 +855,14 @@ fn heartbeat_success_and_every_new_reason_reach_the_status_at_once() {
     let mut harness = Harness::new(settings);
     let heard = Arc::new(AtomicBool::new(false));
     let statuses = Arc::new(Mutex::new(Vec::new()));
+    let first_status = Arc::new(Event::default());
+    {
+        let first_status = Arc::clone(&first_status);
+        harness.send = Box::new(move |_, _| {
+            assert!(first_status.wait(Duration::from_secs(5)));
+            Ok(reply(false))
+        });
+    }
     {
         let heard = Arc::clone(&heard);
         let calls = AtomicUsize::new(0);
@@ -863,6 +887,7 @@ fn heartbeat_success_and_every_new_reason_reach_the_status_at_once() {
                 stop.request();
             }
             statuses.lock().unwrap().push(status.clone());
+            first_status.notify();
         });
     }
     let stop = harness.stop.clone();

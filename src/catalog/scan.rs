@@ -10,18 +10,19 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use cap_std::fs::{MetadataExt, OpenOptions, OpenOptionsExt};
 use log::{info, warn};
 
-use crate::catalog::ignore::{KinoIgnore, Rule, is_excluded, parse_env, parse_kinoignore};
+use crate::catalog::ignore::{
+    KinoIgnore, PathCheck, Rule, is_excluded, parse_env, parse_kinoignore,
+};
 use crate::catalog::index::{Entry, Index, SharedIndex};
 use crate::catalog::state::{CatalogWriter, Journal, JournalMap, Record, StateDir};
 use crate::config::Config;
 use crate::fsroot::{MediaRoot, Roots};
 use crate::shutdown::Stop;
-use crate::types::{Kind, ProbeOutcome, ProviderIds};
+use crate::types::{Kind, ProbeOutcome, ProviderIds, VIDEO_EXTENSIONS};
 
 const MIN_FILE_SIZE: u64 = 1_048_576;
 const MAX_IGNORE_BYTES: u64 = 256 * 1024;
 const MAX_WALK_DEPTH: usize = 64;
-const VIDEO_EXTENSIONS: [&str; 7] = ["mkv", "mp4", "m4v", "avi", "ts", "webm", "mov"];
 const WRITE_RETRY_BASE_SEC: u64 = 60;
 const WRITE_RETRY_MAX_SEC: u64 = 120;
 const MIN_ACTION_WAIT: Duration = Duration::from_secs(1);
@@ -1310,13 +1311,10 @@ fn target_is_excluded(
     resolved_parts: &[&str],
     size: u64,
 ) -> bool {
-    let mut rules: Vec<Rule> = state.env_rules.to_vec();
-    let mut root_load = load_ignore(root, state, Path::new(""));
-    if root_load.unreadable {
-        return true;
-    }
-    rules.append(&mut root_load.ignore.rules);
-    if is_excluded(resolved_parts, &rules, false, Some(size)) {
+    let mut check = PathCheck::default();
+    let mut excluded = |rules: &[Rule]| check.excludes(resolved_parts, rules, false, Some(size));
+    let root_load = load_ignore(root, state, Path::new(""));
+    if root_load.unreadable || excluded(state.env_rules) || excluded(&root_load.ignore.rules) {
         return true;
     }
     let Some(parent) = resolved.parent() else {
@@ -1329,12 +1327,8 @@ fn target_is_excluded(
             Component::CurDir => {}
             _ => return true,
         }
-        let mut loaded = load_ignore(root, state, &ancestor);
-        if loaded.unreadable || loaded.ignore.skip_all {
-            return true;
-        }
-        rules.append(&mut loaded.ignore.rules);
-        if is_excluded(resolved_parts, &rules, false, Some(size)) {
+        let loaded = load_ignore(root, state, &ancestor);
+        if loaded.unreadable || loaded.ignore.skip_all || excluded(&loaded.ignore.rules) {
             return true;
         }
     }
@@ -1407,9 +1401,10 @@ pub(crate) fn read_ignore(root: &MediaRoot, path: &Path) -> (IgnoreLoad, Option<
     let Some(scope) = path_scope(path) else {
         return (unreadable_ignore(&ignore_path), scanned);
     };
+    let ignore = parse_kinoignore(&bytes, &scope);
     let loaded = IgnoreLoad {
-        ignore: parse_kinoignore(&bytes, &scope),
-        unreadable: false,
+        unreadable: ignore.unusable,
+        ignore,
     };
     (loaded, scanned)
 }
@@ -1652,6 +1647,39 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(test)]
+mod exclusion_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    #[test]
+    fn a_costly_rule_is_matched_once_for_a_deep_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = MediaRoot::open(Kind::Movies, temp.path()).unwrap();
+        let rules = parse_env(&vec![format!("*{}b", "a".repeat(20)); 40].join(","));
+        let folders = vec!["a".repeat(40); MAX_WALK_DEPTH - 1].join("/");
+        let path = PathBuf::from(format!("{folders}/film.mkv"));
+        let parts = path_part_refs(&path).unwrap();
+        let fastest = |check: &dyn Fn() -> bool| {
+            (0..3)
+                .map(|_| {
+                    let started = Instant::now();
+                    assert!(!check());
+                    started.elapsed()
+                })
+                .min()
+                .unwrap()
+        };
+        let once = fastest(&|| is_excluded(&parts, &rules, false, Some(MIN_FILE_SIZE)));
+        let whole = fastest(&|| {
+            let mut state = new_walk_state(&rules);
+            target_is_excluded(&root, &mut state, &path, &parts, MIN_FILE_SIZE)
+        });
+        assert!(whole < once * 10, "{whole:?} against {once:?}");
+    }
 }
 
 #[cfg(test)]

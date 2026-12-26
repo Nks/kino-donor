@@ -313,10 +313,8 @@ impl Usage {
             self.refresh(&state, now);
             self.due(&state, instant)
         };
-        if should_write {
-            if let Err(error) = self.write(instant) {
-                log::warn!("could not flush usage counters: {error}");
-            }
+        if should_write && let Err(error) = self.write(instant) {
+            log::warn!("could not flush usage counters: {error}");
         }
     }
 

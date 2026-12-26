@@ -769,6 +769,25 @@ fn output_that_cannot_be_written_ends_with_exit_one() {
 }
 
 #[test]
+fn scan_reports_ignore_files_over_a_limit_as_errors() {
+    for (rules, reason, code) in [
+        ("*\n".to_owned(), ".kinoignore", 0),
+        ("a\n".repeat(1_001), "unusable .kinoignore", 1),
+        ("a".repeat(1_025), "unusable .kinoignore", 1),
+    ] {
+        let fixture = Fixture::new();
+        let folder = fixture.movies.join("Film");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join(".kinoignore"), rules).unwrap();
+        let output = fixture.output(&["scan"], &[]);
+        assert_eq!(output.status.code(), Some(code), "{reason}: {output:?}");
+        let line = format!("exclude\tmovies\t{reason}\tFilm/");
+        let stdout = text(&output.stdout);
+        assert!(stdout.lines().any(|shown| shown == line), "{stdout}");
+    }
+}
+
+#[test]
 fn scan_shows_invisible_characters_in_names() {
     let fixture = Fixture::new();
     fs::write(fixture.movies.join("a\u{202e}b\u{2069}c\u{200b}.txt"), "").unwrap();
