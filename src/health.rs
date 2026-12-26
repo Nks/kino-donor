@@ -12,6 +12,7 @@ pub const STATUS_FILE: &str = "status.json";
 const MAX_STATUS_BYTES: usize = 64 * 1024;
 pub const STALE_AFTER_SEC: u64 = 120;
 const STARTUP_GRACE_SEC: u64 = 120;
+const ACTIVE_SINCE_SLACK_SEC: u64 = 2;
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -21,12 +22,48 @@ pub struct Status {
     pub active_since: u64,
     pub last_heartbeat_ok: Option<u64>,
     pub interval_sec: u64,
-    pub blocked: Option<PauseReason>,
+    pub blocked: Vec<PauseReason>,
     pub active_streams: u64,
     pub observed_mbps: f64,
     pub movies: u64,
     pub tv: u64,
     pub version: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Connection {
+    Connected,
+    Starting,
+    Lost { seconds: u64 },
+}
+
+impl Status {
+    pub fn connection(&self, now: u64) -> Connection {
+        let active = now.saturating_sub(self.active_since);
+        let age = self.heartbeat_age(now);
+        let since_active = |age: u64| {
+            self.active_since > now || age <= active.saturating_add(ACTIVE_SINCE_SLACK_SEC)
+        };
+        if age.is_some_and(|age| self.is_recent(age) && since_active(age)) {
+            Connection::Connected
+        } else if active <= self.interval_sec.saturating_mul(2) {
+            Connection::Starting
+        } else {
+            Connection::Lost {
+                seconds: age.map_or(active, |age| age.min(active)),
+            }
+        }
+    }
+
+    fn heartbeat_age(&self, now: u64) -> Option<u64> {
+        self.last_heartbeat_ok
+            .filter(|at| *at <= now.saturating_add(STALE_AFTER_SEC))
+            .map(|at| now.saturating_sub(at))
+    }
+
+    fn is_recent(&self, heartbeat_age: u64) -> bool {
+        heartbeat_age < self.interval_sec.saturating_mul(3)
+    }
 }
 
 pub fn write(dir: &Path, status: &Status) -> io::Result<()> {
@@ -96,7 +133,7 @@ pub fn verdict(status: &Status, now: u64) -> Result<(), String> {
             now.saturating_sub(status.written_at)
         ));
     }
-    if status.blocked.is_some() {
+    if !status.blocked.is_empty() {
         return Ok(());
     }
     let latest = now.saturating_add(STALE_AFTER_SEC);
@@ -104,12 +141,10 @@ pub fn verdict(status: &Status, now: u64) -> Result<(), String> {
     {
         return Ok(());
     }
-    let last_heartbeat_ok = status.last_heartbeat_ok.filter(|time| *time <= latest);
-    let Some(last_heartbeat_ok) = last_heartbeat_ok else {
+    let Some(heartbeat_age) = status.heartbeat_age(now) else {
         return Err("no successful heartbeat".to_owned());
     };
-    let heartbeat_age = now.saturating_sub(last_heartbeat_ok);
-    if heartbeat_age < status.interval_sec.saturating_mul(3) {
+    if status.is_recent(heartbeat_age) {
         return Ok(());
     }
     Err(format!(

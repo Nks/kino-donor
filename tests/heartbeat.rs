@@ -27,7 +27,7 @@ type SendClosure =
     dyn Fn(&Heartbeat, Option<&Publish>) -> Result<HeartbeatReply, HubError> + Send + Sync;
 type RttClosure = dyn Fn() -> Result<f64, HubError> + Send + Sync;
 type PublishClosure = dyn Fn() -> Option<Publish> + Send + Sync;
-type BlockedClosure = dyn Fn() -> Option<PauseReason> + Send + Sync;
+type BlockedClosure = dyn Fn() -> Vec<PauseReason> + Send + Sync;
 type TickClosure = dyn Fn() + Send + Sync;
 type StreamsClosure = dyn Fn() -> usize + Send + Sync;
 type CountsClosure = dyn Fn() -> (usize, usize) + Send + Sync;
@@ -63,7 +63,7 @@ impl Harness {
             send: Box::new(|_, _| Ok(reply(false))),
             rtt: Box::new(|| Ok(20.0)),
             publish: Box::new(|| None),
-            usage_blocked: Box::new(|| None),
+            usage_blocked: Box::new(Vec::new),
             usage_tick: Box::new(|| {}),
             active_streams: Box::new(|| 0),
             counts: Box::new(|| (0, 0)),
@@ -277,9 +277,9 @@ fn heartbeat_run_blocked_ticks_and_resumes() {
         let blocked = Arc::clone(&blocked);
         harness.usage_blocked = Box::new(move || {
             if blocked.load(Ordering::SeqCst) {
-                Some(PauseReason::Owner)
+                vec![PauseReason::Owner]
             } else {
-                None
+                Vec::new()
             }
         });
     }
@@ -322,7 +322,7 @@ fn heartbeat_run_blocked_ticks_and_resumes() {
         let resumed_status = Arc::clone(&resumed_status);
         let started_at = harness.started_at;
         harness.status_writer = Box::new(move |status| {
-            let resumed = status.blocked.is_none() && status.active_since > started_at;
+            let resumed = status.blocked.is_empty() && status.active_since > started_at;
             statuses.lock().unwrap().push(status.clone());
             if resumed {
                 resumed_status.notify();
@@ -350,10 +350,10 @@ fn heartbeat_run_blocked_ticks_and_resumes() {
     assert!(blocked_ticks.load(Ordering::SeqCst) >= 1);
     assert!(send_blocked.lock().unwrap().iter().all(|value| !value));
     let statuses = statuses.lock().unwrap();
-    assert!(statuses.iter().any(|status| status.blocked.is_some()));
+    assert!(statuses.iter().any(|status| !status.blocked.is_empty()));
     let resumed = statuses
         .iter()
-        .find(|status| status.blocked.is_none() && status.active_since > harness.started_at)
+        .find(|status| status.blocked.is_empty() && status.active_since > harness.started_at)
         .unwrap();
     assert!(resumed.active_since > harness.started_at);
     assert!(statuses.len() >= 3);
@@ -596,7 +596,7 @@ fn heartbeat_run_stop_interrupts_wait_within_one_second() {
     settings.usage_tick_interval = Duration::from_secs(60);
     settings.status_interval = Duration::from_secs(60);
     let mut harness = Harness::new(settings);
-    harness.usage_blocked = Box::new(|| Some(PauseReason::Owner));
+    harness.usage_blocked = Box::new(|| vec![PauseReason::Owner]);
     let stop = harness.stop.clone();
     let watcher = thread::spawn(move || {
         thread::sleep(Duration::from_millis(50));
@@ -626,9 +626,9 @@ fn heartbeat_housekeeping_continues_while_send_hangs() {
         let blocked = Arc::clone(&blocked);
         harness.usage_blocked = Box::new(move || {
             if blocked.load(Ordering::SeqCst) {
-                Some(PauseReason::Owner)
+                vec![PauseReason::Owner]
             } else {
-                None
+                Vec::new()
             }
         });
     }
@@ -647,7 +647,7 @@ fn heartbeat_housekeeping_continues_while_send_hangs() {
         let send_active = Arc::clone(&send_active);
         let saw_blocked_status = Arc::clone(&saw_blocked_status);
         harness.status_writer = Box::new(move |status| {
-            if send_active.load(Ordering::SeqCst) && status.blocked.is_some() {
+            if send_active.load(Ordering::SeqCst) && !status.blocked.is_empty() {
                 saw_blocked_status.store(true, Ordering::SeqCst);
             }
         });
@@ -828,4 +828,59 @@ fn heartbeat_random_fractions_cover_the_range() {
     assert!(values.iter().all(|value| (0.0..1.0).contains(value)));
     assert!(values.iter().any(|value| *value < 0.1));
     assert!(values.iter().any(|value| *value > 0.9));
+}
+
+#[test]
+fn heartbeat_success_and_every_new_reason_reach_the_status_at_once() {
+    let mut settings = settings();
+    settings.heartbeat_interval = Duration::from_secs(60);
+    settings.usage_tick_interval = Duration::from_millis(20);
+    settings.status_interval = Duration::from_secs(60);
+    let mut harness = Harness::new(settings);
+    let heard = Arc::new(AtomicBool::new(false));
+    let statuses = Arc::new(Mutex::new(Vec::new()));
+    {
+        let heard = Arc::clone(&heard);
+        let calls = AtomicUsize::new(0);
+        harness.usage_blocked = Box::new(move || {
+            if !heard.load(Ordering::SeqCst) {
+                return Vec::new();
+            }
+            match calls.fetch_add(1, Ordering::SeqCst) {
+                0..5 => vec![PauseReason::Owner],
+                _ => vec![PauseReason::Owner, PauseReason::StateUnwritable],
+            }
+        });
+    }
+    {
+        let statuses = Arc::clone(&statuses);
+        let stop = harness.stop.clone();
+        harness.status_writer = Box::new(move |status| {
+            if status.last_heartbeat_ok.is_some() {
+                heard.store(true, Ordering::SeqCst);
+            }
+            if status.blocked.len() == 2 {
+                stop.request();
+            }
+            statuses.lock().unwrap().push(status.clone());
+        });
+    }
+    let stop = harness.stop.clone();
+    let finished = Arc::new(Event::default());
+    let watched = Arc::clone(&finished);
+    let watcher = thread::spawn(move || {
+        watched.wait(Duration::from_secs(5));
+        stop.request();
+    });
+    run_loops(&harness);
+    finished.notify();
+    watcher.join().unwrap();
+    let statuses = statuses.lock().unwrap();
+    assert!(statuses[0].last_heartbeat_ok.is_none());
+    let last = statuses.last().unwrap();
+    assert!(last.last_heartbeat_ok.is_some());
+    assert_eq!(
+        last.blocked,
+        [PauseReason::Owner, PauseReason::StateUnwritable]
+    );
 }

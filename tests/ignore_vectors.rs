@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use kino_donor::catalog::fnmatch::fnmatchcase;
 use kino_donor::catalog::ignore::{
-    KinoIgnore, is_excluded, parse_env, parse_exclude_patterns, parse_kinoignore,
+    KinoIgnore, Rule, is_excluded, parse_env, parse_exclude_patterns, parse_kinoignore,
 };
 use kino_donor::catalog::junk::is_junk;
 use kino_donor::catalog::scan::walk;
@@ -523,4 +523,51 @@ fn slow_patterns_are_matched_quickly() {
     assert!(!is_excluded(&[&name, &name], &ignore.rules, false, None));
     println!("matching took {:?}", started.elapsed());
     assert!(started.elapsed() < Duration::from_secs(1));
+}
+
+fn long_path(first: &str) -> Vec<String> {
+    let mut parts = vec!["a".repeat(61); 64];
+    parts[0] = first.to_owned();
+    parts
+}
+
+fn repeated_rules(pattern: &str, scope: &str) -> Vec<Rule> {
+    let line = format!("{pattern}\n");
+    let text = line.repeat((IGNORE_FILE_BYTES / line.len()).min(1_000));
+    let ignore = parse_kinoignore(text.as_bytes(), &[scope.to_owned()]);
+    assert!(!ignore.skip_all);
+    ignore.rules
+}
+
+#[test]
+fn costly_rules_hide_the_path_with_one_warning() {
+    capture_warnings();
+    let set: String = ('\u{4e00}'..).take(330).collect();
+    for (name, pattern) in [
+        ("any-character", format!("/*{}\u{2603}", "?".repeat(1_000))),
+        ("character-set", format!("/*[{set}]")),
+        ("many-stars", format!("/{}b", "*a".repeat(500))),
+        ("reversed-ranges", format!("/*[{}]", "b-a".repeat(330))),
+        ("short-stars", "/*a*a*a*b".to_owned()),
+    ] {
+        let rules = repeated_rules(&pattern, name);
+        let path = long_path(name);
+        let parts: Vec<&str> = path.iter().map(String::as_str).collect();
+        let started = Instant::now();
+        let excluded = is_excluded(&parts, &rules, false, None);
+        println!(
+            "{name}: {} rules, {excluded}, {:?}",
+            rules.len(),
+            started.elapsed()
+        );
+        assert!(started.elapsed() < Duration::from_secs(5), "{name}");
+        let started = Instant::now();
+        assert!(!is_excluded(&[name, "film.mkv"], &rules, false, None));
+        println!("{name}: short path, {:?}", started.elapsed());
+        assert!(is_excluded(&parts, &rules, false, None));
+        let warnings = warnings_about(name);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains(&format!(".kinoignore in /{name} ")));
+        assert!(warnings[0].contains("10000000 matching steps"));
+    }
 }

@@ -251,6 +251,16 @@ impl Config {
             },
         };
         let tmpdir = parser.path_or("TMPDIR", "/tmp")?;
+        for (name, path) in [
+            ("MOVIES_DIR", &movies_dir),
+            ("TV_DIR", &tv_dir),
+            ("STATE_DIR", &state_dir),
+            ("TMPDIR", &tmpdir),
+        ] {
+            if is_file_system_root(path) {
+                return Err(config_error(name, "must not be the root folder /"));
+            }
+        }
         let log_format = parser.log_format()?;
         let ffmpeg_path = parser.path_or("FFMPEG_PATH", "/usr/local/bin/ffmpeg")?;
         if !ffmpeg_path.is_absolute() {
@@ -724,6 +734,11 @@ impl<'a> Parser<'a> {
         }
         Ok(DEFAULT_MBPS)
     }
+}
+
+pub(crate) fn is_file_system_root(path: &Path) -> bool {
+    path.canonicalize()
+        .is_ok_and(|resolved| resolved.parent().is_none())
 }
 
 fn config_error(variable: &str, message: &str) -> ConfigError {
