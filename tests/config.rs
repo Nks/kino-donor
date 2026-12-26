@@ -219,7 +219,18 @@ fn folders_must_not_be_the_root_folder() {
     let temp = tempfile::tempdir().unwrap();
     let link = temp.path().join("link");
     std::os::unix::fs::symlink("/", &link).unwrap();
-    for name in ["MOVIES_DIR", "TV_DIR", "STATE_DIR", "TMPDIR"] {
+    for name in [
+        "MOVIES_DIR",
+        "TV_DIR",
+        "STATE_DIR",
+        "TMPDIR",
+        "PLEX_DB",
+        "JELLYFIN_DB",
+        "PROBE_CACHE",
+        "HUB_CA_FILE",
+        "FFMPEG_PATH",
+        "FFPROBE_PATH",
+    ] {
         for value in ["/", "//", "/tmp/..", link.to_str().unwrap()] {
             let error = parse_with_token(&[(name, value)]).unwrap_err();
             assert_eq!(
@@ -228,12 +239,22 @@ fn folders_must_not_be_the_root_folder() {
             );
             assert_eq!(error.exit_code(), 2);
         }
-        let missing = link.join("kino-missing");
-        assert!(parse_with_token(&[(name, missing.to_str().unwrap())]).is_ok());
         assert!(parse_with_token(&[(name, temp.path().to_str().unwrap())]).is_ok());
+        let in_root = link.join("kino-missing");
+        for value in ["/kino-missing", in_root.to_str().unwrap()] {
+            let parsed = parse_with_token(&[(name, value)]);
+            if ["PLEX_DB", "JELLYFIN_DB", "PROBE_CACHE"].contains(&name) {
+                assert_eq!(
+                    parsed.unwrap_err().to_string(),
+                    format!(
+                        "{name}: must not lie directly in the root folder /; mount the file into a folder of its own"
+                    )
+                );
+            } else {
+                assert!(parsed.is_ok(), "{name}={value}");
+            }
+        }
     }
-    let error = parse_with_token(&[("PROBE_CACHE", "/probe.json")]).unwrap_err();
-    assert_eq!(error.variable, "STATE_DIR");
 }
 
 #[test]

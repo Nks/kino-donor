@@ -13,7 +13,7 @@ use crate::app::App;
 use crate::catalog::ids::{self, merge};
 use crate::catalog::scan::{ScanCtx, ScanSummary, Scanner};
 use crate::catalog::state::StateDir;
-use crate::config::{Config, is_file_system_root, parse_bool};
+use crate::config::{Config, is_file_system_root, parent_path, parse_bool};
 use crate::fsroot::{MediaRoot, Roots};
 use crate::health;
 use crate::heartbeat::{
@@ -574,12 +574,7 @@ fn policy(config: &Config) -> (Policy, Vec<String>) {
         .chain(config.jellyfin_db.iter())
         .chain(config.probe_cache.iter())
     {
-        let folder = parent_path(path);
-        if is_file_system_root(&folder) {
-            push_path(&mut read, path.clone());
-        } else {
-            push_path(&mut read, folder);
-        }
+        push_path(&mut read, parent_path(path));
     }
     push_path(&mut read, PathBuf::from("/etc/resolv.conf"));
     push_path(&mut read, PathBuf::from("/etc/hosts"));
@@ -596,7 +591,7 @@ fn policy(config: &Config) -> (Policy, Vec<String>) {
     if config.hub_ca_file.is_none() && !connect_ports.contains(&443) {
         connect_ports.push(443);
     }
-    let policy = Policy {
+    let mut policy = Policy {
         read,
         execute: vec![
             config.ffmpeg_path.clone(),
@@ -607,6 +602,23 @@ fn policy(config: &Config) -> (Policy, Vec<String>) {
         write_files: vec![PathBuf::from("/proc"), PathBuf::from("/dev/null")],
         connect_ports,
     };
+    for paths in [
+        &mut policy.read,
+        &mut policy.execute,
+        &mut policy.write,
+        &mut policy.write_files,
+    ] {
+        paths.retain(|path| {
+            let is_root = is_file_system_root(path);
+            if is_root {
+                closed.push(format!(
+                    "{} is the root folder / and stays closed",
+                    path.display()
+                ));
+            }
+            !is_root
+        });
+    }
     (policy, closed)
 }
 
@@ -617,13 +629,6 @@ fn media_path(path: &Path) -> Option<PathBuf> {
         parent_path(path)
     };
     (!is_file_system_root(&folder)).then_some(folder)
-}
-
-fn parent_path(path: &Path) -> PathBuf {
-    path.parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| path.to_path_buf())
 }
 
 fn push_path(paths: &mut Vec<PathBuf>, path: PathBuf) {
@@ -775,26 +780,21 @@ mod tests {
         std::os::unix::fs::symlink("/", &link).unwrap();
         let linked = link.join("kino-missing-tv");
         let nested = temp.path().join("missing-movies");
-        let read = |movies: &str, tv: &str, database: &str| {
+        let read = |movies: &str, tv: &str| {
             let (config, _) = Config::from_lookup(&|name| match name {
                 "DONOR_TOKEN" => Some("test-token".into()),
                 "MOVIES_DIR" => Some(movies.into()),
                 "TV_DIR" => Some(tv.into()),
-                "PLEX_DB" => Some(database.into()),
                 _ => None,
             })
             .unwrap();
             let (policy, closed) = policy(&config);
             (policy.read, closed)
         };
-        let (allowed, closed) = read(
-            "/kino-missing-movies",
-            linked.to_str().unwrap(),
-            "/kino-plex.db",
-        );
+        let (allowed, closed) = read("/kino-missing-movies", linked.to_str().unwrap());
         assert_eq!(
             allowed,
-            ["/kino-plex.db", "/etc/resolv.conf", "/etc/hosts"].map(PathBuf::from)
+            ["/etc/resolv.conf", "/etc/hosts"].map(PathBuf::from)
         );
         assert_eq!(closed.len(), 2);
         assert!(closed[0].starts_with("MOVIES_DIR /kino-missing-movies must exist when"));
@@ -806,7 +806,7 @@ mod tests {
         assert_eq!(media_path(Path::new("/")), None);
         assert_eq!(media_path(&link), None);
 
-        let (allowed, closed) = read(nested.to_str().unwrap(), temp.path().to_str().unwrap(), "");
+        let (allowed, closed) = read(nested.to_str().unwrap(), temp.path().to_str().unwrap());
         assert!(closed.is_empty());
         assert_eq!(
             allowed,
@@ -815,6 +815,46 @@ mod tests {
                 PathBuf::from("/etc/resolv.conf"),
                 PathBuf::from("/etc/hosts")
             ]
+        );
+    }
+
+    #[test]
+    fn policy_drops_the_root_folder_from_every_list() {
+        let temp = tempfile::tempdir().unwrap();
+        let link = temp.path().join("link");
+        std::os::unix::fs::symlink("/", &link).unwrap();
+        let (mut config, _) =
+            Config::from_lookup(&|name| (name == "DONOR_TOKEN").then(|| "test-token".into()))
+                .unwrap();
+        config.movies_dir = temp.path().to_path_buf();
+        config.tv_dir = temp.path().to_path_buf();
+        config.plex_db = Some("/plex.db".into());
+        config.jellyfin_db = Some(link.join("jellyfin.db"));
+        config.hub_ca_file = Some("/tmp/..".into());
+        config.ffmpeg_path = "/".into();
+        config.ffprobe_path = link.clone();
+        config.state_dir = "/".into();
+        config.tmpdir = link.clone();
+        let (policy, closed) = policy(&config);
+        assert_eq!(
+            policy.read,
+            [
+                temp.path().to_path_buf(),
+                PathBuf::from("/etc/resolv.conf"),
+                PathBuf::from("/etc/hosts")
+            ]
+        );
+        assert_eq!(policy.execute, [PathBuf::from("/proc/self/exe")]);
+        assert!(policy.write.is_empty());
+        assert_eq!(
+            policy.write_files,
+            ["/proc", "/dev/null"].map(PathBuf::from)
+        );
+        let link = link.to_str().unwrap();
+        assert_eq!(
+            closed,
+            ["/", link, "/tmp/..", "/", link, "/", link]
+                .map(|path| format!("{path} is the root folder / and stays closed"))
         );
     }
 

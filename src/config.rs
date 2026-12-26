@@ -251,16 +251,6 @@ impl Config {
             },
         };
         let tmpdir = parser.path_or("TMPDIR", "/tmp")?;
-        for (name, path) in [
-            ("MOVIES_DIR", &movies_dir),
-            ("TV_DIR", &tv_dir),
-            ("STATE_DIR", &state_dir),
-            ("TMPDIR", &tmpdir),
-        ] {
-            if is_file_system_root(path) {
-                return Err(config_error(name, "must not be the root folder /"));
-            }
-        }
         let log_format = parser.log_format()?;
         let ffmpeg_path = parser.path_or("FFMPEG_PATH", "/usr/local/bin/ffmpeg")?;
         if !ffmpeg_path.is_absolute() {
@@ -276,6 +266,31 @@ impl Config {
         let scan_yield_to_streams = parser.bool("SCAN_YIELD_TO_STREAMS", true)?;
         let root_missing_grace = parser.duration("ROOT_MISSING_GRACE_SEC", 21_600.0, 0.0)?;
         let hub_ca_file = parser.optional_path("HUB_CA_FILE")?;
+        for (name, path, opens_folder) in [
+            ("MOVIES_DIR", Some(&movies_dir), false),
+            ("TV_DIR", Some(&tv_dir), false),
+            ("PLEX_DB", plex_db.as_ref(), true),
+            ("JELLYFIN_DB", jellyfin_db.as_ref(), true),
+            ("PROBE_CACHE", probe_cache.as_ref(), true),
+            ("STATE_DIR", Some(&state_dir), false),
+            ("TMPDIR", Some(&tmpdir), false),
+            ("FFMPEG_PATH", Some(&ffmpeg_path), false),
+            ("FFPROBE_PATH", Some(&ffprobe_path), false),
+            ("HUB_CA_FILE", hub_ca_file.as_ref(), false),
+        ] {
+            let Some(path) = path else {
+                continue;
+            };
+            if is_file_system_root(path) {
+                return Err(config_error(name, "must not be the root folder /"));
+            }
+            if opens_folder && is_file_system_root(&parent_path(path)) {
+                return Err(config_error(
+                    name,
+                    "must not lie directly in the root folder /; mount the file into a folder of its own",
+                ));
+            }
+        }
         let landlock = parser.landlock_mode()?;
         let allow_root = parser.bool("ALLOW_ROOT", false)?;
         let child_memory_limit_mb = parser.u64("CHILD_MEMORY_LIMIT_MB", 512, 64, None)?;
@@ -739,6 +754,13 @@ impl<'a> Parser<'a> {
 pub(crate) fn is_file_system_root(path: &Path) -> bool {
     path.canonicalize()
         .is_ok_and(|resolved| resolved.parent().is_none())
+}
+
+pub(crate) fn parent_path(path: &Path) -> PathBuf {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| path.to_path_buf())
 }
 
 fn config_error(variable: &str, message: &str) -> ConfigError {
