@@ -1,12 +1,14 @@
 use std::fmt;
 use std::fs::File;
 use std::io;
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::MetadataExt as StdMetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use cap_std::fs::{Dir, MetadataExt, OpenOptions, OpenOptionsExt};
+use cap_std::fs::{Dir, Metadata, MetadataExt, OpenOptions, OpenOptionsExt};
+use rustix::fs::{Mode, OFlags};
+use rustix::io::Errno;
 
 use crate::config::Config;
 use crate::types::Kind;
@@ -70,32 +72,85 @@ impl MediaRoot {
         let normalized = normalize_rel(rel).ok_or(FsError::NotAllowed)?;
         let mut options = OpenOptions::new();
         options.read(true);
-        options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+        options.custom_flags(OFlags::NONBLOCK.bits() as i32);
         let file = self
             .dir
             .open_with(&normalized, &options)
             .map_err(map_open_error)?;
-        let metadata = file.metadata().map_err(|_| FsError::Io)?;
-        if !metadata.file_type().is_file() {
+        opened_file(file)
+    }
+
+    pub fn open_checked(&self, rel: &str, id: FileId) -> Result<OpenFile, FsError> {
+        let normalized = normalize_rel(rel).ok_or(FsError::NotAllowed)?;
+        let (folders, name) = normalized
+            .rsplit_once('/')
+            .map_or((None, normalized.as_str()), |(folders, name)| {
+                (Some(folders), name)
+            });
+        let mut folder = None;
+        for part in folders.into_iter().flat_map(|folders| folders.split('/')) {
+            let parent = folder.as_ref().map_or(self.dir.as_fd(), OwnedFd::as_fd);
+            folder = Some(open_no_link(
+                parent,
+                part,
+                OFlags::PATH | OFlags::DIRECTORY,
+            )?);
+        }
+        let parent = folder.as_ref().map_or(self.dir.as_fd(), OwnedFd::as_fd);
+        let file = open_no_link(parent, name, OFlags::RDONLY | OFlags::NONBLOCK)?;
+        let opened = opened_file(cap_std::fs::File::from_std(File::from(file)))?;
+        if opened.id != id {
             return Err(FsError::NotAllowed);
         }
-        let mtime_ns = metadata
-            .mtime()
-            .saturating_mul(1_000_000_000)
-            .saturating_add(metadata.mtime_nsec());
-        let owned = file.as_fd().try_clone_to_owned().map_err(|_| FsError::Io)?;
-        Ok(OpenFile {
-            file: File::from(owned),
-            size: metadata.len(),
-            mtime_ns,
-        })
+        Ok(opened)
     }
+}
+
+fn open_no_link(parent: BorrowedFd<'_>, name: &str, flags: OFlags) -> Result<OwnedFd, FsError> {
+    let flags = flags | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    rustix::fs::openat(parent, name, flags, Mode::empty()).map_err(|error| match error {
+        Errno::LOOP | Errno::NOTDIR => FsError::NotAllowed,
+        _ => map_open_error(error.into()),
+    })
+}
+
+fn opened_file(file: cap_std::fs::File) -> Result<OpenFile, FsError> {
+    let metadata = file.metadata().map_err(|_| FsError::Io)?;
+    if !metadata.file_type().is_file() {
+        return Err(FsError::NotAllowed);
+    }
+    let mtime_ns = metadata
+        .mtime()
+        .saturating_mul(1_000_000_000)
+        .saturating_add(metadata.mtime_nsec());
+    Ok(OpenFile {
+        file: file.into_std(),
+        size: metadata.len(),
+        mtime_ns,
+        id: FileId::of(&metadata),
+    })
 }
 
 pub struct OpenFile {
     pub file: File,
     pub size: u64,
     pub mtime_ns: i64,
+    pub id: FileId,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileId {
+    device: u64,
+    inode: u64,
+}
+
+impl FileId {
+    pub fn of(metadata: &Metadata) -> Self {
+        Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -265,6 +320,24 @@ mod tests {
         let mut contents = Vec::new();
         std::io::Read::read_to_end(&mut opened.file, &mut contents).unwrap();
         assert_eq!(contents, b"x".to_vec());
+    }
+
+    #[test]
+    fn a_checked_file_is_opened_without_following_links() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("film.mkv"), b"film").unwrap();
+        std::fs::write(temp.path().join("other.mkv"), b"other").unwrap();
+        std::os::unix::fs::symlink("film.mkv", temp.path().join("link.mkv")).unwrap();
+        let root = MediaRoot::open(Kind::Movies, temp.path()).unwrap();
+        let id = root.open_file("film.mkv").unwrap().id;
+        assert_eq!(root.open_checked("film.mkv", id).unwrap().size, 4);
+        for (name, expected) in [
+            ("link.mkv", FsError::NotAllowed),
+            ("other.mkv", FsError::NotAllowed),
+            ("missing.mkv", FsError::NotFound),
+        ] {
+            assert_eq!(root.open_checked(name, id).err(), Some(expected), "{name}");
+        }
     }
 
     #[test]

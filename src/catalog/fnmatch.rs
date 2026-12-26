@@ -1,5 +1,3 @@
-use std::collections::BTreeSet;
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Token {
     Literal(char),
@@ -49,49 +47,46 @@ impl Pattern {
         }
     }
 
-    pub fn matches(&self, name: &str) -> bool {
-        let name_chars: Vec<char> = name.chars().collect();
-        let mut states = BTreeSet::new();
-        states.insert(0);
-        let mut states = epsilon_closure(&self.tokens, states);
-        for value in name_chars {
-            let mut next = BTreeSet::new();
-            for index in &states {
-                let Some(token) = self.tokens.get(*index) else {
-                    continue;
-                };
-                match token {
-                    Token::Star => {
-                        next.insert(*index);
-                    }
-                    Token::Never => {}
-                    _ => {
-                        if token_matches(token, value) {
-                            next.insert((*index).saturating_add(1));
-                        }
-                    }
+    pub fn matches_within(&self, name: &[char], steps: &mut u64) -> Option<bool> {
+        let mut token = 0_usize;
+        let mut position = 0_usize;
+        let mut retry = None;
+        while let Some(value) = name.get(position) {
+            let current = self.tokens.get(token);
+            *steps = steps.checked_sub(token_steps(current))?;
+            match current {
+                Some(Token::Star) => {
+                    token = token.saturating_add(1);
+                    retry = Some((token, position));
+                }
+                Some(expected) if token_matches(expected, *value) => {
+                    token = token.saturating_add(1);
+                    position = position.saturating_add(1);
+                }
+                _ => {
+                    let Some((after_star, start)) = retry else {
+                        return Some(false);
+                    };
+                    token = after_star;
+                    position = start.saturating_add(1);
+                    retry = Some((after_star, position));
                 }
             }
-            if next.is_empty() {
-                return false;
-            }
-            states = epsilon_closure(&self.tokens, next);
         }
-        states.contains(&self.tokens.len())
+        let matched = self
+            .tokens
+            .iter()
+            .skip(token)
+            .all(|token| matches!(token, Token::Star));
+        Some(matched)
     }
 }
 
-fn epsilon_closure(tokens: &[Token], mut states: BTreeSet<usize>) -> BTreeSet<usize> {
-    let mut pending: Vec<usize> = states.iter().copied().collect();
-    while let Some(index) = pending.pop() {
-        if matches!(tokens.get(index), Some(Token::Star)) {
-            let next = index.saturating_add(1);
-            if states.insert(next) {
-                pending.push(next);
-            }
-        }
+fn token_steps(token: Option<&Token>) -> u64 {
+    match token {
+        Some(Token::Class(class)) => (class.items.len() as u64).saturating_add(1),
+        _ => 1,
     }
-    states
 }
 
 fn char_at(chars: &[char], index: usize) -> Option<char> {
@@ -141,10 +136,7 @@ fn split_chunks(chars: &[char], start: usize, end: usize) -> Vec<Vec<char>> {
     } else {
         start.saturating_add(1)
     };
-    loop {
-        let Some(hyphen) = find_hyphen(chars, k, end) else {
-            break;
-        };
+    while let Some(hyphen) = find_hyphen(chars, k, end) {
         chunks.push(slice_chars(chars, i, hyphen));
         i = hyphen.saturating_add(1);
         k = hyphen.saturating_add(3);
@@ -321,5 +313,9 @@ fn token_matches(token: &Token, value: char) -> bool {
 }
 
 pub fn fnmatchcase(name: &str, pat: &str) -> bool {
-    Pattern::new(pat).matches(name)
+    let name: Vec<char> = name.chars().collect();
+    let mut steps = u64::MAX;
+    Pattern::new(pat)
+        .matches_within(&name, &mut steps)
+        .unwrap_or(false)
 }

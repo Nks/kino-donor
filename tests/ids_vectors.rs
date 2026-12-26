@@ -7,14 +7,20 @@
     clippy::unimplemented
 )]
 
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::sync::mpsc;
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use kino_donor::catalog::ids::merge::{ProviderIndex, ProviderIndexEntry, merge, path_suffix_keys};
-use kino_donor::catalog::ids::nfo::{for_video, parse_guid_ids, parse_provider_urls_only};
+use kino_donor::catalog::ids::nfo::{
+    clear_cache, for_video, parse, parse_guid_ids, parse_provider_urls_only,
+};
 use kino_donor::fsroot::MediaRoot;
 use kino_donor::types::{Kind, ProviderIds};
+use proptest::prelude::*;
+use regex_lite::Regex;
 use serde_json::{Map, Value};
 
 fn string_field(value: &Value, name: &str) -> Option<String> {
@@ -74,6 +80,25 @@ fn query_size(value: Option<&Value>) -> u64 {
         .and_then(|value| u64::try_from(value).ok())
         .filter(|value| *value > 0)
         .unwrap_or(0)
+}
+
+fn pair_sizes(case: &Value) -> Vec<Option<i64>> {
+    case.pointer("/in/path_ops")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|operation| operation.get("level").and_then(Value::as_str) == Some("pair"))
+        .map(|operation| operation.get("file_size").and_then(Value::as_i64))
+        .collect()
+}
+
+fn size_rule_case_name(case: &Value) -> Option<&'static str> {
+    let pair_sizes = pair_sizes(case);
+    let lookup_size = case.pointer("/in/lookup/file_size").and_then(Value::as_i64);
+    if pair_sizes.iter().any(|size| size.is_none()) && lookup_size.is_none() {
+        return Some("unknown_pair_sizes");
+    }
+    None
 }
 
 fn apply_lookup_operation(index: &mut ProviderIndex, operation: &Value, base_store: bool) {
@@ -166,7 +191,7 @@ fn merge_vectors() {
 #[test]
 fn lookup_vectors() {
     let cases: Value = serde_json::from_str(include_str!("vectors/lookup.json")).unwrap();
-    for (case_index, case) in cases.as_array().unwrap().iter().enumerate() {
+    for case in cases.as_array().unwrap() {
         let mut provider_index = ProviderIndex::new();
         if let Some(operations) = case.pointer("/in/path_ops").and_then(Value::as_array) {
             for operation in operations {
@@ -185,13 +210,8 @@ fn lookup_vectors() {
         let size = query_size(case.pointer("/in/lookup/file_size"));
         let actual_lookup = provider_index.lookup(path, size);
         let mut expected = case.get("out").cloned().unwrap();
-        let case_name = match case_index {
-            7 => "unknown_pair_sizes",
-            24 => "negative_pair_sizes",
-            _ => "lookup_vector",
-        };
-        if matches!(case_index, 7 | 24) {
-            assert!(!expected.get("lookup").unwrap().is_null(), "{case_name}");
+        let case_name = size_rule_case_name(case).unwrap_or("lookup_vector");
+        if matches!(case_name, "unknown_pair_sizes") && !expected.get("lookup").unwrap().is_null() {
             expected
                 .as_object_mut()
                 .unwrap()
@@ -260,4 +280,151 @@ fn tv_nfo_candidates_are_merged() {
     let actual = for_video(&root, "show/season/episode.mkv");
     assert_eq!(actual.imdb.as_deref(), Some("tt1234567"));
     assert_eq!(actual.tmdb.as_deref(), Some("123"));
+}
+
+#[test]
+fn narrative_tags_are_stripped_left_to_right() {
+    let nested = "<outline> http://imdb.com/title/tt1234567 <plot> </outline> </plot>";
+    assert!(parse(nested).imdb.is_none());
+    let outside = "<plot>ignored</plot> http://imdb.com/title/tt1234567";
+    assert_eq!(parse(outside).imdb.as_deref(), Some("tt1234567"));
+}
+
+const NARRATIVE_TAGS: [&str; 11] = [
+    "plot",
+    "outline",
+    "tagline",
+    "review",
+    "biography",
+    "credits",
+    "title",
+    "originaltitle",
+    "sorttitle",
+    "studio",
+    "tag",
+];
+
+fn stripped_by_expression(text: &str) -> String {
+    let pairs = NARRATIVE_TAGS.map(|tag| format!(r"<{tag}\b[^>]*>.*?</{tag}>"));
+    Regex::new(&format!("(?is)(?:{})", pairs.join("|")))
+        .unwrap()
+        .replace_all(text, " ")
+        .into_owned()
+}
+
+fn nfo_piece() -> impl Strategy<Value = String> {
+    let tag = prop::sample::select(NARRATIVE_TAGS.to_vec());
+    let link = "(imdb://tt|tmdb://|tvdb://)[0-9]{7}";
+    prop_oneof![
+        3 => tag.clone().prop_map(|tag| format!("<{tag}>")),
+        3 => tag.clone().prop_map(|tag| format!("</{tag}>")),
+        1 => tag.clone().prop_map(|tag| format!("<{} lang='en'>", tag.to_uppercase())),
+        1 => tag.clone().prop_map(|tag| format!("</{}>", tag.to_uppercase())),
+        1 => tag.prop_map(|tag| format!("<{tag}")),
+        1 => prop::sample::select(vec!["<", ">", "x", "_", "/", " é", "\n", "imdb:", "//tt"])
+            .prop_map(str::to_owned),
+        4 => link.prop_map(|link| format!(" {link} ")),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(2_000))]
+
+    #[test]
+    fn narrative_tags_are_stripped_like_the_expression(
+        pieces in prop::collection::vec(nfo_piece(), 0..16),
+    ) {
+        let text = pieces.concat();
+        prop_assert_eq!(
+            parse(&text),
+            parse_provider_urls_only(&stripped_by_expression(&text))
+        );
+    }
+}
+
+#[test]
+fn a_word_character_after_a_tag_name_starts_another_tag() {
+    for (text, visible) in [
+        ("<plot-a>imdb://tt1234567</plot>", false),
+        ("<plot_a>imdb://tt1234567</plot>", true),
+        ("<plot\u{e9}>imdb://tt1234567</plot>", true),
+    ] {
+        assert_eq!(parse(text).imdb.is_some(), visible, "{text}");
+    }
+}
+
+#[test]
+fn hostile_nfo_text_is_parsed_quickly() {
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        for piece in [
+            "<plot><tag></tag>",
+            "<plot><outline><tag></tag>",
+            "<plot ",
+            "<plot><",
+            "<uniqueid type=\"imdb\" ",
+            "<uniqueid type=\"imdb\">x</uniqueid>",
+            "<id>x</id>",
+            "<id>x</",
+            "<imdbid>x ",
+            "https://thetvdb.com/?id=",
+            "thetvdb.com/x",
+        ] {
+            let text = piece.repeat(256 * 1024 / piece.len());
+            sender.send((piece, parse(&text).is_empty())).unwrap();
+        }
+    });
+    while let Ok((piece, empty)) = match receiver.recv_timeout(Duration::from_secs(10)) {
+        Err(mpsc::RecvTimeoutError::Timeout) => panic!("parsing took more than 10 seconds"),
+        received => received,
+    } {
+        assert!(empty, "{piece}");
+    }
+}
+
+#[test]
+fn nfo_cache_uses_file_state_and_can_be_cleared() {
+    clear_cache();
+    let temp = tempfile::tempdir().unwrap();
+    let root_path = temp.path().join("root");
+    let show_path = root_path.join("show");
+    fs::create_dir_all(&show_path).unwrap();
+    fs::write(show_path.join("episode.mkv"), b"video").unwrap();
+    let nfo_path = show_path.join("tvshow.nfo");
+    fs::write(&nfo_path, b"<imdbid>tt1234567</imdbid>").unwrap();
+    let root = MediaRoot::open(Kind::Tv, &root_path).unwrap();
+    let first = for_video(&root, "show/episode.mkv");
+    assert_eq!(first.imdb.as_deref(), Some("tt1234567"));
+    let modified = fs::metadata(&nfo_path).unwrap().modified().unwrap();
+    fs::write(&nfo_path, b"<imdbid>tt7654321</imdbid>").unwrap();
+    let file = OpenOptions::new().write(true).open(&nfo_path).unwrap();
+    file.set_modified(modified).unwrap();
+    drop(file);
+    let cached = for_video(&root, "show/episode.mkv");
+    assert_eq!(cached.imdb.as_deref(), Some("tt1234567"));
+    clear_cache();
+    let refreshed = for_video(&root, "show/episode.mkv");
+    assert_eq!(refreshed.imdb.as_deref(), Some("tt7654321"));
+    clear_cache();
+}
+
+#[test]
+fn nfo_limit_applies_to_metadata_and_read() {
+    let temp = tempfile::tempdir().unwrap();
+    let root_path = temp.path().join("root");
+    fs::create_dir(&root_path).unwrap();
+    fs::write(root_path.join("movie.mkv"), b"video").unwrap();
+    let nfo_path = root_path.join("movie.nfo");
+    let mut bytes = b"<imdbid>tt1234567</imdbid>".to_vec();
+    bytes.resize(256 * 1024, b' ');
+    fs::write(&nfo_path, bytes).unwrap();
+    let root = MediaRoot::open(Kind::Movies, &root_path).unwrap();
+    assert_eq!(
+        for_video(&root, "movie.mkv").imdb.as_deref(),
+        Some("tt1234567")
+    );
+    let mut bytes = b"<imdbid>tt1234567</imdbid>".to_vec();
+    bytes.resize(256 * 1024 + 1, b' ');
+    fs::write(&nfo_path, bytes).unwrap();
+    assert!(for_video(&root, "movie.mkv").is_empty());
 }

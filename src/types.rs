@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+pub(crate) const VIDEO_EXTENSIONS: [&str; 7] = ["mkv", "mp4", "m4v", "avi", "ts", "webm", "mov"];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
@@ -27,6 +29,13 @@ impl Kind {
 }
 
 pub const ALL: [Kind; 2] = Kind::ALL;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    Accepted,
+    Unavailable,
+    Malformed,
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderIds {
@@ -81,5 +90,5 @@ pub struct SubTrack {
     pub forced: bool,
     pub default: bool,
     pub source: &'static str,
-    pub data_b64: String,
+    pub data: Vec<u8>,
 }

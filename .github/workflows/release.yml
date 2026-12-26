@@ -1,0 +1,281 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  checks:
+    name: Reusable CI checks
+    uses: ./.github/workflows/ci.yml # zizmor: ignore[self-repository] actionlint does not support $/ syntax
+    permissions:
+      contents: read
+
+  prepare:
+    needs: checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      image: ${{ steps.image.outputs.image }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Validate release tag and Cargo version
+        id: version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            printf 'Tag %s is not a numeric vX.Y.Z release tag\n' "$TAG" >&2
+            exit 1
+          fi
+          version="${TAG#v}"
+          cargo_version="$(cargo metadata --no-deps --format-version 1 | jq -r --arg name 'kino-donor' '.packages[] | select(.name == $name) | .version')"
+          if [[ -z "$cargo_version" || "$cargo_version" != "$version" ]]; then
+            printf 'Tag version %s does not match Cargo.toml version %s\n' "$version" "$cargo_version" >&2
+            exit 1
+          fi
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+      - name: Derive registry image name
+        id: image
+        env:
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          repository="$(printf '%s' "$REPOSITORY" | tr '[:upper:]' '[:lower:]')"
+          image="ghcr.io/$repository"
+          printf 'image=%s\n' "$image" >> "$GITHUB_OUTPUT"
+
+  # Native runners build each architecture without QEMU.
+  build_amd64:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          platforms: linux/amd64
+          driver-opts: image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push amd64 image
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          # Push a name-only repository reference by digest; no mutable tag is created.
+          outputs: type=image,name=${{ needs.prepare.outputs.image }},push=true,push-by-digest=true
+          labels: org.opencontainers.image.version=${{ needs.prepare.outputs.version }}
+          # The scanner reads Cargo.lock only when this cataloger is selected.
+          sbom: generator=docker/buildkit-syft-scanner:1.13.0@sha256:a190379321cf51fba8c284a1834555b55e7bf58d577d574db23370461defc430,SELECT_CATALOGERS=+rust-cargo-lock-cataloger
+          provenance: mode=max
+      - name: Check that the SBOM lists the crates
+        env:
+          IMAGE_NAME: ${{ needs.prepare.outputs.image }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          docker buildx imagetools inspect "$IMAGE_NAME@$DIGEST" --format '{{ json .SBOM }}' |
+            jq -e 'any(.. | objects; .name == "rustls")' > /dev/null
+
+  build_arm64:
+    needs: prepare
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          platforms: linux/arm64
+          driver-opts: image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push arm64 image
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/arm64
+          # Push a name-only repository reference by digest; no mutable tag is created.
+          outputs: type=image,name=${{ needs.prepare.outputs.image }},push=true,push-by-digest=true
+          labels: org.opencontainers.image.version=${{ needs.prepare.outputs.version }}
+          # The scanner reads Cargo.lock only when this cataloger is selected.
+          sbom: generator=docker/buildkit-syft-scanner:1.13.0@sha256:a190379321cf51fba8c284a1834555b55e7bf58d577d574db23370461defc430,SELECT_CATALOGERS=+rust-cargo-lock-cataloger
+          provenance: mode=max
+      - name: Check that the SBOM lists the crates
+        env:
+          IMAGE_NAME: ${{ needs.prepare.outputs.image }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          docker buildx imagetools inspect "$IMAGE_NAME@$DIGEST" --format '{{ json .SBOM }}' |
+            jq -e 'any(.. | objects; .name == "rustls")' > /dev/null
+
+  merge_release:
+    needs:
+      - prepare
+      - build_amd64
+      - build_arm64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Merge platform manifests by digest
+        id: manifest
+        env:
+          IMAGE_NAME: ${{ needs.prepare.outputs.image }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          AMD64_DIGEST: ${{ needs.build_amd64.outputs.digest }}
+          ARM64_DIGEST: ${{ needs.build_arm64.outputs.digest }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            printf 'Invalid release version: %s\n' "$VERSION" >&2
+            exit 1
+          fi
+          for digest in "$AMD64_DIGEST" "$ARM64_DIGEST"; do
+            if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              printf 'Invalid platform digest: %s\n' "$digest" >&2
+              exit 1
+            fi
+          done
+          metadata="$RUNNER_TEMP/imagetools.json"
+          docker buildx imagetools create \
+            --tag "$IMAGE_NAME:$VERSION" \
+            --metadata-file "$metadata" \
+            "$IMAGE_NAME@$AMD64_DIGEST" \
+            "$IMAGE_NAME@$ARM64_DIGEST"
+          digest="$(jq -r '.["containerimage.descriptor"].digest // empty' "$metadata")"
+          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            printf 'Could not determine the merged manifest digest\n' >&2
+            exit 1
+          fi
+          printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+      - name: Sign merged image digest with keyless cosign
+        env:
+          IMAGE_NAME: ${{ needs.prepare.outputs.image }}
+          DIGEST: ${{ steps.manifest.outputs.digest }}
+        run: cosign sign --yes --recursive --oidc-provider github-actions "$IMAGE_NAME@$DIGEST"
+      # Last registry step: a floating tag never points at an unsigned image.
+      - name: Move floating tags
+        env:
+          IMAGE_NAME: ${{ needs.prepare.outputs.image }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          DIGEST: ${{ steps.manifest.outputs.digest }}
+        run: |
+          set -euo pipefail
+          major_minor="${VERSION%.*}"
+          major="${VERSION%%.*}"
+          highest_minor=1
+          highest_major=1
+          highest_latest=1
+          while IFS= read -r existing_tag; do
+            [[ -n "$existing_tag" ]] || continue
+            existing_version="${existing_tag#v}"
+            if [[ ! "$existing_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ || "$existing_version" == "$VERSION" ]]; then
+              continue
+            fi
+            higher="$(printf '%s\n%s\n' "$VERSION" "$existing_version" | sort -V | tail -n 1)"
+            if [[ "$higher" != "$existing_version" ]]; then
+              continue
+            fi
+            highest_latest=0
+            if [[ "${existing_version%%.*}" == "$major" ]]; then
+              highest_major=0
+            fi
+            if [[ "${existing_version%.*}" == "$major_minor" ]]; then
+              highest_minor=0
+            fi
+          done < <(git tag --list 'v*.*.*' --sort=-v:refname)
+          tags=()
+          if [[ "$highest_minor" == 1 ]]; then
+            tags+=(--tag "$IMAGE_NAME:$major_minor")
+          fi
+          if [[ "$highest_major" == 1 ]]; then
+            tags+=(--tag "$IMAGE_NAME:$major")
+          fi
+          if [[ "$highest_latest" == 1 ]]; then
+            tags+=(--tag "$IMAGE_NAME:latest")
+          fi
+          if [[ "${#tags[@]}" -gt 0 ]]; then
+            docker buildx imagetools create "${tags[@]}" "$IMAGE_NAME@$DIGEST"
+          fi
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          IMAGE_NAME: ${{ needs.prepare.outputs.image }}
+          DIGEST: ${{ steps.manifest.outputs.digest }}
+        run: |
+          set -euo pipefail
+          identity="https://github.com/$GH_REPO/.github/workflows/release.yml@refs/tags/$TAG"
+          notes="$RUNNER_TEMP/release-notes.md"
+          {
+            printf "Image digest: \`%s@%s\`\n\n" "$IMAGE_NAME" "$DIGEST"
+            printf "Verify the signature with cosign:\n\n\`\`\`sh\n"
+            printf "cosign verify --certificate-identity '%s' --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' '%s@%s'\n" "$identity" "$IMAGE_NAME" "$DIGEST"
+            printf "\`\`\`\n"
+          } > "$notes"
+          gh release create "$TAG" --title "$TAG" --notes-file "$notes"

@@ -1,64 +1,96 @@
-use std::fmt;
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
-use jiff::Timestamp;
-use jiff::tz::TimeZone;
+use jiff::{Timestamp, civil::Date, tz::TimeZone};
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
+use crate::heartbeat::random_fraction;
 
 const REASON_OWNER: u8 = 1;
 const REASON_DAILY: u8 = 2;
 const REASON_MONTHLY: u8 = 4;
 const REASON_OUTSIDE: u8 = 8;
-const FLUSH_INTERVAL_SEC: i64 = 60;
+const REASON_STATE: u8 = 16;
+const REASON_RETURNING: u8 = 32;
+const RETURN_SPREAD: Duration = Duration::from_secs(60);
+const FLUSH_INTERVAL: Duration = Duration::from_secs(60);
+const FLUSH_RETRY: Duration = Duration::from_secs(10);
 const FLUSH_BYTES: u64 = 1_000_000_000;
+const MAX_DAYS: usize = 64;
+const MINUTES_PER_DAY: u32 = 24 * 60;
+pub const PAUSE_FILE: &str = "paused";
+pub const BYTES_PER_GB: f64 = 1_000_000_000.0;
+const USAGE_FILE: &str = "usage.json";
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct UsageSettings {
-    pub daily_limit_gb: f64,
-    pub monthly_limit_gb: f64,
-    pub active_hours: String,
-    pub timezone: String,
-    pub state_dir: PathBuf,
-    pub access_log: bool,
+pub trait Clock: Send + Sync {
+    fn now(&self) -> Timestamp;
+
+    fn instant(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn random(&self) -> f64 {
+        random_fraction()
+    }
 }
 
-impl Default for UsageSettings {
-    fn default() -> Self {
+struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now(&self) -> Timestamp {
+        Timestamp::now()
+    }
+}
+
+#[derive(Clone)]
+pub struct ManualClock {
+    now: Arc<Mutex<Timestamp>>,
+    instant: Arc<Mutex<Instant>>,
+    random: Arc<Mutex<f64>>,
+}
+
+impl ManualClock {
+    pub fn new(now: Timestamp) -> Self {
         Self {
-            daily_limit_gb: 0.0,
-            monthly_limit_gb: 0.0,
-            active_hours: String::new(),
-            timezone: "UTC".to_owned(),
-            state_dir: PathBuf::from("/state"),
-            access_log: true,
+            now: Arc::new(Mutex::new(now)),
+            instant: Arc::new(Mutex::new(Instant::now())),
+            random: Arc::new(Mutex::new(0.0)),
+        }
+    }
+
+    pub fn set(&self, now: Timestamp) {
+        *lock(&self.now) = now;
+    }
+
+    pub fn set_random(&self, random: f64) {
+        *lock(&self.random) = random;
+    }
+
+    pub fn advance(&self, duration: Duration) {
+        let mut instant = lock(&self.instant);
+        if let Some(next) = (*instant).checked_add(duration) {
+            *instant = next;
         }
     }
 }
 
-impl UsageSettings {
-    pub fn new(state_dir: PathBuf) -> Self {
-        Self {
-            state_dir,
-            ..Self::default()
-        }
+impl Clock for ManualClock {
+    fn now(&self) -> Timestamp {
+        *lock(&self.now)
     }
 
-    pub fn usage_path(&self) -> PathBuf {
-        self.state_dir.join("usage.json")
+    fn instant(&self) -> Instant {
+        *lock(&self.instant)
     }
 
-    pub fn pause_path(&self) -> PathBuf {
-        self.state_dir.join("paused")
-    }
-
-    pub fn bad_path(&self) -> PathBuf {
-        self.state_dir.join("usage.json.bad")
+    fn random(&self) -> f64 {
+        *lock(&self.random)
     }
 }
 
@@ -73,23 +105,10 @@ impl Window {
         Self { start, end }
     }
 
-    pub const fn start_minute(&self) -> u32 {
-        self.start
-    }
-
-    pub const fn end_minute(&self) -> u32 {
-        self.end
-    }
-
     pub fn contains(&self, minute: u32) -> bool {
-        if self.start == self.end {
-            return false;
-        }
-        if self.start < self.end {
-            minute >= self.start && minute < self.end
-        } else {
-            minute >= self.start || minute < self.end
-        }
+        self.start != self.end
+            && ((self.start < self.end && minute >= self.start && minute < self.end)
+                || (self.start > self.end && (minute >= self.start || minute < self.end)))
     }
 }
 
@@ -98,15 +117,19 @@ pub fn parse_active_hours(raw: &str) -> Result<Vec<Window>, String> {
         return Ok(Vec::new());
     }
     let mut windows = Vec::new();
-    for item in raw.split(',') {
-        let item = item.trim();
-        if item.is_empty() {
-            return Err("active hours contain an empty window".to_owned());
+    for item in raw.split(',').map(str::trim) {
+        let Some((start, end)) = item.split_once('-') else {
+            return Err(format!("invalid active-hours window: {item}"));
+        };
+        let window = Window::new(parse_clock(start)?, parse_clock(end)?);
+        if window.start % MINUTES_PER_DAY == window.end % MINUTES_PER_DAY
+            && window != Window::new(0, MINUTES_PER_DAY)
+        {
+            return Err(format!(
+                "active-hours window {item} is empty; use 00:00-24:00 for the whole day"
+            ));
         }
-        let (start, end) = item
-            .split_once('-')
-            .ok_or_else(|| format!("invalid active-hours window: {item}"))?;
-        windows.push(Window::new(parse_clock(start)?, parse_clock(end)?));
+        windows.push(window);
     }
     Ok(windows)
 }
@@ -114,33 +137,25 @@ pub fn parse_active_hours(raw: &str) -> Result<Vec<Window>, String> {
 fn parse_clock(value: &str) -> Result<u32, String> {
     let value = value.trim();
     let mut parts = value.split(':');
-    let hour = parts
-        .next()
-        .ok_or_else(|| format!("invalid clock value: {value}"))?;
-    let minute = parts
-        .next()
-        .ok_or_else(|| format!("invalid clock value: {value}"))?;
-    if parts.next().is_some()
-        || hour.len() != 2
-        || minute.len() != 2
-        || !hour.bytes().all(|byte| byte.is_ascii_digit())
-        || !minute.bytes().all(|byte| byte.is_ascii_digit())
-    {
+    let (Some(hour), Some(minute), None) = (parts.next(), parts.next(), parts.next()) else {
         return Err(format!("invalid clock value: {value}"));
-    }
-    let hour = hour
-        .parse::<u32>()
-        .map_err(|_| format!("invalid clock value: {value}"))?;
-    let minute = minute
-        .parse::<u32>()
-        .map_err(|_| format!("invalid clock value: {value}"))?;
+    };
+    let (hour, minute) = (parse_part(hour, value)?, parse_part(minute, value)?);
     if hour > 24 || minute > 59 || (hour == 24 && minute != 0) {
         return Err(format!("invalid clock value: {value}"));
     }
     Ok(hour * 60 + minute)
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+fn parse_part(part: &str, value: &str) -> Result<u32, String> {
+    if part.len() != 2 || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(format!("invalid clock value: {value}"));
+    }
+    part.parse::<u32>()
+        .map_err(|_| format!("invalid clock value: {value}"))
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UsageSnapshot {
     pub day: String,
     pub day_bytes: u64,
@@ -148,582 +163,426 @@ pub struct UsageSnapshot {
     pub month_bytes: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PauseReason {
     Owner,
+    StateUnwritable,
     DailyQuota,
     MonthlyQuota,
     OutsideHours,
+    Returning,
 }
 
 impl PauseReason {
-    pub const fn as_str(&self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Owner => "owner",
             Self::DailyQuota => "daily_quota",
             Self::MonthlyQuota => "monthly_quota",
             Self::OutsideHours => "outside_hours",
+            Self::StateUnwritable => "state_unwritable",
+            Self::Returning => "returning",
         }
     }
 }
 
-pub trait UsageSource {
-    fn usage_settings(&self) -> UsageSettings;
-}
-
-impl UsageSource for UsageSettings {
-    fn usage_settings(&self) -> UsageSettings {
-        self.clone()
-    }
-}
-
-impl UsageSource for Config {
-    fn usage_settings(&self) -> UsageSettings {
-        UsageSettings {
-            state_dir: self.state_dir.clone(),
-            ..UsageSettings::default()
-        }
-    }
-}
-
-#[derive(Clone)]
 pub struct Usage {
-    inner: Arc<UsageInner>,
+    daily_limit_gb: f64,
+    monthly_limit_gb: f64,
+    windows: Vec<Window>,
+    timezone: TimeZone,
+    state_dir: PathBuf,
+    usage_path: PathBuf,
+    pause_path: PathBuf,
+    clock: Arc<dyn Clock>,
+    reasons: AtomicU8,
+    state: Mutex<State>,
+    write_lock: Mutex<()>,
+    memory_only: bool,
+}
+
+struct State {
+    days: BTreeMap<String, u64>,
+    unflushed: u64,
+    last_attempt: Instant,
+    flush_failed: bool,
+    return_spread: bool,
+    return_at: Option<Instant>,
 }
 
 impl Usage {
-    pub fn open<S: UsageSource>(source: &S) -> io::Result<Self> {
-        Self::open_with_settings(&source.usage_settings())
+    pub fn open(config: &Config) -> io::Result<Self> {
+        Self::open_at(config, SystemClock)
     }
 
-    pub fn open_at<S: UsageSource>(source: &S, now: Timestamp) -> io::Result<Self> {
-        Self::open_with_settings_at(&source.usage_settings(), now)
+    pub fn peek(config: &Config) -> io::Result<(Self, Option<io::Error>)> {
+        let (days, error) = match read_days(&config.state_dir.join(USAGE_FILE)) {
+            Ok(days) => (days, None),
+            Err(error) => (BTreeMap::new(), Some(error)),
+        };
+        let unreadable = error
+            .as_ref()
+            .is_some_and(|error| error.kind() != io::ErrorKind::InvalidData);
+        let mut usage = Self::with_days(config, SystemClock, days, unreadable)?;
+        usage.memory_only = true;
+        usage.tick();
+        Ok((usage, error))
     }
 
-    pub fn open_with_settings(settings: &UsageSettings) -> io::Result<Self> {
-        Self::open_with_settings_at(settings, Timestamp::now())
-    }
-
-    pub fn open_with_settings_at(settings: &UsageSettings, now: Timestamp) -> io::Result<Self> {
-        let windows = parse_active_hours(&settings.active_hours)
+    fn with_days(
+        config: &Config,
+        clock: impl Clock + 'static,
+        days: BTreeMap<String, u64>,
+        unreadable: bool,
+    ) -> io::Result<Self> {
+        let windows = parse_active_hours(&config.active_hours)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-        let zone_name = if settings.timezone.trim().is_empty() {
+        let zone_name = if config.tz.trim().is_empty() {
             "UTC"
         } else {
-            settings.timezone.trim()
+            config.tz.trim()
         };
         let timezone = TimeZone::get(zone_name)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
-        fs::create_dir_all(&settings.state_dir)?;
-        let usage_path = settings.usage_path();
-        let pause_path = settings.pause_path();
-        let bad_path = settings.bad_path();
-        let mut restored = None;
-        let mut dirty = true;
-        match fs::read(&usage_path) {
-            Ok(data) => match serde_json::from_slice::<UsageSnapshot>(&data) {
-                Ok(snapshot) => match snapshot_period(&snapshot) {
-                    Some((day, month)) => {
-                        restored = Some((snapshot, day, month));
-                        dirty = false;
-                    }
-                    None => {
-                        preserve_bad(&usage_path, &bad_path, "invalid usage periods".to_owned())?;
-                    }
-                },
-                Err(error) => {
-                    preserve_bad(&usage_path, &bad_path, error.to_string())?;
-                }
-            },
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-        let (day_bytes, month_bytes, day, month) = match restored {
-            Some((snapshot, day, month)) => (snapshot.day_bytes, snapshot.month_bytes, day, month),
-            None => (0, 0, 0, 0),
-        };
-        let total = day_bytes.max(month_bytes);
-        let day_base = total.saturating_sub(day_bytes);
-        let month_base = total.saturating_sub(month_bytes);
-        let inner = Arc::new(UsageInner {
-            settings: settings.clone(),
-            timezone,
+        let state_dir = config.state_dir.clone();
+        let usage_path = state_dir.join(USAGE_FILE);
+        let pause_path = state_dir.join(PAUSE_FILE);
+        let start = clock.instant();
+        Ok(Self {
+            daily_limit_gb: config.daily_limit_gb,
+            monthly_limit_gb: config.monthly_limit_gb,
             windows,
+            timezone,
+            state_dir,
             usage_path,
             pause_path,
-            day: AtomicU64::new(day),
-            month: AtomicU64::new(month),
-            total: AtomicU64::new(total),
-            day_base: AtomicU64::new(day_base),
-            month_base: AtomicU64::new(month_base),
+            clock: Arc::new(clock),
             reasons: AtomicU8::new(0),
-            dirty: AtomicBool::new(dirty),
-            last_flush: AtomicI64::new(now.as_second()),
-            unflushed_bytes: AtomicU64::new(0),
-            flush_lock: Mutex::new(()),
-        });
-        inner.refresh_at(now, Some(inner.pause_path.exists()));
-        Ok(Self { inner })
+            state: Mutex::new(State {
+                days,
+                unflushed: 0,
+                last_attempt: start,
+                flush_failed: unreadable,
+                return_spread: false,
+                return_at: None,
+            }),
+            write_lock: Mutex::new(()),
+            memory_only: unreadable,
+        })
+    }
+
+    pub fn open_at(config: &Config, clock: impl Clock + 'static) -> io::Result<Self> {
+        let loaded = load_days(
+            &config.state_dir.join(USAGE_FILE),
+            &config.state_dir.join("usage.json.bad"),
+        );
+        let (days, load_error) = match loaded {
+            Ok(days) => (days, None),
+            Err(error) => (BTreeMap::new(), Some(error)),
+        };
+        let usage = Self::with_days(config, clock, days, load_error.is_some())?;
+        if let Some(error) = load_error {
+            if usage.has_limit() {
+                return Err(io::Error::other(format!(
+                    "cannot read usage state in {}: {error}",
+                    usage.state_dir.display()
+                )));
+            }
+            log::warn!(
+                "could not read usage state in {}: {error}",
+                usage.state_dir.display()
+            );
+            let now = usage.clock.now();
+            let mut state = lock(&usage.state);
+            usage.refresh(&mut state, now);
+            drop(state);
+            return Ok(usage);
+        }
+        let result = usage.flush();
+        if let Err(error) = result {
+            if usage.has_limit() {
+                return Err(io::Error::other(format!(
+                    "cannot write usage state in {}: {error}",
+                    usage.state_dir.display()
+                )));
+            }
+            log::warn!(
+                "could not write usage state in {}: {error}",
+                usage.state_dir.display()
+            );
+        }
+        Ok(usage)
     }
 
     pub fn add(&self, bytes: u64) {
-        self.inner.add_at(bytes, Timestamp::now());
+        let mut state = lock(&self.state);
+        let now = self.clock.now();
+        let key = date_key(now.to_zoned(self.timezone.clone()).date());
+        {
+            let entry = state.days.entry(key.clone()).or_insert(0);
+            *entry = entry.saturating_add(bytes);
+        }
+        state.unflushed = state.unflushed.saturating_add(bytes);
+        prune(&mut state.days, Some(key.as_str()));
+        self.refresh(&mut state, now);
     }
 
-    pub fn add_at(&self, bytes: u64, now: Timestamp) {
-        self.inner.add_at(bytes, now);
-    }
-
-    pub fn blocked(&self) -> Option<PauseReason> {
-        self.inner.blocked()
-    }
-
-    pub fn blocked_at(&self, now: Timestamp) -> Option<PauseReason> {
-        self.inner.blocked_at(now)
+    pub fn tick(&self) {
+        let instant = self.clock.instant();
+        let should_write = {
+            let mut state = lock(&self.state);
+            let now = self.clock.now();
+            self.refresh(&mut state, now);
+            self.due(&state, instant)
+        };
+        if should_write && let Err(error) = self.write(instant) {
+            log::warn!("could not flush usage counters: {error}");
+        }
     }
 
     pub fn is_blocked(&self) -> bool {
-        self.inner.is_blocked()
-    }
-
-    pub fn is_blocked_at(&self, now: Timestamp) -> bool {
-        self.inner.is_blocked_at(now)
-    }
-
-    pub fn tick(&self, now: Timestamp) {
-        self.inner.tick_at(now);
-    }
-
-    pub fn tick_at(&self, now: Timestamp) {
-        self.tick(now);
-    }
-
-    pub fn tick_now(&self) {
-        self.tick(Timestamp::now());
-    }
-
-    pub fn snapshot(&self) -> UsageSnapshot {
-        self.inner.snapshot()
-    }
-
-    pub fn snapshot_at(&self, now: Timestamp) -> UsageSnapshot {
-        self.inner.refresh_at(now, None);
-        self.inner.snapshot()
-    }
-
-    pub fn flush(&self) {
-        log_flush_result(self.inner.flush());
-    }
-
-    pub fn try_flush(&self) -> io::Result<()> {
-        self.inner.flush()
-    }
-
-    pub fn flush_at(&self, now: Timestamp) {
-        self.inner.refresh_at(now, None);
-        log_flush_result(self.inner.flush_at(now));
-    }
-
-    pub fn try_flush_at(&self, now: Timestamp) -> io::Result<()> {
-        self.inner.refresh_at(now, None);
-        self.inner.flush_at(now)
-    }
-
-    pub fn settings(&self) -> &UsageSettings {
-        &self.inner.settings
-    }
-
-    pub fn usage_path(&self) -> &Path {
-        &self.inner.usage_path
-    }
-
-    pub fn pause_path(&self) -> &Path {
-        &self.inner.pause_path
-    }
-}
-
-struct UsageInner {
-    settings: UsageSettings,
-    timezone: TimeZone,
-    windows: Vec<Window>,
-    usage_path: PathBuf,
-    pause_path: PathBuf,
-    day: AtomicU64,
-    month: AtomicU64,
-    total: AtomicU64,
-    day_base: AtomicU64,
-    month_base: AtomicU64,
-    reasons: AtomicU8,
-    dirty: AtomicBool,
-    last_flush: AtomicI64,
-    unflushed_bytes: AtomicU64,
-    flush_lock: Mutex<()>,
-}
-
-impl UsageInner {
-    fn add_at(&self, bytes: u64, now: Timestamp) {
-        let period = self.period_at(now);
-        self.roll_forward(period);
-        let added = bytes > 0
-            && self
-                .total
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-                    current.checked_add(bytes)
-                })
-                .is_ok();
-        if added {
-            self.dirty.store(true, Ordering::Release);
-        }
-        self.refresh_reasons(period);
-        if added {
-            let unflushed = self
-                .unflushed_bytes
-                .fetch_add(bytes, Ordering::AcqRel)
-                .saturating_add(bytes);
-            if unflushed >= FLUSH_BYTES {
-                log_flush_result(self.flush_at(now));
-            }
-        }
-    }
-
-    fn blocked(&self) -> Option<PauseReason> {
-        reason_from_bits(self.reasons.load(Ordering::Acquire))
-    }
-
-    fn blocked_at(&self, now: Timestamp) -> Option<PauseReason> {
-        self.refresh_at(now, Some(self.pause_path.exists()));
-        self.blocked()
-    }
-
-    fn is_blocked(&self) -> bool {
         self.reasons.load(Ordering::Acquire) != 0
     }
 
-    fn is_blocked_at(&self, now: Timestamp) -> bool {
-        self.refresh_at(now, Some(self.pause_path.exists()));
-        self.is_blocked()
+    pub fn blocked(&self) -> Option<PauseReason> {
+        reasons_from_bits(self.reasons.load(Ordering::Acquire)).next()
     }
 
-    fn tick_at(&self, now: Timestamp) {
-        self.refresh_at(now, Some(self.pause_path.exists()));
-        self.maybe_flush(now);
+    pub fn reasons(&self) -> Vec<PauseReason> {
+        reasons_from_bits(self.reasons.load(Ordering::Acquire)).collect()
     }
 
-    fn snapshot(&self) -> UsageSnapshot {
-        let (day_bytes, month_bytes) = self.counters();
+    pub fn snapshot(&self) -> UsageSnapshot {
+        let state = lock(&self.state);
+        let date = self.clock.now().to_zoned(self.timezone.clone()).date();
+        let (day_bytes, month_bytes) = day_month_bytes(&state.days, date);
         UsageSnapshot {
-            day: day_string(self.day.load(Ordering::Acquire)),
+            day: date_key(date),
             day_bytes,
-            month: month_string(self.month.load(Ordering::Acquire)),
+            month: date_key(date).chars().take(7).collect::<String>(),
             month_bytes,
         }
     }
 
-    fn flush(&self) -> io::Result<()> {
-        self.flush_at(Timestamp::now())
+    pub fn flush(&self) -> io::Result<()> {
+        self.write(self.clock.instant())
     }
 
-    fn flush_at(&self, now: Timestamp) -> io::Result<()> {
-        let _guard = lock(&self.flush_lock);
-        if !self.dirty.load(Ordering::Acquire) {
-            self.last_flush.store(now.as_second(), Ordering::Release);
-            return Ok(());
+    fn write(&self, instant: Instant) -> io::Result<()> {
+        if self.memory_only {
+            return Err(io::Error::other("usage state is unreadable"));
         }
-        self.dirty.store(false, Ordering::Release);
-        self.unflushed_bytes.store(0, Ordering::Release);
-        let result = self.write_snapshot();
-        if result.is_err() {
-            self.dirty.store(true, Ordering::Release);
-            self.unflushed_bytes
-                .fetch_max(FLUSH_BYTES, Ordering::AcqRel);
-            return result;
+        let _writer = lock(&self.write_lock);
+        let (days, dirty) = {
+            let state = lock(&self.state);
+            (state.days.clone(), state.unflushed)
+        };
+        let result = write_days(&self.state_dir, &self.usage_path, &days);
+        let mut state = lock(&self.state);
+        if result.is_ok() {
+            state.unflushed = state.unflushed.saturating_sub(dirty);
         }
-        if !self.dirty.load(Ordering::Acquire) {
-            self.last_flush.store(now.as_second(), Ordering::Release);
-        }
+        state.flush_failed = result.is_err();
+        state.last_attempt = instant;
+        let now = self.clock.now();
+        self.refresh(&mut state, now);
         result
     }
 
-    fn maybe_flush(&self, now: Timestamp) {
-        let last_flush = self.last_flush.load(Ordering::Acquire);
-        let elapsed = now.as_second().saturating_sub(last_flush);
-        if elapsed >= FLUSH_INTERVAL_SEC {
-            log_flush_result(self.flush_at(now));
+    fn due(&self, state: &State, now: Instant) -> bool {
+        if self.memory_only {
+            return false;
         }
+        let elapsed = now.saturating_duration_since(state.last_attempt);
+        if state.flush_failed {
+            return elapsed >= FLUSH_RETRY;
+        }
+        state.unflushed > 0 && (state.unflushed >= FLUSH_BYTES || elapsed >= FLUSH_INTERVAL)
     }
 
-    fn write_snapshot(&self) -> io::Result<()> {
-        let data = serde_json::to_vec(&self.snapshot()).map_err(io::Error::other)?;
-        fs::create_dir_all(&self.settings.state_dir)?;
-        let temporary = self.usage_path.with_file_name("usage.json.tmp");
-        let mut options = fs::OpenOptions::new();
-        options.create(true).truncate(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&temporary)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(fs::Permissions::from_mode(0o600))?;
-        }
-        file.write_all(&data)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&temporary, &self.usage_path)?;
-        Ok(())
-    }
-
-    fn period_at(&self, now: Timestamp) -> Period {
+    fn refresh(&self, state: &mut State, now: Timestamp) {
         let zoned = now.to_zoned(self.timezone.clone());
-        let date = zoned.date();
-        let year = if date.year() < 0 {
-            0
-        } else {
-            date.year() as u64
-        };
-        let month = date.month() as u64;
-        let day = date.day() as u64;
-        let minute = (zoned.hour() as u32) * 60 + zoned.minute() as u32;
-        Period {
-            day: year * 10_000 + month * 100 + day,
-            month: year * 100 + month,
-            minute,
-        }
-    }
-
-    fn roll_forward(&self, period: Period) {
-        let day_advanced = self.advance_day(period.day);
-        let month_advanced = self.advance_month(period.month);
-        if day_advanced || month_advanced {
-            self.dirty.store(true, Ordering::Release);
-        }
-    }
-
-    fn advance_day(&self, new_key: u64) -> bool {
-        let mut current = self.day.load(Ordering::Acquire);
-        while new_key > current {
-            match self.day.compare_exchange_weak(
-                current,
-                new_key,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    let total = self.total.load(Ordering::Acquire);
-                    self.day_base.fetch_max(total, Ordering::AcqRel);
-                    self.clear_reason(REASON_DAILY);
-                    return true;
-                }
-                Err(actual) => current = actual,
+        let (day_bytes, month_bytes) = day_month_bytes(&state.days, zoned.date());
+        let minute = zoned.hour() as u32 * 60 + zoned.minute() as u32;
+        let outside =
+            !self.windows.is_empty() && !self.windows.iter().any(|window| window.contains(minute));
+        let unwritable = state.flush_failed && self.has_limit();
+        let checks = [
+            (self.pause_path.try_exists().unwrap_or(true), REASON_OWNER),
+            (quota_reached(day_bytes, self.daily_limit_gb), REASON_DAILY),
+            (
+                quota_reached(month_bytes, self.monthly_limit_gb),
+                REASON_MONTHLY,
+            ),
+            (outside, REASON_OUTSIDE),
+            (unwritable, REASON_STATE),
+        ];
+        let mut bits = 0;
+        for (enabled, mask) in checks {
+            if enabled {
+                bits |= mask;
             }
         }
-        false
-    }
-
-    fn advance_month(&self, new_key: u64) -> bool {
-        let mut current = self.month.load(Ordering::Acquire);
-        while new_key > current {
-            match self.month.compare_exchange_weak(
-                current,
-                new_key,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    let total = self.total.load(Ordering::Acquire);
-                    self.month_base.fetch_max(total, Ordering::AcqRel);
-                    self.clear_reason(REASON_MONTHLY);
-                    return true;
-                }
-                Err(actual) => current = actual,
-            }
-        }
-        false
-    }
-
-    fn refresh_at(&self, now: Timestamp, owner: Option<bool>) {
-        let period = self.period_at(now);
-        self.roll_forward(period);
-        if let Some(paused) = owner {
-            self.set_reason(REASON_OWNER, paused);
-        }
-        self.refresh_reasons(period);
-    }
-
-    fn refresh_reasons(&self, period: Period) {
-        let (day_bytes, month_bytes) = self.counters();
-        if quota_reached(day_bytes, self.settings.daily_limit_gb) {
-            self.set_reason(REASON_DAILY, true);
-        }
-        if quota_reached(month_bytes, self.settings.monthly_limit_gb) {
-            self.set_reason(REASON_MONTHLY, true);
-        }
-        let outside = !self.windows.is_empty()
-            && !self
-                .windows
-                .iter()
-                .any(|window| window.contains(period.minute));
-        self.set_reason(REASON_OUTSIDE, outside);
-    }
-
-    fn counters(&self) -> (u64, u64) {
-        let total = self.total.load(Ordering::Acquire);
-        let day_base = self.day_base.load(Ordering::Acquire);
-        let month_base = self.month_base.load(Ordering::Acquire);
-        (
-            total.saturating_sub(day_base),
-            total.saturating_sub(month_base),
-        )
-    }
-
-    fn set_reason(&self, reason: u8, enabled: bool) {
-        let mut current = self.reasons.load(Ordering::Acquire);
-        loop {
-            let updated = if enabled {
-                current | reason
+        if bits & REASON_OWNER != 0 {
+            state.return_spread = false;
+            state.return_at = None;
+        } else if bits & (REASON_DAILY | REASON_MONTHLY | REASON_OUTSIDE) != 0 {
+            state.return_spread = true;
+            state.return_at = None;
+        } else if bits == 0 && state.return_spread {
+            let instant = self.clock.instant();
+            let wait = RETURN_SPREAD.mul_f64(self.clock.random().clamp(0.0, 1.0));
+            let at = *state.return_at.get_or_insert(later(instant, wait));
+            if instant < at {
+                bits = REASON_RETURNING;
             } else {
-                current & !reason
-            };
-            if updated == current {
-                return;
-            }
-            match self.reasons.compare_exchange_weak(
-                current,
-                updated,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return,
-                Err(actual) => current = actual,
+                state.return_spread = false;
+                state.return_at = None;
             }
         }
+        self.reasons.store(bits, Ordering::Release);
     }
 
-    fn clear_reason(&self, reason: u8) {
-        self.set_reason(reason, false);
+    fn has_limit(&self) -> bool {
+        self.daily_limit_gb > 0.0 && self.daily_limit_gb.is_finite()
+            || self.monthly_limit_gb > 0.0 && self.monthly_limit_gb.is_finite()
     }
 }
 
-impl Drop for UsageInner {
-    fn drop(&mut self) {
-        if let Err(error) = self.flush() {
-            log::warn!("could not flush usage counters during shutdown: {error}");
+fn load_days(usage_path: &Path, bad_path: &Path) -> io::Result<BTreeMap<String, u64>> {
+    match read_days(usage_path) {
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+            damaged(usage_path, bad_path, &error.to_string())
         }
+        result => result,
     }
 }
 
-#[derive(Clone, Copy)]
-struct Period {
-    day: u64,
-    month: u64,
-    minute: u32,
-}
-
-fn reason_from_bits(bits: u8) -> Option<PauseReason> {
-    if bits & REASON_OWNER != 0 {
-        Some(PauseReason::Owner)
-    } else if bits & REASON_DAILY != 0 {
-        Some(PauseReason::DailyQuota)
-    } else if bits & REASON_MONTHLY != 0 {
-        Some(PauseReason::MonthlyQuota)
-    } else if bits & REASON_OUTSIDE != 0 {
-        Some(PauseReason::OutsideHours)
-    } else {
-        None
-    }
-}
-
-fn quota_reached(bytes: u64, limit_gb: f64) -> bool {
-    limit_gb > 0.0 && limit_gb.is_finite() && bytes as f64 >= limit_gb * 1_000_000_000.0
-}
-
-fn snapshot_period(snapshot: &UsageSnapshot) -> Option<(u64, u64)> {
-    Some((
-        parse_day_key(&snapshot.day)?,
-        parse_month_key(&snapshot.month)?,
-    ))
-}
-
-fn parse_day_key(value: &str) -> Option<u64> {
-    let mut parts = value.split('-');
-    let year = parts.next()?.parse::<u64>().ok()?;
-    let month = parts.next()?.parse::<u64>().ok()?;
-    let day = parts.next()?.parse::<u64>().ok()?;
-    if parts.next().is_some() || !valid_date(year, month, day) {
-        return None;
-    }
-    year.checked_mul(10_000)?
-        .checked_add(month.checked_mul(100)?)?
-        .checked_add(day)
-}
-
-fn parse_month_key(value: &str) -> Option<u64> {
-    let mut parts = value.split('-');
-    let year = parts.next()?.parse::<u64>().ok()?;
-    let month = parts.next()?.parse::<u64>().ok()?;
-    if parts.next().is_some() || month == 0 || month > 12 {
-        return None;
-    }
-    year.checked_mul(100)?.checked_add(month)
-}
-
-fn valid_date(year: u64, month: u64, day: u64) -> bool {
-    if month == 0 || month > 12 || day == 0 {
-        return false;
-    }
-    let days = match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-            if leap { 29 } else { 28 }
+fn read_days(usage_path: &Path) -> io::Result<BTreeMap<String, u64>> {
+    let data = match fs::read(usage_path) {
+        Ok(data) => data,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(BTreeMap::new());
         }
-        _ => return false,
+        Err(error) => return Err(error),
     };
-    day <= days
+    let mut days = match serde_json::from_slice::<BTreeMap<String, u64>>(&data) {
+        Ok(days) => days,
+        Err(_) => return Err(invalid_data("invalid usage file")),
+    };
+    let valid = days
+        .keys()
+        .all(|key| key.len() == 10 && key.parse::<Date>().is_ok());
+    if !valid {
+        return Err(invalid_data("invalid usage dates"));
+    }
+    prune(&mut days, None);
+    Ok(days)
 }
 
-fn day_string(key: u64) -> String {
-    let year = key / 10_000;
-    let month = (key / 100) % 100;
-    let day = key % 100;
-    format!("{year:04}-{month:02}-{day:02}")
+fn invalid_data(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-fn month_string(key: u64) -> String {
-    let year = key / 100;
-    let month = key % 100;
-    format!("{year:04}-{month:02}")
-}
-
-fn preserve_bad(usage_path: &Path, bad_path: &Path, message: String) -> io::Result<()> {
+fn damaged(usage_path: &Path, bad_path: &Path, message: &str) -> io::Result<BTreeMap<String, u64>> {
+    if let Err(error) = fs::rename(usage_path, bad_path) {
+        log::warn!(
+            "could not keep damaged usage file {} aside as {}: {error}",
+            usage_path.display(),
+            bad_path.display()
+        );
+        return Err(error);
+    }
     log::warn!(
         "keeping damaged usage file {} aside as {}: {message}",
         usage_path.display(),
         bad_path.display()
     );
-    fs::rename(usage_path, bad_path)
+    Ok(BTreeMap::new())
 }
 
-fn log_flush_result(result: io::Result<()>) {
-    if let Err(error) = result {
-        log::warn!("could not flush usage counters: {error}");
+fn prune(days: &mut BTreeMap<String, u64>, current: Option<&str>) {
+    while days.len() > MAX_DAYS {
+        let remove = days.keys().find_map(|key| {
+            if Some(key.as_str()) == current {
+                None
+            } else {
+                Some((*key).clone())
+            }
+        });
+        let Some(remove) = remove else {
+            break;
+        };
+        days.remove(&remove);
     }
+}
+
+fn write_days(state_dir: &Path, usage_path: &Path, days: &BTreeMap<String, u64>) -> io::Result<()> {
+    #[cfg(unix)]
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let data = serde_json::to_vec(days).map_err(io::Error::other)?;
+    fs::create_dir_all(state_dir)?;
+    let temporary = usage_path.with_file_name("usage.json.tmp");
+    let mut options = fs::OpenOptions::new();
+    options.create(true).truncate(true).write(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options.open(&temporary)?;
+    #[cfg(unix)]
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    file.write_all(&data)?;
+    file.sync_all()?;
+    fs::rename(&temporary, usage_path)?;
+    #[cfg(unix)]
+    fs::File::open(state_dir)?.sync_all()?;
+    Ok(())
+}
+
+fn date_key(date: Date) -> String {
+    format!(
+        "{:04}-{:02}-{:02}",
+        date.year().max(0),
+        date.month(),
+        date.day()
+    )
+}
+
+fn day_month_bytes(days: &BTreeMap<String, u64>, date: Date) -> (u64, u64) {
+    let day_bytes = days.get(&date_key(date)).copied().unwrap_or(0);
+    let month = date_key(date).chars().take(7).collect::<String>();
+    let month_bytes = days
+        .iter()
+        .filter(|(key, _)| key.starts_with(&month))
+        .map(|(_, bytes)| *bytes)
+        .fold(0, u64::saturating_add);
+    (day_bytes, month_bytes)
+}
+
+fn later(instant: Instant, wait: Duration) -> Instant {
+    instant.checked_add(wait).unwrap_or(instant)
+}
+
+fn quota_reached(bytes: u64, limit: f64) -> bool {
+    limit > 0.0 && limit.is_finite() && bytes as f64 >= limit * BYTES_PER_GB
+}
+
+fn reasons_from_bits(bits: u8) -> impl Iterator<Item = PauseReason> {
+    [
+        (REASON_OWNER, PauseReason::Owner),
+        (REASON_STATE, PauseReason::StateUnwritable),
+        (REASON_DAILY, PauseReason::DailyQuota),
+        (REASON_MONTHLY, PauseReason::MonthlyQuota),
+        (REASON_OUTSIDE, PauseReason::OutsideHours),
+        (REASON_RETURNING, PauseReason::Returning),
+    ]
+    .into_iter()
+    .filter(move |(mask, _)| bits & mask != 0)
+    .map(|(_, reason)| reason)
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    match mutex.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    }
-}
-
-impl fmt::Display for PauseReason {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.as_str())
-    }
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }

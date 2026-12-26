@@ -1,20 +1,56 @@
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs::File;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 use serde::Deserializer;
 use serde::de::{MapAccess, Visitor};
 use serde_json::Value;
 
-use super::sandbox::{self, ChildSpec, Limits};
+use super::sandbox::{self, ChildSpec, Limits, SlotError};
 use crate::config::Config;
+use crate::shutdown::Stop;
 use crate::types::{ProbeMeta, ProbeOutcome};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProbeError;
 
-pub fn probe(cfg: &Config, input: File) -> ProbeOutcome {
+static SANDBOX_WARNING: Mutex<Option<Instant>> = Mutex::new(None);
+const SANDBOX_WARNING_INTERVAL: Duration = Duration::from_secs(60);
+
+fn warn_sandbox(stderr: &str) {
+    let message = stderr
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("unknown sandbox error");
+    let mut last = match SANDBOX_WARNING.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let now = Instant::now();
+    if last
+        .as_ref()
+        .is_some_and(|previous| now.duration_since(*previous) < SANDBOX_WARNING_INTERVAL)
+    {
+        return;
+    }
+    *last = Some(now);
+    log::warn!("media sandbox setup failed: {message}");
+}
+
+pub fn probe(cfg: &Config, stop: &Stop, input: File) -> ProbeOutcome {
+    let slot = match sandbox::media_slot(&|| stop.is_set(), None) {
+        Ok(slot) => slot,
+        Err(SlotError::Stopped) => return ProbeOutcome::Failed { at_unix: 0 },
+        Err(SlotError::Busy) => {
+            return ProbeOutcome::Failed {
+                at_unix: now_unix(),
+            };
+        }
+    };
     let args = [
         "-v",
         "error",
@@ -44,9 +80,19 @@ pub fn probe(cfg: &Config, input: File) -> ProbeOutcome {
             ..Default::default()
         },
     };
-    let outcome = match sandbox::run(spec) {
+    let outcome = match sandbox::run(&slot, spec, cfg.landlock, &|| false) {
         Ok(output) if output.status_ok => parse(&output.stdout),
-        _ => Err(ProbeError),
+        Ok(output) => {
+            if output.set_up_failed {
+                warn_sandbox(&output.stderr_tail);
+            }
+            Err(ProbeError)
+        }
+        Err(sandbox::ChildError::Spawn) => {
+            warn_sandbox("sandbox-exec: could not start sandbox");
+            Err(ProbeError)
+        }
+        Err(_) => Err(ProbeError),
     };
     match outcome {
         Ok(meta) => ProbeOutcome::Ok(meta),
@@ -74,27 +120,26 @@ pub fn parse(raw: &[u8]) -> Result<ProbeMeta, ProbeError> {
         meta.dur = round_places(as_number(&fmt.duration)?, 1);
     }
     let mut tag_parts: Vec<String> = Vec::new();
-    if let Some(fmt) = raw_probe.format.as_ref() {
-        if let Some(tags) = &fmt.tags {
-            collect_tags(tags, &mut tag_parts);
-        }
+    if let Some(fmt) = raw_probe.format.as_ref()
+        && let Some(tags) = &fmt.tags
+    {
+        collect_tags(tags, &mut tag_parts);
     }
     let streams: &[RawStream] = raw_probe.streams.as_deref().unwrap_or(&[]);
     for stream in streams {
         if let Some(tags) = &stream.tags {
             collect_tags(tags, &mut tag_parts);
         }
-        if matches!(&stream.codec_type, Some(Value::String(kind)) if kind == "video") && meta.h == 0
+        if matches!(&stream.codec_type, Some(Value::String(kind)) if kind == "video")
+            && meta.h == 0
+            && let Some(height) = &stream.height
+            && is_truthy(Some(height))
         {
-            if let Some(height) = &stream.height {
-                if is_truthy(Some(height)) {
-                    let h = to_int(height)?;
-                    let w = width_int(&stream.width)?;
-                    meta.w = u32::try_from(w).map_err(|_| ProbeError)?;
-                    meta.h = u32::try_from(h).map_err(|_| ProbeError)?;
-                    meta.res = res_for(meta.w, meta.h);
-                }
-            }
+            let h = to_int(height)?;
+            let w = width_int(&stream.width)?;
+            meta.w = u32::try_from(w).map_err(|_| ProbeError)?;
+            meta.h = u32::try_from(h).map_err(|_| ProbeError)?;
+            meta.res = res_for(meta.w, meta.h);
         }
     }
     meta.tags = truncate_chars(&tag_parts.join(" | "), 1000);
@@ -127,11 +172,19 @@ fn as_number(value: &Option<Value>) -> Result<f64, ProbeError> {
         Some(Value::Null) => Ok(0.0),
         Some(Value::Bool(false)) => Ok(0.0),
         Some(Value::Bool(true)) => Ok(1.0),
-        Some(Value::Number(number)) => number.as_f64().ok_or(ProbeError),
+        Some(Value::Number(number)) => number.as_f64().map(finite_or_zero).ok_or(ProbeError),
         Some(Value::String(text)) if text.is_empty() => Ok(0.0),
-        Some(Value::String(text)) => text.trim().parse::<f64>().map_err(|_| ProbeError),
+        Some(Value::String(text)) => text
+            .trim()
+            .parse::<f64>()
+            .map(finite_or_zero)
+            .map_err(|_| ProbeError),
         Some(_) => Err(ProbeError),
     }
+}
+
+fn finite_or_zero(value: f64) -> f64 {
+    if value.is_finite() { value } else { 0.0 }
 }
 
 fn to_int(value: &Value) -> Result<i64, ProbeError> {
@@ -285,8 +338,16 @@ impl<'de> Visitor<'de> for OrderedTagsVisitor {
         A: MapAccess<'de>,
     {
         let mut entries = Vec::new();
+        let mut positions = HashMap::new();
         while let Some((key, value)) = access.next_entry::<String, Value>()? {
-            entries.push((key, value));
+            if let Some(position) = positions.get(&key).copied() {
+                if let Some((_, existing_value)) = entries.get_mut(position) {
+                    *existing_value = value;
+                }
+            } else {
+                positions.insert(key.clone(), entries.len());
+                entries.push((key, value));
+            }
         }
         Ok(OrderedTags(entries))
     }

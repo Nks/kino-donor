@@ -160,7 +160,7 @@ impl Throughput {
         if samples.is_empty() || total_bytes < u128::from(MIN_SAMPLE_BYTES) {
             return None;
         }
-        samples.sort_by(|left, right| left.start.cmp(&right.start));
+        samples.sort_by_key(|sample| sample.start);
         let mut intervals = samples.into_iter().map(|sample| (sample.start, sample.end));
         let (mut current_start, mut current_end) = intervals.next()?;
         let mut merged_wall = Duration::ZERO;

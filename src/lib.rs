@@ -2,11 +2,16 @@
 
 pub mod app;
 pub mod catalog;
+pub mod cli;
 pub mod config;
 pub mod fsroot;
+pub mod health;
+pub mod heartbeat;
 pub mod hub;
+pub mod landlock;
 pub mod logging;
 pub mod media;
+pub mod run;
 pub mod serve;
 pub mod shutdown;
 pub mod types;

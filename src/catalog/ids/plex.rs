@@ -1,19 +1,23 @@
 use std::collections::HashMap;
 use std::path::Path;
+use std::time::Duration;
 
 use super::database::{self, IntegerValue, TextValue};
 use super::merge::ProviderIndex;
 use super::nfo::parse_guid_ids;
 use crate::types::ProviderIds;
 
-const METADATA_ITEMS: &str =
-    "SELECT id, metadata_type, parent_id, COALESCE(guid, '') FROM metadata_items";
+const METADATA_ITEMS: &str = "SELECT id, metadata_type, parent_id, COALESCE(guid, '') FROM metadata_items WHERE metadata_type IN (1, 2, 3, 4) OR metadata_type IS NULL";
 const TAGGINGS: &str = "SELECT tg.metadata_item_id, t.tag FROM taggings tg JOIN tags t ON t.id = tg.tag_id WHERE t.tag LIKE 'imdb://%' OR t.tag LIKE 'tmdb://%' OR t.tag LIKE 'tvdb://%'";
 const MEDIA_PARTS_WITH_SIZE: &str = "SELECT mp.file, COALESCE(mp.size, 0), mi.metadata_item_id FROM media_parts mp JOIN media_items mi ON mi.id = mp.media_item_id WHERE mp.file IS NOT NULL";
 const MEDIA_PARTS_WITHOUT_SIZE: &str = "SELECT mp.file, mi.metadata_item_id FROM media_parts mp JOIN media_items mi ON mi.id = mp.media_item_id WHERE mp.file IS NOT NULL";
 
 pub fn load(path: &Path) -> Option<ProviderIndex> {
-    let connection = database::open_database(path)?;
+    load_with_timeout(path, database::LOAD_TIMEOUT)
+}
+
+pub fn load_with_timeout(path: &Path, timeout: Duration) -> Option<ProviderIndex> {
+    let connection = database::open_database(path, timeout)?;
     let mut index = ProviderIndex::new();
     let mut item_guids: HashMap<i64, ProviderIds> = HashMap::new();
     let mut parent_map: HashMap<i64, i64> = HashMap::new();
@@ -25,7 +29,8 @@ pub fn load(path: &Path) -> Option<ProviderIndex> {
         loop {
             let row = match rows.next() {
                 Ok(Some(row)) => row,
-                Ok(None) | Err(_) => break,
+                Ok(None) => break,
+                Err(_) => return None,
             };
             let id = match database::integer(row, 0) {
                 IntegerValue::Value(value) => value,
@@ -57,92 +62,100 @@ pub fn load(path: &Path) -> Option<ProviderIndex> {
         }
     }
 
-    if let Ok(mut statement) = connection.prepare(TAGGINGS) {
-        if let Ok(mut rows) = statement.query([]) {
-            loop {
-                let row = match rows.next() {
-                    Ok(Some(row)) => row,
-                    Ok(None) | Err(_) => break,
-                };
-                let id = match database::integer(row, 0) {
-                    IntegerValue::Value(value) => value,
-                    _ => continue,
-                };
-                let tag = match database::text(row, 1) {
-                    TextValue::Value(value) => value,
-                    _ => continue,
-                };
-                let parsed = parse_guid_ids(&tag);
-                if parsed.is_empty() {
-                    continue;
-                }
-                overlay(item_guids.entry(id).or_default(), parsed);
+    if let Ok(mut statement) = connection.prepare(TAGGINGS)
+        && let Ok(mut rows) = statement.query([])
+    {
+        loop {
+            let row = match rows.next() {
+                Ok(Some(row)) => row,
+                Ok(None) => break,
+                Err(_) => return None,
+            };
+            let id = match database::integer(row, 0) {
+                IntegerValue::Value(value) => value,
+                _ => continue,
+            };
+            let tag = match database::text(row, 1) {
+                TextValue::Value(value) => value,
+                _ => continue,
+            };
+            let parsed = parse_guid_ids(&tag);
+            if parsed.is_empty() {
+                continue;
             }
+            overlay(item_guids.entry(id).or_default(), parsed);
         }
     }
 
     let mut loaded_with_size = false;
-    if let Ok(mut statement) = connection.prepare(MEDIA_PARTS_WITH_SIZE) {
-        if let Ok(mut rows) = statement.query([]) {
-            loaded_with_size = true;
-            loop {
-                let row = match rows.next() {
-                    Ok(Some(row)) => row,
-                    Ok(None) | Err(_) => break,
-                };
-                let file = match database::text(row, 0) {
-                    TextValue::Value(value) => value,
-                    _ => continue,
-                };
-                let size = match database::integer(row, 1) {
-                    IntegerValue::Null => None,
-                    IntegerValue::Value(value) => database::positive_size(value),
-                    IntegerValue::Skip => continue,
-                };
-                let target = match database::integer(row, 2) {
-                    IntegerValue::Value(value) => value,
-                    _ => continue,
-                };
-                add_media_part(
-                    &mut index,
-                    &item_guids,
-                    &parent_map,
-                    &mtype_map,
-                    &file,
-                    size,
-                    target,
-                );
-            }
+    let mut loaded_parts = false;
+    if let Ok(mut statement) = connection.prepare(MEDIA_PARTS_WITH_SIZE)
+        && let Ok(mut rows) = statement.query([])
+    {
+        loaded_with_size = true;
+        loaded_parts = true;
+        loop {
+            let row = match rows.next() {
+                Ok(Some(row)) => row,
+                Ok(None) => break,
+                Err(_) => return None,
+            };
+            let file = match database::text(row, 0) {
+                TextValue::Value(value) => value,
+                _ => continue,
+            };
+            let size = match database::integer(row, 1) {
+                IntegerValue::Null => None,
+                IntegerValue::Value(value) => database::positive_size(value),
+                IntegerValue::Skip => continue,
+            };
+            let target = match database::integer(row, 2) {
+                IntegerValue::Value(value) => value,
+                _ => continue,
+            };
+            add_media_part(
+                &mut index,
+                &item_guids,
+                &parent_map,
+                &mtype_map,
+                &file,
+                size,
+                target,
+            );
         }
     }
-    if !loaded_with_size {
-        if let Ok(mut statement) = connection.prepare(MEDIA_PARTS_WITHOUT_SIZE) {
-            if let Ok(mut rows) = statement.query([]) {
-                loop {
-                    let row = match rows.next() {
-                        Ok(Some(row)) => row,
-                        Ok(None) | Err(_) => break,
-                    };
-                    let file = match database::text(row, 0) {
-                        TextValue::Value(value) => value,
-                        _ => continue,
-                    };
-                    let target = match database::integer(row, 1) {
-                        IntegerValue::Value(value) => value,
-                        _ => continue,
-                    };
-                    add_media_part(
-                        &mut index,
-                        &item_guids,
-                        &parent_map,
-                        &mtype_map,
-                        &file,
-                        None,
-                        target,
-                    );
-                }
-            }
+    if !loaded_with_size
+        && let Ok(mut statement) = connection.prepare(MEDIA_PARTS_WITHOUT_SIZE)
+        && let Ok(mut rows) = statement.query([])
+    {
+        loaded_parts = true;
+        loop {
+            let row = match rows.next() {
+                Ok(Some(row)) => row,
+                Ok(None) => break,
+                Err(_) => return None,
+            };
+            let file = match database::text(row, 0) {
+                TextValue::Value(value) => value,
+                _ => continue,
+            };
+            let target = match database::integer(row, 1) {
+                IntegerValue::Value(value) => value,
+                _ => continue,
+            };
+            add_media_part(
+                &mut index,
+                &item_guids,
+                &parent_map,
+                &mtype_map,
+                &file,
+                None,
+                target,
+            );
         }
+    }
+    if !loaded_parts {
+        return None;
     }
     Some(index)
 }

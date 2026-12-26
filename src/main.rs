@@ -1,14 +1,34 @@
 #![forbid(unsafe_code)]
 
-fn main() -> std::process::ExitCode {
+use std::process::ExitCode;
+
+fn main() -> ExitCode {
     let mut args = std::env::args_os();
     let _ = args.next();
-    if args
-        .next()
-        .is_some_and(|arg| arg.as_os_str() == "sandbox-exec")
-    {
-        return kino_donor::media::sandbox::exec_main(&args.collect::<Vec<_>>());
+    let Some(command) = args.next() else {
+        return kino_donor::run::run();
+    };
+    let rest = args.collect::<Vec<_>>();
+    let Some(command) = command.to_str() else {
+        return kino_donor::cli::usage_error();
+    };
+    match command {
+        "sandbox-exec" => kino_donor::media::sandbox::exec_main(&rest),
+        "run" if rest.is_empty() => kino_donor::run::run(),
+        "check-config" if rest.is_empty() => kino_donor::cli::check_config(),
+        "healthcheck" if rest.is_empty() => kino_donor::run::healthcheck(),
+        "scan" if rest.is_empty() => kino_donor::cli::scan(),
+        "pause" if rest.is_empty() => kino_donor::cli::pause(),
+        "resume" if rest.is_empty() => kino_donor::cli::resume(),
+        "stats" => match rest.as_slice() {
+            [] => kino_donor::cli::stats(false),
+            [option] if option.to_str() == Some("--json") => kino_donor::cli::stats(true),
+            _ => kino_donor::cli::usage_error(),
+        },
+        "version" if rest.is_empty() => {
+            println!("{}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
+        _ => kino_donor::cli::usage_error(),
     }
-    println!("{}", env!("CARGO_PKG_VERSION"));
-    std::process::ExitCode::SUCCESS
 }

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
@@ -6,6 +6,7 @@ use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use cap_std::fs::{Dir, OpenOptions, OpenOptionsExt};
 use rustix::fs::OFlags;
@@ -23,6 +24,8 @@ pub const JOURNAL_FILE: &str = "journal.v1.jsonl";
 
 const MAX_LINE: usize = 64 * 1024;
 const MAX_META: u64 = 4 * 1024;
+const PUBLISH_REBUILD_RETRY: Duration = Duration::from_secs(60);
+const OFFSET_MASK: u64 = (1_u64 << 48) - 1;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -63,6 +66,23 @@ impl fmt::Debug for StateDir {
 struct Shared {
     catalog: Option<File>,
     publish: Option<Publish>,
+    rebuild_after: Option<Instant>,
+    generation: u16,
+    current_generation: u16,
+}
+
+impl Shared {
+    fn reserve_generation(&mut self) -> u16 {
+        self.generation = self.generation.wrapping_add(1);
+        self.generation
+    }
+
+    fn set_catalog(&mut self, catalog: Option<File>, generation: u16) {
+        self.catalog = catalog;
+        if self.catalog.is_some() {
+            self.current_generation = generation;
+        }
+    }
 }
 
 impl StateDir {
@@ -75,6 +95,9 @@ impl StateDir {
             shared: Arc::new(Mutex::new(Shared {
                 catalog: None,
                 publish: None,
+                rebuild_after: None,
+                generation: 0,
+                current_generation: 0,
             })),
         };
         remove_temp_leftovers(&state)?;
@@ -84,7 +107,7 @@ impl StateDir {
         state.sync_dir()?;
         {
             let mut shared = lock(&state.shared);
-            shared.catalog = open_read(&state, CATALOG_FILE).ok();
+            shared.set_catalog(open_read(&state, CATALOG_FILE).ok(), 0);
         }
         Ok(state)
     }
@@ -101,17 +124,15 @@ impl StateDir {
         Journal::new(self, flush_every)
     }
 
-    pub fn save_dirs<I, P>(&self, entries: I) -> io::Result<()>
+    pub fn save_dirs<I>(&self, entries: I) -> io::Result<()>
     where
-        I: IntoIterator<Item = (P, i64)>,
-        P: AsRef<str>,
+        I: IntoIterator,
+        I::Item: IntoDirEntry,
     {
         let mut output = AtomicWriter::create(self, DIRS_FILE)?;
-        for (path, mtime_ns) in entries {
-            let line = DirEntry {
-                path: path.as_ref().to_owned(),
-                mtime_ns,
-            };
+        for entry in entries {
+            let (path, mtime_ns) = entry.into_dir_entry();
+            let line = DirEntry { path, mtime_ns };
             let mut bytes = serde_json::to_vec(&line).map_err(json_error)?;
             bytes.push(b'\n');
             output.write_all(&bytes)?;
@@ -129,45 +150,68 @@ impl StateDir {
 
     pub fn load_index(&self) -> Option<Index> {
         let mut shared = lock(&self.shared);
-        let (index, exists) = match self.scan_catalog() {
-            Ok(value) => value,
+        let generation = shared.reserve_generation();
+        let (index, catalog) = match self.scan_catalog(generation) {
+            Ok(Some(value)) => value,
+            Ok(None) => {
+                shared.set_catalog(None, generation);
+                shared.publish = None;
+                shared.rebuild_after = None;
+                return None;
+            }
             Err(_) => return None,
         };
-        if !exists {
-            shared.catalog = None;
-            shared.publish = None;
-            return None;
-        }
-        if let Some(publish) = self.valid_publish() {
+        shared.set_catalog(open_read(self, CATALOG_FILE).ok(), generation);
+        if let Some(publish) = self.valid_publish(&catalog, index.len()) {
             shared.publish = Some(publish);
-            shared.catalog = open_read(self, CATALOG_FILE).ok();
-            return Some(index);
+            shared.rebuild_after = None;
+        } else {
+            self.try_rebuild(&mut shared, generation, Instant::now());
         }
-        match self.rebuild_publish(&mut shared) {
-            Ok(_) => Some(index),
-            Err(_) => {
+        Some(index)
+    }
+
+    pub(crate) fn has_list(&self) -> bool {
+        lock(&self.shared).publish.is_some()
+    }
+
+    pub fn publish(&self) -> Option<Publish> {
+        self.publish_at(Instant::now())
+    }
+
+    pub fn publish_at(&self, now: Instant) -> Option<Publish> {
+        let mut shared = lock(&self.shared);
+        shared.catalog.as_ref()?;
+        if shared.rebuild_after.is_some_and(|after| now >= after) {
+            let generation = shared.current_generation;
+            self.try_rebuild(&mut shared, generation, now);
+        }
+        shared.publish.clone()
+    }
+
+    fn try_rebuild(&self, shared: &mut Shared, generation: u16, now: Instant) {
+        match self.rebuild_publish(shared, generation) {
+            Ok(()) => shared.rebuild_after = None,
+            Err(error) => {
+                log::warn!("could not rebuild the film list, trying again later: {error}");
                 shared.publish = None;
-                shared.catalog = open_read(self, CATALOG_FILE).ok();
-                Some(index)
+                shared.rebuild_after = now.checked_add(PUBLISH_REBUILD_RETRY);
             }
         }
     }
 
-    pub fn publish(&self) -> Option<Publish> {
-        let shared = lock(&self.shared);
-        shared.catalog.as_ref()?;
-        shared.publish.clone()
-    }
-
     pub fn read_record(&self, offset: u64) -> io::Result<Record> {
         let mut shared = lock(&self.shared);
+        if (offset >> 48) as u16 != shared.current_generation {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "record not found"));
+        }
         let file = match shared.catalog.as_mut() {
             Some(file) => file,
             None => {
                 return Err(io::Error::new(io::ErrorKind::NotFound, "record not found"));
             }
         };
-        file.seek(SeekFrom::Start(offset))?;
+        file.seek(SeekFrom::Start(offset & OFFSET_MASK))?;
         let mut reader = BufReader::new(&mut *file);
         match read_capped_line(&mut reader, MAX_LINE)? {
             CappedLine::End => Err(io::Error::new(io::ErrorKind::NotFound, "record not found")),
@@ -179,15 +223,13 @@ impl StateDir {
         }
     }
 
-    fn scan_catalog(&self) -> io::Result<(Index, bool)> {
+    fn scan_catalog(&self, generation: u16) -> io::Result<Option<(Index, FileSum)>> {
         let file = match open_read(self, CATALOG_FILE) {
             Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Ok((Index::new(), false));
-            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         };
-        let mut reader = BufReader::new(file);
+        let mut reader = BufReader::new(SummedFile::new(file));
         let mut index = Index::new();
         let mut offset = 0_u64;
         loop {
@@ -201,7 +243,7 @@ impl StateDir {
                 }
                 CappedLine::Line(line) => line,
             };
-            let record_offset = offset;
+            let record_offset = encode_offset(generation, offset)?;
             let line_len = u64::try_from(line.len())
                 .map_err(|_| io::Error::other("catalog line length overflow"))?;
             offset = offset
@@ -217,22 +259,18 @@ impl StateDir {
                 index.insert(record.kind, record.path.clone().into_boxed_str(), entry);
             }
         }
-        Ok((index, true))
+        Ok(Some((index, reader.into_inner().sum())))
     }
 
-    fn valid_publish(&self) -> Option<Publish> {
-        let catalog_file = open_read(self, CATALOG_FILE).ok()?;
-        let catalog_modified = catalog_file.metadata().ok()?.modified().ok()?;
-        let meta_file = open_read(self, PUBLISH_META_FILE).ok()?;
-        let meta_modified = meta_file.metadata().ok()?.modified().ok()?;
-        let meta = read_publish_meta_from(meta_file).ok()?;
-        let publish_file = open_read(self, PUBLISH_FILE).ok()?;
-        let publish_metadata = publish_file.metadata().ok()?;
-        if publish_metadata.len() != meta.len {
+    fn valid_publish(&self, catalog: &FileSum, items: usize) -> Option<Publish> {
+        let meta = read_publish_meta_from(open_read(self, PUBLISH_META_FILE).ok()?).ok()?;
+        if meta.catalog != *catalog || meta.items != items {
             return None;
         }
-        let publish_modified = publish_metadata.modified().ok()?;
-        if catalog_modified > publish_modified || catalog_modified > meta_modified {
+        let mut publish_file = SummedFile::new(open_read(self, PUBLISH_FILE).ok()?);
+        io::copy(&mut publish_file, &mut io::sink()).ok()?;
+        let publish = publish_file.sum();
+        if publish.len != meta.len || publish.sha256 != meta.sha256 {
             return None;
         }
         Some(Publish {
@@ -243,9 +281,9 @@ impl StateDir {
         })
     }
 
-    fn rebuild_publish(&self, shared: &mut Shared) -> io::Result<Publish> {
+    fn rebuild_publish(&self, shared: &mut Shared, generation: u16) -> io::Result<()> {
         let file = open_read(self, CATALOG_FILE)?;
-        let mut reader = BufReader::new(file);
+        let mut reader = BufReader::new(SummedFile::new(file));
         let mut output = PublishOutput::create(self)?;
         loop {
             match read_capped_line(&mut reader, MAX_LINE)? {
@@ -260,17 +298,11 @@ impl StateDir {
         }
         let (writer, publish) = output.finish()?;
         writer.finish()?;
-        let meta = PublishMeta {
-            len: publish.len,
-            sha256: publish.sha256.clone(),
-            items: publish.items,
-        };
-        let bytes = serde_json::to_vec(&meta).map_err(json_error)?;
-        write_atomic(self, PUBLISH_META_FILE, &bytes)?;
+        write_publish_meta(self, &publish, reader.into_inner().sum())?;
         let catalog_file = open_read(self, CATALOG_FILE)?;
-        shared.catalog = Some(catalog_file);
-        shared.publish = Some(publish.clone());
-        Ok(publish)
+        shared.set_catalog(Some(catalog_file), generation);
+        shared.publish = Some(publish);
+        Ok(())
     }
 
     fn sync_dir(&self) -> io::Result<()> {
@@ -279,10 +311,55 @@ impl StateDir {
     }
 }
 
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct FileSum {
+    len: u64,
+    sha256: String,
+}
+
+struct SummedFile {
+    file: File,
+    hash: Sha256,
+    len: u64,
+}
+
+impl SummedFile {
+    fn new(file: File) -> Self {
+        Self {
+            file,
+            hash: Sha256::new(),
+            len: 0,
+        }
+    }
+
+    fn sum(self) -> FileSum {
+        FileSum {
+            len: self.len,
+            sha256: hex_digest(&self.hash.finalize()),
+        }
+    }
+}
+
+impl Read for SummedFile {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let count = self.file.read(buffer)?;
+        self.hash.update(buffer.get(..count).unwrap_or_default());
+        self.len = self.len.saturating_add(count as u64);
+        Ok(count)
+    }
+}
+
 enum CappedLine {
     End,
     Line(Vec<u8>),
     Oversized(u64),
+}
+
+fn encode_offset(generation: u16, offset: u64) -> io::Result<u64> {
+    if offset > OFFSET_MASK {
+        return Err(io::Error::other("catalog offset overflow"));
+    }
+    Ok((u64::from(generation) << 48) | offset)
 }
 
 fn read_capped_line<R: BufRead>(reader: &mut R, limit: usize) -> io::Result<CappedLine> {
@@ -365,12 +442,17 @@ impl AtomicWriter {
         self.file.write_all(bytes)
     }
 
-    fn finish(mut self) -> io::Result<()> {
+    fn rename(&mut self) -> io::Result<()> {
         self.file.flush()?;
         self.file.get_ref().sync_all()?;
         let dir = self.state.dir.as_ref();
         dir.rename(&self.temp_name, dir, self.final_name)?;
         self.committed = true;
+        Ok(())
+    }
+
+    fn finish(mut self) -> io::Result<()> {
+        self.rename()?;
         self.state.sync_dir()
     }
 }
@@ -446,12 +528,18 @@ pub struct CatalogWriter {
     catalog: AtomicWriter,
     publish: PublishOutput,
     index: Index,
+    hash: Sha256,
     offset: u64,
+    generation: u16,
     failed: bool,
 }
 
 impl CatalogWriter {
     pub fn new(state: &StateDir) -> io::Result<Self> {
+        let generation = {
+            let mut shared = lock(&state.shared);
+            shared.reserve_generation()
+        };
         let catalog = AtomicWriter::create(state, CATALOG_FILE)?;
         let publish = PublishOutput::create(state)?;
         Ok(Self {
@@ -459,9 +547,41 @@ impl CatalogWriter {
             catalog,
             publish,
             index: Index::new(),
+            hash: Sha256::new(),
             offset: 0,
+            generation,
             failed: false,
         })
+    }
+
+    pub(crate) fn index(&self) -> &Index {
+        &self.index
+    }
+
+    pub(crate) fn without(mut self, films: &HashSet<(Kind, String)>) -> io::Result<Self> {
+        if self.failed {
+            return Err(io::Error::other("catalog writer is in a failed state"));
+        }
+        self.catalog.file.flush()?;
+        let written = open_read(&self.state, &self.catalog.temp_name)?;
+        let mut reader = BufReader::new(written);
+        let mut remaining = Self::new(&self.state)?;
+        loop {
+            match read_capped_line(&mut reader, MAX_LINE)? {
+                CappedLine::End => return Ok(remaining),
+                CappedLine::Oversized(_) => {}
+                CappedLine::Line(line) => {
+                    let record: Record = serde_json::from_slice(&line).map_err(json_error)?;
+                    let film = (record.kind, record.path);
+                    if !films.contains(&film) {
+                        remaining.push(&Record {
+                            path: film.1,
+                            ..record
+                        })?;
+                    }
+                }
+            }
+        }
     }
 
     pub fn push(&mut self, record: &Record) -> io::Result<u64> {
@@ -478,16 +598,17 @@ impl CatalogWriter {
     }
 
     fn push_inner(&mut self, record: &Record) -> io::Result<u64> {
-        let offset = self.offset;
+        let byte_offset = self.offset;
+        let offset = encode_offset(self.generation, byte_offset)?;
         let mut catalog_bytes = serde_json::to_vec(record).map_err(json_error)?;
         catalog_bytes.push(b'\n');
         let line_len = u64::try_from(catalog_bytes.len())
             .map_err(|_| io::Error::other("catalog line length overflow"))?;
-        let next_offset = self
-            .offset
+        let next_offset = byte_offset
             .checked_add(line_len)
             .ok_or_else(|| io::Error::other("catalog offset overflow"))?;
         self.catalog.write_all(&catalog_bytes)?;
+        self.hash.update(&catalog_bytes);
         self.publish.push(record)?;
         let entry = Entry {
             size: record.size,
@@ -507,25 +628,28 @@ impl CatalogWriter {
         }
         let CatalogWriter {
             state,
-            catalog,
+            mut catalog,
             publish,
             index,
-            offset: _,
+            hash,
+            offset,
+            generation,
             failed: _,
         } = self;
         let (publish_writer, publish) = publish.finish()?;
         let mut shared = lock(&state.shared);
-        catalog.finish()?;
+        catalog.rename()?;
+        shared.publish = None;
+        shared.rebuild_after = None;
+        state.sync_dir()?;
         publish_writer.finish()?;
-        let meta = PublishMeta {
-            len: publish.len,
-            sha256: publish.sha256.clone(),
-            items: publish.items,
+        let catalog_sum = FileSum {
+            len: offset,
+            sha256: hex_digest(&hash.finalize()),
         };
-        let bytes = serde_json::to_vec(&meta).map_err(json_error)?;
-        write_atomic(&state, PUBLISH_META_FILE, &bytes)?;
+        write_publish_meta(&state, &publish, catalog_sum)?;
         let catalog_file = open_read(&state, CATALOG_FILE)?;
-        shared.catalog = Some(catalog_file);
+        shared.set_catalog(Some(catalog_file), generation);
         shared.publish = Some(publish.clone());
         Ok((index, publish))
     }
@@ -614,11 +738,64 @@ pub struct DirEntry {
     pub mtime_ns: i64,
 }
 
+pub trait IntoDirEntry {
+    fn into_dir_entry(self) -> (String, i64);
+}
+
+impl IntoDirEntry for DirEntry {
+    fn into_dir_entry(self) -> (String, i64) {
+        (self.path, self.mtime_ns)
+    }
+}
+
+impl IntoDirEntry for &DirEntry {
+    fn into_dir_entry(self) -> (String, i64) {
+        (self.path.clone(), self.mtime_ns)
+    }
+}
+
+impl<P> IntoDirEntry for (P, i64)
+where
+    P: AsRef<str>,
+{
+    fn into_dir_entry(self) -> (String, i64) {
+        (self.0.as_ref().to_owned(), self.1)
+    }
+}
+
+impl<P> IntoDirEntry for (P, &i64)
+where
+    P: AsRef<str>,
+{
+    fn into_dir_entry(self) -> (String, i64) {
+        (self.0.as_ref().to_owned(), *self.1)
+    }
+}
+
+impl<P> IntoDirEntry for &(P, i64)
+where
+    P: AsRef<str>,
+{
+    fn into_dir_entry(self) -> (String, i64) {
+        (self.0.as_ref().to_owned(), self.1)
+    }
+}
+
+impl<P> IntoDirEntry for &(P, &i64)
+where
+    P: AsRef<str>,
+{
+    fn into_dir_entry(self) -> (String, i64) {
+        (self.0.as_ref().to_owned(), *self.1)
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct PublishMeta {
     len: u64,
     sha256: String,
     items: usize,
+    catalog: FileSum,
 }
 
 #[derive(Serialize)]
@@ -748,6 +925,17 @@ fn write_atomic(state: &StateDir, final_name: &'static str, bytes: &[u8]) -> io:
     output.finish()
 }
 
+fn write_publish_meta(state: &StateDir, publish: &Publish, catalog: FileSum) -> io::Result<()> {
+    let meta = PublishMeta {
+        len: publish.len,
+        sha256: publish.sha256.clone(),
+        items: publish.items,
+        catalog,
+    };
+    let bytes = serde_json::to_vec(&meta).map_err(json_error)?;
+    write_atomic(state, PUBLISH_META_FILE, &bytes)
+}
+
 fn read_publish_meta_from(file: File) -> io::Result<PublishMeta> {
     let mut bytes = Vec::new();
     file.take(MAX_META).read_to_end(&mut bytes)?;
@@ -802,13 +990,10 @@ fn read_dirs(state: &StateDir) -> io::Result<HashMap<String, i64>> {
 }
 
 fn remove_temp_leftovers(state: &StateDir) -> io::Result<()> {
-    let names: Vec<String> = match std::fs::read_dir(&state.path) {
-        Ok(entries) => entries
-            .filter_map(|entry| entry.ok())
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .collect(),
-        Err(error) => return Err(error),
-    };
+    let names: Vec<String> = std::fs::read_dir(&state.path)?
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
     for name in names {
         if is_temp_name(&name) {
             let _ = state.dir.remove_file(&name);

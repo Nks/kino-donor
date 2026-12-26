@@ -215,6 +215,49 @@ fn bad_values_name_the_variable() {
 }
 
 #[test]
+fn folders_must_not_be_the_root_folder() {
+    let temp = tempfile::tempdir().unwrap();
+    let link = temp.path().join("link");
+    std::os::unix::fs::symlink("/", &link).unwrap();
+    for name in [
+        "MOVIES_DIR",
+        "TV_DIR",
+        "STATE_DIR",
+        "TMPDIR",
+        "PLEX_DB",
+        "JELLYFIN_DB",
+        "PROBE_CACHE",
+        "HUB_CA_FILE",
+        "FFMPEG_PATH",
+        "FFPROBE_PATH",
+    ] {
+        for value in ["/", "//", "/tmp/..", link.to_str().unwrap()] {
+            let error = parse_with_token(&[(name, value)]).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!("{name}: must not be the root folder /")
+            );
+            assert_eq!(error.exit_code(), 2);
+        }
+        assert!(parse_with_token(&[(name, temp.path().to_str().unwrap())]).is_ok());
+        let in_root = link.join("kino-missing");
+        for value in ["/kino-missing", in_root.to_str().unwrap()] {
+            let parsed = parse_with_token(&[("STATE_DIR", "/state"), (name, value)]);
+            assert!(parsed.is_ok(), "{name}={value}");
+            let without_state = parse_with_token(&[(name, value)]);
+            if name == "PROBE_CACHE" {
+                assert_eq!(
+                    without_state.unwrap_err().to_string(),
+                    "PROBE_CACHE: must not lie directly in the root folder / unless STATE_DIR is set"
+                );
+            } else {
+                assert!(without_state.is_ok(), "{name}={value}");
+            }
+        }
+    }
+}
+
+#[test]
 fn booleans_accept_all_documented_spellings() {
     for value in ["1", "true", "yes", "on", "TRUE", " Yes "] {
         let (config, _) = parse_with_token(&[("ACCESS_LOG", value)]).unwrap();
@@ -249,6 +292,44 @@ fn pledged_aliases_and_precedence_match_python() {
     ])
     .unwrap();
     assert_eq!(config.pledged_mbps, 200.0);
+}
+
+#[test]
+fn unusable_speed_limits_warn_about_the_default() {
+    for name in ["PLEDGED_MBPS", "RATE_LIMIT_MBPS", "MAX_MBPS"] {
+        for raw in [".5", "~50", "fast"] {
+            let (config, warnings) = parse_with_token(&[(name, raw)]).unwrap();
+            assert_eq!(config.pledged_mbps, 300.0);
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert!(warnings[0].contains(name) && warnings[0].contains("300"));
+        }
+    }
+    for raw in ["", "0", "50 mbps"] {
+        let (_, warnings) = parse_with_token(&[("PLEDGED_MBPS", raw)]).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+}
+
+#[test]
+fn active_hours_follow_the_usage_parser() {
+    for raw in [
+        "18:00-24:00",
+        "00:00-24:00",
+        "22:00-02:00, 09:00-10:00",
+        " ",
+    ] {
+        let (config, _) = parse_with_token(&[("ACTIVE_HOURS", raw)]).unwrap();
+        assert_eq!(config.active_hours, raw.trim());
+    }
+    for (raw, reason) in [
+        ("00:00-00:00", "empty"),
+        ("24:01-02:00", "24:01"),
+        ("09:00", "09:00"),
+    ] {
+        let error = parse_with_token(&[("ACTIVE_HOURS", raw)]).unwrap_err();
+        assert_eq!(error.variable, "ACTIVE_HOURS");
+        assert!(error.message.contains(reason), "{}", error.message);
+    }
 }
 
 #[test]

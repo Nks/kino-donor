@@ -8,14 +8,19 @@
 )]
 
 use std::path::Path;
+use std::process::Command;
+use std::sync::{Mutex, Once};
 use std::time::{Duration, Instant};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use kino_donor::catalog::fnmatch::fnmatchcase;
 use kino_donor::catalog::ignore::{
-    KinoIgnore, is_excluded, parse_env, parse_exclude_patterns, parse_kinoignore,
+    KinoIgnore, Rule, is_excluded, parse_env, parse_exclude_patterns, parse_kinoignore,
 };
 use kino_donor::catalog::junk::is_junk;
+use kino_donor::catalog::scan::walk;
+use kino_donor::fsroot::MediaRoot;
+use kino_donor::types::Kind;
 use proptest::prelude::*;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -285,4 +290,329 @@ fn separated_stars_finish_in_linear_time() {
     let started = Instant::now();
     assert!(!fnmatchcase(&name, &pattern));
     assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+const IGNORE_FILE_BYTES: usize = 256 * 1024;
+const FILM_BYTES: u64 = 2 * 1024 * 1024;
+const MEMORY_CASE: &str = "KINO_TEST_IGNORE_MEMORY";
+
+struct CaptureLogger {
+    records: Mutex<Vec<String>>,
+}
+
+static CAPTURE_LOGGER: CaptureLogger = CaptureLogger {
+    records: Mutex::new(Vec::new()),
+};
+static LOGGER_ONCE: Once = Once::new();
+
+impl log::Log for CaptureLogger {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        metadata.level() <= log::Level::Warn
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if self.enabled(record.metadata()) {
+            self.records.lock().unwrap().push(record.args().to_string());
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+fn warnings_about(marker: &str) -> Vec<String> {
+    CAPTURE_LOGGER
+        .records
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|record| record.contains(marker))
+        .cloned()
+        .collect()
+}
+
+fn capture_warnings() {
+    LOGGER_ONCE.call_once(|| {
+        log::set_logger(&CAPTURE_LOGGER).unwrap();
+        log::set_max_level(log::LevelFilter::Warn);
+    });
+}
+
+fn one_letter_lines() -> Vec<u8> {
+    b"a\n".repeat(IGNORE_FILE_BYTES / 2)
+}
+
+fn largest_allowed_file(depth: usize) -> Vec<u8> {
+    let mut text = String::new();
+    for index in 0..1_000 {
+        text.push_str(&format!("{:x<260}\n", format!("{depth}-{index}-")));
+    }
+    assert!(text.len() > 250 * 1024 && text.len() <= IGNORE_FILE_BYTES);
+    text.into_bytes()
+}
+
+fn add_film(folder: &Path) {
+    let film = std::fs::File::create(folder.join("film.mkv")).unwrap();
+    film.set_len(FILM_BYTES).unwrap();
+}
+
+fn walked(root: &Path) -> Vec<String> {
+    let root = MediaRoot::open(Kind::Movies, root).unwrap();
+    let mut films: Vec<String> = walk(&root, &[])
+        .files
+        .into_iter()
+        .map(|file| file.rel)
+        .collect();
+    films.sort();
+    films
+}
+
+fn peak_kib() -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .unwrap()
+        .lines()
+        .find_map(|line| line.strip_prefix("VmHWM:"))
+        .and_then(|value| value.split_whitespace().next())
+        .and_then(|value| value.parse().ok())
+        .unwrap()
+}
+
+fn memory_in_child(case: &str, limit_kib: u64) {
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "memory_child",
+            "--nocapture",
+            "--test-threads=1",
+            "--ignored",
+        ])
+        .env(MEMORY_CASE, case)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{case}: {stdout}");
+    let used: u64 = stdout
+        .lines()
+        .find_map(|line| line.split_once("used_kib="))
+        .and_then(|(_, value)| value.trim().parse().ok())
+        .unwrap();
+    println!("{case}: {used} KiB");
+    assert!(used <= limit_kib, "{case}: {used} KiB");
+}
+
+#[test]
+#[ignore = "started by the memory tests"]
+fn memory_child() {
+    let Ok(case) = std::env::var(MEMORY_CASE) else {
+        return;
+    };
+    let temporary = tempfile::tempdir().unwrap();
+    let mut films = Some(1);
+    match case.as_str() {
+        "one_letter" => {
+            for depth in [1, 8, 40] {
+                let mut folder = temporary.path().join(format!("depth-{depth}"));
+                for _ in 1..depth {
+                    folder.push("d");
+                }
+                std::fs::create_dir_all(&folder).unwrap();
+                std::fs::write(folder.join(".kinoignore"), one_letter_lines()).unwrap();
+                add_film(&folder);
+            }
+            add_film(temporary.path());
+        }
+        "nested" => {
+            let mut folder = temporary.path().to_path_buf();
+            for depth in 0..60 {
+                std::fs::write(folder.join(".kinoignore"), largest_allowed_file(depth)).unwrap();
+                folder.push("d");
+                std::fs::create_dir(&folder).unwrap();
+            }
+            add_film(&folder);
+        }
+        "side_by_side" => {
+            films = None;
+            for index in 0..400 {
+                let folder = temporary.path().join(format!("folder-{index}"));
+                std::fs::create_dir(&folder).unwrap();
+                std::fs::write(folder.join(".kinoignore"), largest_allowed_file(index)).unwrap();
+                add_film(&folder);
+            }
+        }
+        _ => panic!("unknown case"),
+    }
+    let before = peak_kib();
+    let found = walked(temporary.path()).len();
+    println!("\nused_kib={}", peak_kib() - before);
+    if let Some(films) = films {
+        assert_eq!(found, films);
+    }
+}
+
+#[test]
+fn one_letter_lines_stay_small_at_every_depth() {
+    memory_in_child("one_letter", 4 * 1024);
+}
+
+#[test]
+fn nested_files_stay_inside_the_memory_limit() {
+    memory_in_child("nested", 40 * 1024);
+}
+
+#[test]
+fn many_files_stay_inside_the_memory_limit() {
+    memory_in_child("side_by_side", 48 * 1024);
+}
+
+#[test]
+fn a_file_over_a_limit_hides_its_folder_and_names_the_limit() {
+    capture_warnings();
+    let within = "a\n".repeat(1_000) + "# note\n\n";
+    let longest = "x".repeat(1_024);
+    for (name, text, limit) in [
+        ("rules-ok", within.clone(), None),
+        ("rules-over", within + "b\n", Some("1000 rules")),
+        ("length-ok", longest.clone(), None),
+        ("length-over", longest + "x", Some("1024 characters")),
+    ] {
+        for depth in [1, 6] {
+            let marker = format!("{name}-{depth}");
+            let temporary = tempfile::tempdir().unwrap();
+            let mut folder = temporary.path().join(&marker);
+            for _ in 1..depth {
+                folder.push("d");
+            }
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join(".kinoignore"), &text).unwrap();
+            add_film(&folder);
+            add_film(temporary.path());
+            let films = walked(temporary.path());
+            let warnings = warnings_about(&marker);
+            match limit {
+                None => {
+                    assert_eq!(films.len(), 2, "{marker}");
+                    assert!(warnings.is_empty(), "{warnings:?}");
+                }
+                Some(limit) => {
+                    assert_eq!(films, vec!["film.mkv".to_owned()], "{marker}");
+                    assert_eq!(warnings.len(), 1, "{warnings:?}");
+                    assert!(warnings[0].contains(limit), "{warnings:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_mark_is_stripped_and_utf_16_hides_the_folder() {
+    fn utf_16(text: &str, encode: fn(u16) -> [u8; 2]) -> Vec<u8> {
+        text.encode_utf16().flat_map(encode).collect()
+    }
+    capture_warnings();
+    for (name, rule, films_left) in [("anchored", "/Private", 2), ("all", "*", 1)] {
+        for (encoding, bytes) in [
+            ("plain", rule.as_bytes().to_vec()),
+            ("mark", format!("\u{feff}{rule}").into_bytes()),
+            (
+                "little",
+                utf_16(&format!("\u{feff}{rule}"), u16::to_le_bytes),
+            ),
+            ("big", utf_16(&format!("\u{feff}{rule}"), u16::to_be_bytes)),
+            ("no-mark", utf_16(rule, u16::to_le_bytes)),
+            (
+                "letters",
+                utf_16("\u{feff}\u{444}\u{438}", u16::to_le_bytes),
+            ),
+        ] {
+            let marker = format!("{name}-{encoding}");
+            let temporary = tempfile::tempdir().unwrap();
+            let folder = temporary.path().join(&marker);
+            std::fs::create_dir_all(folder.join("private")).unwrap();
+            add_film(&folder.join("private"));
+            add_film(&folder);
+            add_film(temporary.path());
+            assert_eq!(walked(temporary.path()).len(), 3, "{marker}");
+            std::fs::write(folder.join(".kinoignore"), bytes).unwrap();
+            let films = walked(temporary.path());
+            let warnings = warnings_about(&marker);
+            if matches!(encoding, "plain" | "mark") {
+                assert_eq!(films.len(), films_left, "{marker}: {films:?}");
+                assert!(warnings.is_empty(), "{warnings:?}");
+            } else {
+                assert_eq!(films, vec!["film.mkv".to_owned()], "{marker}");
+                assert_eq!(warnings.len(), 1, "{warnings:?}");
+                assert!(warnings[0].contains("not UTF-8"), "{warnings:?}");
+            }
+        }
+    }
+    assert!(parse_kinoignore(b"\xEF\xBB\xBF", &[]).skip_all);
+}
+
+#[test]
+fn a_root_file_over_a_limit_hides_the_root() {
+    let temporary = tempfile::tempdir().unwrap();
+    std::fs::create_dir(temporary.path().join("films")).unwrap();
+    add_film(&temporary.path().join("films"));
+    add_film(temporary.path());
+    assert_eq!(walked(temporary.path()).len(), 2);
+    std::fs::write(temporary.path().join(".kinoignore"), one_letter_lines()).unwrap();
+    assert!(walked(temporary.path()).is_empty());
+}
+
+#[test]
+fn slow_patterns_are_matched_quickly() {
+    let pattern = "*a".repeat(511) + "*b\n";
+    let text = pattern.repeat(IGNORE_FILE_BYTES / pattern.len());
+    let ignore = parse_kinoignore(text.as_bytes(), &[]);
+    let name = "a".repeat(255);
+    let started = Instant::now();
+    assert!(!is_excluded(&[&name, &name], &ignore.rules, false, None));
+    println!("matching took {:?}", started.elapsed());
+    assert!(started.elapsed() < Duration::from_secs(1));
+}
+
+fn long_path(first: &str) -> Vec<String> {
+    let mut parts = vec!["a".repeat(61); 64];
+    parts[0] = first.to_owned();
+    parts
+}
+
+fn repeated_rules(pattern: &str, scope: &str) -> Vec<Rule> {
+    let line = format!("{pattern}\n");
+    let text = line.repeat((IGNORE_FILE_BYTES / line.len()).min(1_000));
+    let ignore = parse_kinoignore(text.as_bytes(), &[scope.to_owned()]);
+    assert!(!ignore.skip_all);
+    ignore.rules
+}
+
+#[test]
+fn costly_rules_hide_the_path_with_one_warning() {
+    capture_warnings();
+    let set: String = ('\u{4e00}'..).take(330).collect();
+    for (name, pattern) in [
+        ("any-character", format!("/*{}\u{2603}", "?".repeat(1_000))),
+        ("character-set", format!("/*[{set}]")),
+        ("many-stars", format!("/{}b", "*a".repeat(500))),
+        ("reversed-ranges", format!("/*[{}]", "b-a".repeat(330))),
+        ("short-stars", "/*a*a*a*b".to_owned()),
+    ] {
+        let rules = repeated_rules(&pattern, name);
+        let path = long_path(name);
+        let parts: Vec<&str> = path.iter().map(String::as_str).collect();
+        let started = Instant::now();
+        let excluded = is_excluded(&parts, &rules, false, None);
+        println!(
+            "{name}: {} rules, {excluded}, {:?}",
+            rules.len(),
+            started.elapsed()
+        );
+        assert!(started.elapsed() < Duration::from_secs(5), "{name}");
+        let started = Instant::now();
+        assert!(!is_excluded(&[name, "film.mkv"], &rules, false, None));
+        println!("{name}: short path, {:?}", started.elapsed());
+        assert!(is_excluded(&parts, &rules, false, None));
+        let warnings = warnings_about(name);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains(&format!(".kinoignore in /{name} ")));
+        assert!(warnings[0].contains("10000000 matching steps"));
+    }
 }

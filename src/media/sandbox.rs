@@ -1,16 +1,26 @@
-use std::ffi::OsString;
+use std::convert::Infallible;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Write};
+use std::os::fd::AsFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{ChildStderr, ChildStdout, Command, ExitCode, Stdio};
-use std::sync::Arc;
+use std::process::{Child, ChildStderr, ChildStdout, Command, ExitCode, ExitStatus, Stdio};
+use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use landlock::{RulesetAttr, RulesetCreatedAttr};
 use rustix::process::{Resource, Rlimit, setrlimit};
+use rustix::rand::GetRandomFlags;
+
+use crate::config::LandlockMode;
+use crate::serve::permits::{Permit, Permits};
+
+const SET_UP_FAILED: u8 = 125;
+const SLOT_CHECK_INTERVAL: Duration = Duration::from_millis(100);
+const REAP_WAIT: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
@@ -44,6 +54,7 @@ pub struct ChildSpec<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChildOutput {
     pub status_ok: bool,
+    pub set_up_failed: bool,
     pub stdout: Vec<u8>,
     pub stderr_tail: String,
 }
@@ -53,15 +64,81 @@ pub enum ChildError {
     Timeout,
     Spawn,
     OutputTooLarge,
+    Stopped,
 }
 
-pub fn run(spec: ChildSpec) -> Result<ChildOutput, ChildError> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlotError {
+    Stopped,
+    Busy,
+}
+
+#[derive(Debug)]
+pub struct MediaSlot {
+    _permit: Permit,
+}
+
+static MEDIA_SLOT: LazyLock<Permits> = LazyLock::new(|| Permits::new(1));
+static STUCK_CHILDREN: Mutex<Vec<Child>> = Mutex::new(Vec::new());
+
+pub fn has_stuck_children() -> bool {
+    let mut children = STUCK_CHILDREN
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    children.retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+    !children.is_empty()
+}
+
+pub fn media_slot(
+    is_stopped: &dyn Fn() -> bool,
+    limit: Option<Duration>,
+) -> Result<MediaSlot, SlotError> {
+    let started = Instant::now();
+    loop {
+        if is_stopped() {
+            return Err(SlotError::Stopped);
+        }
+        if has_stuck_children() {
+            return Err(SlotError::Busy);
+        }
+        let left = limit.map(|limit| limit.saturating_sub(started.elapsed()));
+        let wait = left.map_or(SLOT_CHECK_INTERVAL, |left| left.min(SLOT_CHECK_INTERVAL));
+        if let Some(permit) = MEDIA_SLOT.acquire(wait) {
+            if has_stuck_children() {
+                return Err(SlotError::Busy);
+            }
+            return Ok(MediaSlot { _permit: permit });
+        }
+        if left.is_some_and(|left| left.is_zero()) {
+            return Err(SlotError::Busy);
+        }
+    }
+}
+
+pub fn run(
+    _slot: &MediaSlot,
+    spec: ChildSpec,
+    landlock: LandlockMode,
+    is_stopped: &dyn Fn() -> bool,
+) -> Result<ChildOutput, ChildError> {
+    let deadline = Instant::now()
+        .checked_add(spec.timeout)
+        .unwrap_or_else(Instant::now);
     let cpu_seconds = spec
         .limits
         .cpu_seconds
         .unwrap_or_else(|| spec.timeout.as_secs().max(1));
+    let mut mark = [0u8; 16];
+    if rustix::rand::getrandom(&mut mark, GetRandomFlags::empty()) != Ok(mark.len()) {
+        return Err(ChildError::Spawn);
+    }
+    let mark = format!("{:032x}", u128::from_ne_bytes(mark));
     let mut cmd = Command::new(sandbox_exe());
     cmd.arg("sandbox-exec");
+    cmd.arg("--failure-mark");
+    cmd.arg(&mark);
+    cmd.arg("--parent-pid");
+    cmd.arg(std::process::id().to_string());
     cmd.arg("--memory-mb");
     cmd.arg(spec.limits.memory_mb.to_string());
     cmd.arg("--cpu-seconds");
@@ -70,6 +147,8 @@ pub fn run(spec: ChildSpec) -> Result<ChildOutput, ChildError> {
     cmd.arg(spec.limits.file_size_bytes.to_string());
     cmd.arg("--nofile");
     cmd.arg(spec.limits.max_open_files.to_string());
+    cmd.arg("--landlock");
+    cmd.arg(landlock.as_str());
     if let Some(out_dir) = spec.out_dir {
         cmd.arg("--out-dir");
         cmd.arg(out_dir);
@@ -83,167 +162,195 @@ pub fn run(spec: ChildSpec) -> Result<ChildOutput, ChildError> {
     cmd.env_clear();
     cmd.process_group(0);
     let mut child = cmd.spawn().map_err(|_| ChildError::Spawn)?;
-    let pid = child.id();
-    let Some(stdout_pipe) = child.stdout.take() else {
-        kill_group(pid);
-        let _ = child.wait();
+    let (Some(stdout_pipe), Some(stderr_pipe)) = (child.stdout.take(), child.stderr.take()) else {
+        reap(child);
         return Err(ChildError::Spawn);
     };
-    let Some(stderr_pipe) = child.stderr.take() else {
-        kill_group(pid);
-        let _ = child.wait();
-        return Err(ChildError::Spawn);
-    };
+    set_nonblocking(&stdout_pipe);
+    set_nonblocking(&stderr_pipe);
     let overflow = Arc::new(AtomicBool::new(false));
     let stdout_overflow = Arc::clone(&overflow);
     let stdout_reader = thread::Builder::new()
         .name("sandbox-stdout".to_owned())
-        .spawn(move || read_stdout(stdout_pipe, spec.max_stdout, &stdout_overflow));
+        .spawn(move || read_stdout(stdout_pipe, spec.max_stdout, &stdout_overflow, deadline));
     let stdout_handle = match stdout_reader {
         Ok(handle) => handle,
         Err(_) => {
-            kill_group(pid);
-            let _ = child.wait();
+            reap(child);
             return Err(ChildError::Spawn);
         }
     };
     let stderr_reader = thread::Builder::new()
         .name("sandbox-stderr".to_owned())
-        .spawn(move || read_stderr(stderr_pipe));
+        .spawn(move || read_stderr(stderr_pipe, deadline));
     let stderr_handle = match stderr_reader {
         Ok(handle) => handle,
         Err(_) => {
-            kill_group(pid);
-            let _ = child.wait();
-            let _ = stdout_handle.join();
+            reap(child);
             return Err(ChildError::Spawn);
         }
     };
-    let deadline = Instant::now()
-        .checked_add(spec.timeout)
-        .unwrap_or_else(Instant::now);
     let mut timed_out = false;
-    let mut overflowed = false;
-    loop {
-        if overflow.load(Ordering::Relaxed) {
-            kill_group(pid);
-            overflowed = true;
+    let mut stopped = false;
+    while !overflow.load(Ordering::Relaxed) && matches!(child.try_wait(), Ok(None)) {
+        if Instant::now() >= deadline {
+            timed_out = true;
             break;
         }
-        match child.try_wait() {
-            Ok(Some(_status)) => break,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    kill_group(pid);
-                    timed_out = true;
-                    break;
-                }
-                thread::sleep(Duration::from_millis(10));
-            }
-            Err(_) => {
-                kill_group(pid);
-                break;
-            }
+        if is_stopped() {
+            stopped = true;
+            break;
         }
+        thread::sleep(Duration::from_millis(10));
     }
-    let status = child.wait();
+    let status = reap(child);
+    if stopped {
+        return Err(ChildError::Stopped);
+    }
+    let Some(status) = status else {
+        return Err(ChildError::Timeout);
+    };
     let stdout = stdout_handle.join().unwrap_or_default();
     let stderr_tail = stderr_handle.join().unwrap_or_default();
-    if overflowed {
+    if overflow.load(Ordering::Relaxed) {
         return Err(ChildError::OutputTooLarge);
     }
     if timed_out {
         return Err(ChildError::Timeout);
     }
-    match status {
-        Ok(status) => Ok(ChildOutput {
-            status_ok: status.success(),
-            stdout,
-            stderr_tail: String::from_utf8_lossy(&stderr_tail).into_owned(),
-        }),
-        Err(_) => Err(ChildError::Spawn),
+    let stderr_tail = String::from_utf8_lossy(&stderr_tail);
+    let set_up_error = stderr_tail.strip_suffix(&format!("{mark}\n"));
+    Ok(ChildOutput {
+        status_ok: status.success(),
+        set_up_failed: set_up_error.is_some(),
+        stdout,
+        stderr_tail: set_up_error.unwrap_or(&stderr_tail).to_owned(),
+    })
+}
+
+fn reap(mut child: Child) -> Option<ExitStatus> {
+    kill_group(child.id());
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) if started.elapsed() < REAP_WAIT => thread::sleep(Duration::from_millis(10)),
+            _ => break,
+        }
+    }
+    log::warn!(
+        "media process {} is still there after the kill; no other film is read until it ends",
+        child.id()
+    );
+    STUCK_CHILDREN
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(child);
+    None
+}
+
+pub fn hide_from_children() {
+    let _ = rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable);
+}
+
+#[doc(hidden)]
+pub fn set_test_sandbox_exe(path: PathBuf) {
+    if let Ok(mut guard) = TEST_SANDBOX_EXE.lock() {
+        *guard = Some(path);
     }
 }
 
+static TEST_SANDBOX_EXE: Mutex<Option<PathBuf>> = Mutex::new(None);
+
 pub fn exec_main(args: &[OsString]) -> ExitCode {
-    let mut memory_mb = Limits::default().memory_mb;
-    let mut cpu_seconds: Option<u64> = None;
-    let mut file_size_bytes = Limits::default().file_size_bytes;
-    let mut max_open_files = Limits::default().max_open_files;
-    let mut out_dir: Option<PathBuf> = None;
-    let mut program: Option<OsString> = None;
-    let mut program_args: Vec<OsString> = Vec::new();
-    let mut iter = args.iter();
-    while let Some(arg) = iter.next() {
-        if arg.as_os_str() == "--" {
-            program = iter.next().cloned();
-            program_args = iter.cloned().collect();
-            break;
-        }
-        let Some(value) = iter.next() else {
-            return ExitCode::from(2);
-        };
-        match arg.to_str() {
-            Some("--memory-mb") => {
-                let Some(parsed) = parse_u64(value) else {
-                    return ExitCode::from(2);
-                };
-                memory_mb = parsed;
-            }
-            Some("--cpu-seconds") => {
-                let Some(parsed) = parse_u64(value) else {
-                    return ExitCode::from(2);
-                };
-                cpu_seconds = Some(parsed);
-            }
-            Some("--file-size-bytes") => {
-                let Some(parsed) = parse_u64(value) else {
-                    return ExitCode::from(2);
-                };
-                file_size_bytes = parsed;
-            }
-            Some("--nofile") => {
-                let Some(parsed) = parse_u64(value).and_then(|v| u32::try_from(v).ok()) else {
-                    return ExitCode::from(2);
-                };
-                max_open_files = parsed;
-            }
-            Some("--out-dir") => {
-                out_dir = Some(PathBuf::from(value));
-            }
-            _ => return ExitCode::from(2),
-        }
-    }
-    let Some(program) = program else {
-        return ExitCode::from(2);
+    let (mark, args) = match args {
+        [option, mark, args @ ..] if option == "--failure-mark" => (Some(mark), args),
+        _ => (None, args),
     };
-    set_limit(Resource::As, memory_mb.saturating_mul(1024 * 1024));
-    set_limit(Resource::Cpu, cpu_seconds.unwrap_or(20));
-    set_limit(Resource::Fsize, file_size_bytes);
-    set_limit(Resource::Nofile, u64::from(max_open_files));
-    set_limit(Resource::Core, 0);
+    let Err(message) = enter(args);
+    eprintln!("sandbox-exec: {message}");
+    if let Some(mark) = mark {
+        eprintln!("{}", mark.display());
+    }
+    ExitCode::from(SET_UP_FAILED)
+}
+
+fn enter(args: &[OsString]) -> Result<Infallible, String> {
+    let Limits {
+        mut memory_mb,
+        mut file_size_bytes,
+        mut max_open_files,
+        ..
+    } = Limits::default();
+    let mut cpu_seconds: u64 = 20;
+    let mut parent_pid: Option<i32> = None;
+    let mut landlock = LandlockMode::Auto;
+    let mut out_dir: Option<PathBuf> = None;
+    let mut iter = args.iter();
+    let program = loop {
+        let (Some(option), Some(value)) = (iter.next(), iter.next()) else {
+            return Err("incomplete arguments".to_owned());
+        };
+        match option.to_str() {
+            Some("--") => break Path::new(value),
+            Some("--parent-pid") => parent_pid = Some(parse(value)?),
+            Some("--memory-mb") => memory_mb = parse(value)?,
+            Some("--cpu-seconds") => cpu_seconds = parse(value)?,
+            Some("--file-size-bytes") => file_size_bytes = parse(value)?,
+            Some("--nofile") => max_open_files = parse(value)?,
+            Some("--landlock") => {
+                landlock = match value.to_str() {
+                    Some("auto") => LandlockMode::Auto,
+                    Some("off") => LandlockMode::Off,
+                    Some("require") => LandlockMode::Require,
+                    _ => return Err("invalid arguments".to_owned()),
+                };
+            }
+            Some("--out-dir") => out_dir = Some(PathBuf::from(value)),
+            _ => return Err("invalid arguments".to_owned()),
+        }
+    };
+    die_with_parent(parent_pid)?;
+    for (resource, value, name) in [
+        (
+            Resource::As,
+            memory_mb.saturating_mul(1024 * 1024),
+            "address-space",
+        ),
+        (Resource::Cpu, cpu_seconds, "cpu"),
+        (Resource::Fsize, file_size_bytes, "file-size"),
+        (Resource::Nofile, u64::from(max_open_files), "open-file"),
+        (Resource::Core, 0, "core"),
+    ] {
+        set_limit(resource, value).map_err(|error| format!("cannot set {name} limit: {error}"))?;
+    }
     let _ = rustix::process::nice(19);
-    let _ = std::fs::write("/proc/self/oom_score_adj", "1000");
-    let program_path = Path::new(&program);
-    apply_landlock(program_path, out_dir.as_deref());
-    let mut cmd = Command::new(program_path);
-    cmd.args(&program_args);
-    let error = cmd.exec();
-    eprintln!("sandbox-exec: {error}");
-    ExitCode::from(127)
+    File::options()
+        .write(true)
+        .open("/proc/self/oom_score_adj")
+        .and_then(|mut file| file.write_all(b"1000"))
+        .map_err(|error| format!("cannot set oom_score_adj: {error}"))?;
+    apply_landlock(program, out_dir.as_deref(), landlock)?;
+    apply_seccomp(out_dir.is_some())?;
+    Err(Command::new(program).args(iter).exec().to_string())
+}
+
+fn die_with_parent(parent_pid: Option<i32>) -> Result<(), String> {
+    let parent = || rustix::process::getppid().map(rustix::process::Pid::as_raw_pid);
+    let expected = parent_pid.or_else(parent);
+    rustix::process::set_parent_process_death_signal(Some(rustix::process::Signal::KILL))
+        .map_err(|error| format!("cannot set the parent-death signal: {error}"))?;
+    if parent() != expected {
+        return Err("the parent process is gone".to_owned());
+    }
+    Ok(())
 }
 
 fn sandbox_exe() -> PathBuf {
-    if let Ok(current) = std::env::current_exe() {
-        if current.file_name().is_some_and(|name| name == "kino-donor") {
-            return current;
-        }
-        if let Some(parent) = current.parent().and_then(|dir| dir.parent()) {
-            let candidate = parent.join("kino-donor");
-            if candidate.is_file() {
-                return candidate;
-            }
-        }
+    if let Ok(guard) = TEST_SANDBOX_EXE.lock()
+        && let Some(path) = guard.as_ref()
+    {
+        return path.clone();
     }
     PathBuf::from("/proc/self/exe")
 }
@@ -258,21 +365,35 @@ fn kill_group(pid: u32) {
     let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
 }
 
-fn parse_u64(value: &OsString) -> Option<u64> {
-    value.to_str()?.parse().ok()
+fn parse<T: FromStr>(value: &OsStr) -> Result<T, String> {
+    value
+        .to_str()
+        .and_then(|value| value.parse().ok())
+        .ok_or_else(|| "invalid arguments".to_owned())
 }
 
-fn set_limit(resource: Resource, value: u64) {
-    let _ = setrlimit(
+fn set_nonblocking(fd: &impl AsFd) {
+    if let Ok(flags) = rustix::fs::fcntl_getfl(fd.as_fd()) {
+        let _ = rustix::fs::fcntl_setfl(fd.as_fd(), flags | rustix::fs::OFlags::NONBLOCK);
+    }
+}
+
+fn set_limit(resource: Resource, value: u64) -> Result<(), rustix::io::Errno> {
+    setrlimit(
         resource,
         Rlimit {
             current: Some(value),
             maximum: Some(value),
         },
-    );
+    )
 }
 
-fn read_stdout(mut pipe: ChildStdout, max_stdout: usize, overflow: &AtomicBool) -> Vec<u8> {
+fn read_stdout(
+    mut pipe: ChildStdout,
+    max_stdout: usize,
+    overflow: &AtomicBool,
+    deadline: Instant,
+) -> Vec<u8> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 8192];
     loop {
@@ -287,13 +408,19 @@ fn read_stdout(mut pipe: ChildStdout, max_stdout: usize, overflow: &AtomicBool) 
                     buf.extend_from_slice(slice);
                 }
             }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
             Err(_) => break,
         }
     }
     buf
 }
 
-fn read_stderr(mut pipe: ChildStderr) -> Vec<u8> {
+fn read_stderr(mut pipe: ChildStderr, deadline: Instant) -> Vec<u8> {
     const TAIL: usize = 4096;
     let mut buf = Vec::new();
     let mut chunk = [0u8; 8192];
@@ -309,106 +436,44 @@ fn read_stderr(mut pipe: ChildStderr) -> Vec<u8> {
                     }
                 }
             }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
             Err(_) => break,
         }
     }
     buf
 }
 
-fn apply_landlock(program: &Path, out_dir: Option<&Path>) {
-    let Some(ruleset) =
-        build_ruleset(program, out_dir, true).or_else(|| build_ruleset(program, out_dir, false))
-    else {
-        return;
-    };
-    let _ = ruleset.restrict_self();
-}
-
-fn build_ruleset(
+fn apply_landlock(
     program: &Path,
     out_dir: Option<&Path>,
-    with_net: bool,
-) -> Option<landlock::RulesetCreated> {
-    let mut ruleset = landlock::Ruleset::default()
-        .handle_access(all_fs_access())
-        .ok()?;
-    if with_net {
-        ruleset = ruleset.handle_access(all_net_access()).ok()?;
-    }
-    let mut ruleset = ruleset.create().ok()?;
-    for ancestor in program.ancestors().skip(1) {
-        ruleset = add_rule(ruleset, ancestor, landlock::AccessFs::Execute.into())?;
-    }
-    ruleset = add_rule(
-        ruleset,
-        program,
-        landlock::AccessFs::ReadFile | landlock::AccessFs::Execute,
-    )?;
-    for dir in ["/lib", "/usr/lib", "/lib64", "/usr/lib64"] {
-        if std::fs::metadata(dir).is_ok() {
-            ruleset = add_rule(
-                ruleset,
-                Path::new(dir),
-                landlock::AccessFs::ReadFile
-                    | landlock::AccessFs::ReadDir
-                    | landlock::AccessFs::Execute,
-            )?;
-        }
-    }
-    if let Some(dir) = out_dir {
-        for ancestor in dir.ancestors().skip(1) {
-            ruleset = add_rule(ruleset, ancestor, landlock::AccessFs::Execute.into())?;
-        }
-        ruleset = add_rule(
-            ruleset,
-            dir,
-            landlock::AccessFs::ReadFile
-                | landlock::AccessFs::ReadDir
-                | landlock::AccessFs::WriteFile
-                | landlock::AccessFs::Truncate
-                | landlock::AccessFs::MakeReg,
-        )?;
-    }
-    Some(ruleset)
+    mode: LandlockMode,
+) -> Result<(), String> {
+    let libraries = ["/lib", "/usr/lib", "/lib64", "/usr/lib64"].map(PathBuf::from);
+    let mut execute = vec![program.to_path_buf()];
+    execute.extend(libraries.iter().cloned());
+    let policy = crate::landlock::Policy {
+        read: libraries.to_vec(),
+        execute,
+        write: out_dir.map(Path::to_path_buf).into_iter().collect(),
+        ..Default::default()
+    };
+    crate::landlock::enforce(&policy, mode)
+        .map(|_| ())
+        .map_err(|error| error.to_string())
 }
 
-fn all_fs_access() -> landlock::BitFlags<landlock::AccessFs> {
-    landlock::AccessFs::Execute
-        | landlock::AccessFs::WriteFile
-        | landlock::AccessFs::ReadFile
-        | landlock::AccessFs::ReadDir
-        | landlock::AccessFs::RemoveDir
-        | landlock::AccessFs::RemoveFile
-        | landlock::AccessFs::MakeChar
-        | landlock::AccessFs::MakeDir
-        | landlock::AccessFs::MakeReg
-        | landlock::AccessFs::MakeSock
-        | landlock::AccessFs::MakeFifo
-        | landlock::AccessFs::MakeBlock
-        | landlock::AccessFs::MakeSym
-        | landlock::AccessFs::Refer
-        | landlock::AccessFs::Truncate
-        | landlock::AccessFs::IoctlDev
-        | landlock::AccessFs::ResolveUnix
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn apply_seccomp(_may_write: bool) -> Result<(), String> {
+    Err("seccomp is not supported on this architecture".to_owned())
 }
 
-fn all_net_access() -> landlock::BitFlags<landlock::AccessNet> {
-    landlock::AccessNet::BindTcp
-        | landlock::AccessNet::ConnectTcp
-        | landlock::AccessNet::BindUdp
-        | landlock::AccessNet::ConnectSendUdp
-}
-
-fn add_rule(
-    ruleset: landlock::RulesetCreated,
-    path: &Path,
-    access: landlock::BitFlags<landlock::AccessFs>,
-) -> Option<landlock::RulesetCreated> {
-    if std::fs::metadata(path).is_err() {
-        return Some(ruleset);
-    }
-    let fd = landlock::PathFd::new(path).ok()?;
-    ruleset
-        .add_rule(landlock::PathBeneath::new(fd, access))
-        .ok()
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn apply_seccomp(may_write: bool) -> Result<(), String> {
+    let self_pid = rustix::process::getpid().as_raw_pid();
+    super::syscalls::apply_seccomp(self_pid, may_write)
 }

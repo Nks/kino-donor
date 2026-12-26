@@ -1,31 +1,35 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::sandbox::{self, ChildError, ChildSpec, Limits};
+use super::is_refusal;
+use super::sandbox::{self, ChildError, ChildSpec, Limits, MediaSlot, SlotError};
 use crate::config::Config;
-use crate::fsroot::{FsError, MediaRoot, normalize_rel};
-use crate::shutdown::Stop;
-use crate::types::{Kind, SubTrack};
+use crate::fsroot::{FileId, FsError, MediaRoot, OpenFile, normalize_rel};
+use crate::types::{Kind, SubTrack, VIDEO_EXTENSIONS};
 
 pub const MAX_SUB_TRACK_BYTES: usize = 5 * 1024 * 1024;
 pub const MAX_SUB_TOTAL_BYTES: usize = 15 * 1024 * 1024;
 
 const MIN_MAX_TRACK_BYTES: usize = 65_536;
 const MAX_EMBEDDED_TRACKS: usize = 12;
+const MAX_TRACKS: usize = 256;
+const MAX_FOLDER_ENTRIES: usize = 50_000;
+const FFMPEG_OUTPUT_BYTES: u64 = 6 * 1024 * 1024;
+const FFMPEG_FILE_SIZE_HEADROOM_BYTES: u64 = 1024 * 1024;
+const STDERR_TAIL_BYTES: usize = 300;
 const FAILURE_CACHE_MAX: usize = 2_048;
+const FAILURE_COST_FACTOR: u32 = 10;
 const TEMP_PREFIX: &str = "vkd_sub_";
-const VIDEO_EXTENSIONS: [&str; 7] = ["mkv", "mp4", "m4v", "avi", "ts", "webm", "mov"];
 const SUBTITLE_EXTENSIONS: [&str; 4] = ["srt", "ass", "ssa", "vtt"];
 const TEXT_SUBTITLE_CODECS: [&str; 9] = [
     "subrip", "srt", "ass", "ssa", "webvtt", "vtt", "mov_text", "text", "utf8",
@@ -33,7 +37,7 @@ const TEXT_SUBTITLE_CODECS: [&str; 9] = [
 
 pub struct SubsCtx<'a> {
     pub config: &'a Config,
-    pub stop: &'a Stop,
+    pub is_stopped: &'a dyn Fn() -> bool,
     pub failures: &'a FailureMemory,
     pub is_excluded: &'a dyn Fn(&str, bool) -> bool,
 }
@@ -49,7 +53,8 @@ struct FailureKey {
 #[derive(Debug)]
 struct FailureEntry {
     at: Instant,
-    error: &'static str,
+    cost: Duration,
+    error: Option<&'static str>,
 }
 
 #[derive(Debug, Default)]
@@ -74,17 +79,17 @@ impl FailureMemory {
         lock(&self.entries).is_empty()
     }
 
-    fn cached(&self, key: &FailureKey, retry: Duration) -> Option<&'static str> {
+    fn cached(&self, key: &FailureKey, retry: Duration) -> Option<Option<&'static str>> {
         let mut entries = lock(&self.entries);
-        let (at, error) = entries.get(key).map(|entry| (entry.at, entry.error))?;
-        if at.elapsed() < retry {
-            return Some(error);
+        let entry = entries.get(key)?;
+        if entry.at.elapsed() < retry.max(entry.cost.saturating_mul(FAILURE_COST_FACTOR)) {
+            return Some(entry.error);
         }
         entries.remove(key);
         None
     }
 
-    fn remember(&self, key: FailureKey, error: &'static str) {
+    fn remember(&self, key: FailureKey, error: Option<&'static str>, cost: Duration) {
         let mut entries = lock(&self.entries);
         if entries.len() >= FAILURE_CACHE_MAX {
             entries.clear();
@@ -93,10 +98,16 @@ impl FailureMemory {
             key,
             FailureEntry {
                 at: Instant::now(),
+                cost,
                 error,
             },
         );
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubsError {
+    Stopped,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -104,88 +115,8 @@ pub struct SubsReply {
     pub ok: bool,
     pub error: Option<&'static str>,
     pub tracks: Vec<SubTrack>,
-}
-
-impl SubsReply {
-    pub fn write_json(&self, out: &mut impl Write) -> io::Result<()> {
-        out.write_all(b"{")?;
-        write_json_string(out, "ok")?;
-        out.write_all(b": ")?;
-        write_bool(out, self.ok)?;
-        if !self.ok {
-            out.write_all(b", \"partial\": true, \"error\": ")?;
-            match self.error {
-                Some(error) => write_json_string(out, error)?,
-                None => out.write_all(b"null")?,
-            }
-        }
-        out.write_all(b", \"tracks\": [")?;
-        for (index, track) in self.tracks.iter().enumerate() {
-            if index > 0 {
-                out.write_all(b", ")?;
-            }
-            write_track_json(out, track)?;
-        }
-        out.write_all(b"]}\n")
-    }
-}
-
-fn write_bool(out: &mut impl Write, value: bool) -> io::Result<()> {
-    if value {
-        out.write_all(b"true")
-    } else {
-        out.write_all(b"false")
-    }
-}
-
-fn write_track_json(out: &mut impl Write, track: &SubTrack) -> io::Result<()> {
-    out.write_all(b"{\"ext\": ")?;
-    write_json_string(out, &track.ext)?;
-    out.write_all(b", \"lang\": ")?;
-    write_json_string(out, &track.lang)?;
-    out.write_all(b", \"title\": ")?;
-    write_json_string(out, &track.title)?;
-    out.write_all(b", \"forced\": ")?;
-    write_bool(out, track.forced)?;
-    out.write_all(b", \"default\": ")?;
-    write_bool(out, track.default)?;
-    out.write_all(b", \"source\": ")?;
-    write_json_string(out, track.source)?;
-    out.write_all(b", \"data_b64\": ")?;
-    write_json_string(out, &track.data_b64)?;
-    out.write_all(b"}")
-}
-
-fn write_json_string(out: &mut impl Write, text: &str) -> io::Result<()> {
-    out.write_all(b"\"")?;
-    for character in text.chars() {
-        match character {
-            '"' => out.write_all(b"\\\"")?,
-            '\\' => out.write_all(b"\\\\")?,
-            '\u{08}' => out.write_all(b"\\b")?,
-            '\t' => out.write_all(b"\\t")?,
-            '\n' => out.write_all(b"\\n")?,
-            '\u{0c}' => out.write_all(b"\\f")?,
-            '\r' => out.write_all(b"\\r")?,
-            ' '..='~' => {
-                let mut buffer = [0u8; 4];
-                let encoded = character.encode_utf8(&mut buffer);
-                out.write_all(encoded.as_bytes())?;
-            }
-            _ => write_unicode_escape(out, character as u32)?,
-        }
-    }
-    out.write_all(b"\"")
-}
-
-fn write_unicode_escape(out: &mut impl Write, code: u32) -> io::Result<()> {
-    if code <= 0xffff {
-        return write!(out, "\\u{code:04x}");
-    }
-    let value = code - 0x1_0000;
-    let high = 0xd800 + (value >> 10);
-    let low = 0xdc00 + (value & 0x3ff);
-    write!(out, "\\u{high:04x}\\u{low:04x}")
+    #[serde(skip)]
+    pub partial: bool,
 }
 
 pub fn guess_lang(label: &str, fallback: &str) -> (String, bool) {
@@ -196,9 +127,8 @@ pub fn guess_lang(label: &str, fallback: &str) -> (String, bool) {
     if language.is_none() {
         let tokens = low
             .split(|character| !is_language_token(character))
-            .filter(|token| !token.is_empty())
-            .collect::<Vec<_>>();
-        for token in tokens.into_iter().rev() {
+            .filter(|token| !token.is_empty());
+        for token in tokens.rev() {
             if let Some(mapped) = language_from_map(token) {
                 language = Some(mapped);
                 break;
@@ -230,24 +160,19 @@ fn is_language_token(character: char) -> bool {
 }
 
 fn has_forced_marker(label: &str) -> bool {
-    for marker in ["forced", "форс", "надписи", "signs"] {
-        for (start, _) in label.match_indices(marker) {
-            let end = start + marker.len();
-            let before = label.get(..start).and_then(|part| part.chars().next_back());
-            let after = label.get(end..).and_then(|part| part.chars().next());
-            if is_marker_boundary(before) && is_marker_boundary(after) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn is_marker_boundary(character: Option<char>) -> bool {
-    match character {
-        None => true,
-        Some(character) => character == '_' || !character.is_alphanumeric(),
-    }
+    let boundary = |character: Option<char>| {
+        character.is_none_or(|character| character == '_' || !character.is_alphanumeric())
+    };
+    ["forced", "форс", "надписи", "signs"]
+        .into_iter()
+        .any(|marker| {
+            label.match_indices(marker).any(|(start, _)| {
+                let end = start + marker.len();
+                let before = label.get(..start).and_then(|part| part.chars().next_back());
+                let after = label.get(end..).and_then(|part| part.chars().next());
+                boundary(before) && boundary(after)
+            })
+        })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -261,85 +186,145 @@ enum NodeKind {
 struct ResolvedNode {
     rel: String,
     kind: NodeKind,
+    id: FileId,
+}
+
+impl ResolvedNode {
+    fn open(&self, root: &MediaRoot) -> Result<OpenFile, FsError> {
+        root.open_checked(&self.rel, self.id)
+    }
 }
 
 #[derive(Debug, Clone)]
 struct EntryInfo {
     name: String,
-    resolved: ResolvedNode,
+    resolved: Option<ResolvedNode>,
     excluded: bool,
 }
 
-pub fn extract(ctx: &SubsCtx<'_>, root: &MediaRoot, rel: &str, max_bytes: usize) -> SubsReply {
-    sweep_leftovers(&ctx.config.tmpdir);
+pub fn extract(
+    ctx: &SubsCtx<'_>,
+    root: &MediaRoot,
+    rel: &str,
+    max_bytes: usize,
+) -> Result<SubsReply, SubsError> {
+    let mut left_out = 0usize;
+    let reply = collect(ctx, root, rel, max_bytes, &mut left_out);
+    if left_out > 0 {
+        log::warn!(
+            "{left_out} subtitle tracks left out for {}",
+            escape_log(rel)
+        );
+    }
+    reply
+}
+
+fn collect(
+    ctx: &SubsCtx<'_>,
+    root: &MediaRoot,
+    rel: &str,
+    max_bytes: usize,
+    left_out: &mut usize,
+) -> Result<SubsReply, SubsError> {
     let mut tracks = Vec::new();
     let mut total_bytes = 0usize;
-    if ctx.stop.is_set() {
-        return error_reply("stopped", tracks);
+    if (ctx.is_stopped)() {
+        return Err(SubsError::Stopped);
     }
     let Some(normalized) = normalize_rel(rel) else {
-        return error_reply("not_allowed", tracks);
+        return Ok(error_reply("not_allowed", tracks));
     };
     let Some(target) = resolve_path(root, &normalized) else {
-        return error_reply("not_found", tracks);
+        return Ok(error_reply("not_found", tracks));
     };
     let target_excluded = (ctx.is_excluded)(&normalized, false)
         || (target.rel != normalized && (ctx.is_excluded)(&target.rel, false));
     if target_excluded {
-        return error_reply("not_allowed", tracks);
+        return Ok(error_reply("not_allowed", tracks));
     }
-    let target_name = file_name(&target.rel);
+    let target_name = target.rel.rsplit('/').next().unwrap_or(&target.rel);
     let (target_stem, target_extension) = split_name(target_name);
-    if target.kind != NodeKind::File
-        || target_extension.is_empty()
-        || !is_video_extension(target_extension)
-    {
-        return error_reply("not_allowed", tracks);
+    if target.kind != NodeKind::File || !is_video_extension(target_extension) {
+        return Ok(error_reply("not_allowed", tracks));
     }
     let target_stem = target_stem.to_owned();
     let target_stem_low = target_stem.to_lowercase();
-    let parent = parent_rel(&target.rel);
+    let parent = match target.rel.rsplit_once('/') {
+        Some((parent, _)) => parent.to_owned(),
+        None => String::new(),
+    };
     let max_track_bytes = if max_bytes == 0 {
         MAX_SUB_TRACK_BYTES
     } else {
         max_bytes.clamp(MIN_MAX_TRACK_BYTES, MAX_SUB_TRACK_BYTES)
     };
     let parent_entries = list_entries(ctx, root, &parent);
+    let parent_path = root.path().join(&parent);
     let sibling_videos = parent_entries.as_ref().map_or(1, |entries| {
         entries
             .iter()
-            .filter(|entry| entry.resolved.kind == NodeKind::File && is_video_name(&entry.name))
+            .filter(|entry| {
+                is_video_name(&entry.name)
+                    && std::fs::metadata(parent_path.join(&entry.name))
+                        .is_ok_and(|metadata| metadata.is_file())
+            })
             .count()
     });
     let single_video_dir = sibling_videos <= 1;
     let mut candidate_dirs = Vec::new();
     if !(ctx.is_excluded)(&parent, true) {
-        candidate_dirs.push(ResolvedNode {
-            rel: parent.clone(),
-            kind: NodeKind::Directory,
-        });
         if let Some(entries) = &parent_entries {
             for entry in entries {
-                if entry.resolved.kind == NodeKind::Directory
+                let Some(resolved) = &entry.resolved else {
+                    continue;
+                };
+                if resolved.kind == NodeKind::Directory
                     && is_subtitle_directory(&entry.name)
                     && !entry.excluded
                 {
-                    candidate_dirs.push(entry.resolved.clone());
+                    let alias = if parent.is_empty() {
+                        entry.name.clone()
+                    } else {
+                        format!("{parent}/{}", entry.name)
+                    };
+                    candidate_dirs.push((resolved.rel.clone(), alias, None));
                 }
             }
         }
+        candidate_dirs.insert(
+            0,
+            (
+                parent.clone(),
+                parent.clone(),
+                Some(parent_entries.unwrap_or_default()),
+            ),
+        );
     }
-    for candidate in candidate_dirs {
-        let Some(mut entries) = list_entries(ctx, root, &candidate.rel) else {
-            continue;
+    let mut listed_dirs = HashSet::new();
+    candidate_dirs.retain(|(dir, _, _)| listed_dirs.insert(dir.clone()));
+    for (dir, alias, cached_entries) in candidate_dirs {
+        let mut entries = match cached_entries {
+            Some(entries) => entries,
+            None => {
+                let Some(entries) = list_entries_at(ctx, root, &dir, &alias) else {
+                    continue;
+                };
+                entries
+            }
         };
-        entries.sort_by(|left, right| left.name.to_lowercase().cmp(&right.name.to_lowercase()));
+        entries.sort_by_key(|entry| entry.name.to_lowercase());
         for entry in entries {
-            if entry.excluded || entry.resolved.kind != NodeKind::File {
+            if entry.excluded {
                 continue;
             }
+            let Some(resolved) = entry
+                .resolved
+                .filter(|resolved| resolved.kind == NodeKind::File)
+            else {
+                continue;
+            };
             let (sidecar_stem, sidecar_extension) = split_name(&entry.name);
-            if sidecar_extension.is_empty() || !is_subtitle_extension(sidecar_extension) {
+            if !is_subtitle_extension(sidecar_extension) {
                 continue;
             }
             let sidecar_stem_low = sidecar_stem.to_lowercase();
@@ -361,34 +346,52 @@ pub fn extract(ctx: &SubsCtx<'_>, root: &MediaRoot, rel: &str, max_bytes: usize)
             let suffix_part = suffix_part
                 .trim_matches(|character| matches!(character, '.' | '_' | '-' | ' '))
                 .to_owned();
-            let Some(opened) = root.open_file(&entry.resolved.rel).ok() else {
+            if tracks.len() >= MAX_TRACKS {
+                *left_out += 1;
+                continue;
+            }
+            let Some(opened) = resolved.open(root).ok() else {
+                warn_refused(&resolved.rel);
+                *left_out += 1;
                 continue;
             };
+            if opened.size == 0 {
+                continue;
+            }
             let Some(raw) = read_capped(opened.file, opened.size, 1, max_track_bytes, total_bytes)
             else {
-                continue;
-            };
-            let Some(next_total) = total_bytes.checked_add(raw.len()) else {
+                *left_out += 1;
                 continue;
             };
             let (lang, forced) = guess_lang(&suffix_part, "");
             let title = suffix_part.chars().take(64).collect::<String>();
-            let data_b64 = base64::engine::general_purpose::STANDARD.encode(raw);
-            tracks.push(SubTrack {
+            let track = SubTrack {
                 ext: format!(".{}", sidecar_extension.to_lowercase()),
                 lang,
                 title,
                 forced,
                 default: false,
                 source: "external",
-                data_b64,
-            });
-            total_bytes = next_total;
+                data: Vec::new(),
+            };
+            if !add_track(&mut tracks, &mut total_bytes, track, raw) {
+                *left_out += 1;
+            }
         }
     }
-    let opened = match root.open_file(&target.rel) {
+    let opened = match target.open(root) {
         Ok(opened) => opened,
-        Err(error) => return error_reply(fs_error_name(error), tracks),
+        Err(error) => {
+            let error = match error {
+                FsError::NotFound => "not_found",
+                FsError::NotAllowed => "not_allowed",
+                FsError::Io => {
+                    warn_failure("ffprobe", &target.rel, "ffprobe_failed", "");
+                    "ffprobe_failed"
+                }
+            };
+            return Ok(error_reply(error, tracks));
+        }
     };
     let key = FailureKey {
         kind: root.kind(),
@@ -396,29 +399,49 @@ pub fn extract(ctx: &SubsCtx<'_>, root: &MediaRoot, rel: &str, max_bytes: usize)
         mtime_ns: opened.mtime_ns,
         size: opened.size,
     };
-    if let Some(error) = ctx.failures.cached(&key, ctx.config.sub_fail_retry) {
-        return error_reply(cached_error_name(error), tracks);
+    if let Some(result) = ctx.failures.cached(&key, ctx.config.sub_fail_retry) {
+        return Ok(remembered_reply(result, tracks));
     }
-    if ctx.stop.is_set() {
-        return error_reply("stopped", tracks);
+    if (ctx.is_stopped)() {
+        return Err(SubsError::Stopped);
     }
-    let wanted = match run_ffprobe(ctx, opened.file) {
+    let slot =
+        match sandbox::media_slot(ctx.is_stopped, Some(ctx.config.transfer_semaphore_timeout)) {
+            Ok(slot) => slot,
+            Err(SlotError::Stopped) => return Err(SubsError::Stopped),
+            Err(SlotError::Busy) => return Ok(error_reply("busy", tracks)),
+        };
+    if let Some(result) = ctx.failures.cached(&key, ctx.config.sub_fail_retry) {
+        return Ok(remembered_reply(result, tracks));
+    }
+    let (wanted, wanted_left_out) = match run_ffprobe(ctx, &slot, opened.file, &target.rel)? {
         Ok(wanted) => wanted,
-        Err(error) => return fail_cached(ctx, &key, error, tracks),
+        Err(error) => return Ok(error_reply(error, tracks)),
     };
-    if wanted.is_empty() || total_bytes >= MAX_SUB_TOTAL_BYTES {
-        return ok_reply(tracks);
+    *left_out += wanted_left_out;
+    if wanted.is_empty() {
+        return Ok(ok_reply(tracks));
     }
-    if ctx.stop.is_set() {
-        return error_reply("stopped", tracks);
+    if total_bytes >= MAX_SUB_TOTAL_BYTES || tracks.len() >= MAX_TRACKS {
+        *left_out += wanted.len();
+        return Ok(ok_reply(tracks));
+    }
+    if (ctx.is_stopped)() {
+        return Err(SubsError::Stopped);
     }
     let temp = match TempDirGuard::create(&ctx.config.tmpdir) {
         Ok(temp) => temp,
-        Err(_) => return fail_cached(ctx, &key, "ffmpeg_error", tracks),
+        Err(error) => {
+            warn_failure("ffmpeg", &target.rel, &error.to_string(), "");
+            return Ok(error_reply("ffmpeg_error", tracks));
+        }
     };
-    let input = match root.open_file(&target.rel) {
+    let input = match target.open(root) {
         Ok(input) => input.file,
-        Err(_) => return fail_cached(ctx, &key, "ffmpeg_error", tracks),
+        Err(error) => {
+            warn_failure("ffmpeg", &target.rel, &error.to_string(), "");
+            return Ok(error_reply("ffmpeg_error", tracks));
+        }
     };
     let mut args = [
         "-y",
@@ -427,7 +450,7 @@ pub fn extract(ctx: &SubsCtx<'_>, root: &MediaRoot, rel: &str, max_bytes: usize)
         "-v",
         "error",
         "-protocol_whitelist",
-        "fd,file",
+        "fd",
         "-fd",
         "0",
         "-i",
@@ -436,33 +459,20 @@ pub fn extract(ctx: &SubsCtx<'_>, root: &MediaRoot, rel: &str, max_bytes: usize)
     .into_iter()
     .map(OsString::from)
     .collect::<Vec<_>>();
+    let file_size_limit = FFMPEG_OUTPUT_BYTES.saturating_add(FFMPEG_FILE_SIZE_HEADROOM_BYTES);
     let mut output_tracks = Vec::new();
     for (output_index, wanted) in wanted.into_iter().enumerate() {
-        let WantedTrack {
-            index,
-            ext,
-            codec,
-            lang,
-            title,
-            forced,
-            default,
-        } = wanted;
-        let output_path = temp.path().join(format!("s{output_index}{ext}"));
+        let output_path = temp.path().join(format!("s{output_index}{}", wanted.ext));
         args.push(OsString::from("-map"));
-        args.push(OsString::from(format!("0:{index}")));
+        args.push(OsString::from(format!("0:{}", wanted.index)));
         args.push(OsString::from("-c:s"));
-        args.push(OsString::from(codec));
+        args.push(OsString::from(wanted.codec));
         args.push(OsString::from("-fs"));
-        args.push(OsString::from("6M"));
+        args.push(OsString::from(FFMPEG_OUTPUT_BYTES.to_string()));
+        args.push(OsString::from("-protocol_whitelist"));
+        args.push(OsString::from("file"));
         args.push(output_path.clone().into_os_string());
-        output_tracks.push(OutputTrack {
-            path: output_path,
-            ext,
-            lang,
-            title,
-            forced,
-            default,
-        });
+        output_tracks.push((output_path, wanted));
     }
     let spec = ChildSpec {
         program: &ctx.config.ffmpeg_path,
@@ -473,63 +483,108 @@ pub fn extract(ctx: &SubsCtx<'_>, root: &MediaRoot, rel: &str, max_bytes: usize)
         max_stdout: 65_536,
         limits: Limits {
             memory_mb: ctx.config.child_memory_limit_mb,
+            file_size_bytes: file_size_limit,
             ..Default::default()
         },
     };
-    let output = match sandbox::run(spec) {
-        Ok(output) => output,
-        Err(error) => {
-            let error = match error {
-                ChildError::Timeout => "ffmpeg_timeout",
-                ChildError::Spawn => "ffmpeg_error",
-                ChildError::OutputTooLarge => "ffmpeg_failed",
-            };
-            return fail_cached(ctx, &key, error, tracks);
+    let started = Instant::now();
+    let result = sandbox::run(&slot, spec, ctx.config.landlock, ctx.is_stopped);
+    let cost = started.elapsed();
+    let (error, stderr) = match result {
+        Err(ChildError::Stopped) => return Err(SubsError::Stopped),
+        Err(ChildError::Spawn) => {
+            warn_failure("ffmpeg", &target.rel, "ffmpeg_error", "");
+            return Ok(error_reply("ffmpeg_error", tracks));
         }
+        Ok(output) if output.set_up_failed => {
+            warn_failure("ffmpeg", &target.rel, "ffmpeg_error", &output.stderr_tail);
+            return Ok(error_reply("ffmpeg_error", tracks));
+        }
+        Err(ChildError::Timeout) => (Some("ffmpeg_timeout"), String::new()),
+        Err(ChildError::OutputTooLarge) => (Some("ffmpeg_failed"), String::new()),
+        Ok(output) if !output.status_ok => (Some("ffmpeg_failed"), output.stderr_tail),
+        Ok(_) => (None, String::new()),
     };
-    if !output.status_ok {
-        return fail_cached(ctx, &key, "ffmpeg_failed", tracks);
+    if let Some(error) = error {
+        warn_failure("ffmpeg", &target.rel, error, &stderr);
+        ctx.failures.remember(key, Some(error), cost);
+        return Ok(error_reply(error, tracks));
     }
-    if ctx.stop.is_set() {
-        return error_reply("stopped", tracks);
+    if (ctx.is_stopped)() {
+        return Err(SubsError::Stopped);
     }
-    for output in output_tracks {
-        let OutputTrack {
-            path,
-            ext,
-            lang,
-            title,
-            forced,
-            default,
-        } = output;
+    let mut delivered = false;
+    for (path, wanted) in output_tracks {
         let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+            *left_out += 1;
             continue;
         };
         if !metadata.file_type().is_file() {
+            *left_out += 1;
+            continue;
+        }
+        if metadata.len() == 0 {
+            continue;
+        }
+        if metadata.len() <= 8 {
+            *left_out += 1;
             continue;
         }
         let Ok(file) = File::open(&path) else {
+            *left_out += 1;
             continue;
         };
-        let Some(raw) = read_capped(file, metadata.len(), 9, max_track_bytes, total_bytes) else {
-            continue;
-        };
-        let Some(next_total) = total_bytes.checked_add(raw.len()) else {
-            continue;
-        };
-        let data_b64 = base64::engine::general_purpose::STANDARD.encode(raw);
-        tracks.push(SubTrack {
-            ext,
-            lang,
-            title,
-            forced,
-            default,
-            source: "embedded",
-            data_b64,
+        let fits = usize::try_from(metadata.len()).is_ok_and(|size| {
+            size <= max_track_bytes && total_bytes.saturating_add(size) <= MAX_SUB_TOTAL_BYTES
         });
-        total_bytes = next_total;
+        if !fits {
+            delivered = true;
+            *left_out += 1;
+            continue;
+        }
+        let Some(raw) = read_capped(file, metadata.len(), 9, max_track_bytes, total_bytes) else {
+            *left_out += 1;
+            continue;
+        };
+        delivered = true;
+        let track = SubTrack {
+            ext: wanted.ext,
+            lang: wanted.lang,
+            title: wanted.title,
+            forced: wanted.forced,
+            default: wanted.default,
+            source: "embedded",
+            data: Vec::new(),
+        };
+        if !add_track(&mut tracks, &mut total_bytes, track, raw) {
+            *left_out += 1;
+        }
     }
-    ok_reply(tracks)
+    if !delivered {
+        ctx.failures.remember(key, None, cost);
+    }
+    Ok(ok_reply(tracks))
+}
+
+fn add_track(
+    tracks: &mut Vec<SubTrack>,
+    total_bytes: &mut usize,
+    mut track: SubTrack,
+    raw: Vec<u8>,
+) -> bool {
+    if tracks.len() >= MAX_TRACKS {
+        return false;
+    }
+    let Some(next_total) = (*total_bytes).checked_add(raw.len()) else {
+        return false;
+    };
+    if next_total > MAX_SUB_TOTAL_BYTES {
+        return false;
+    }
+    track.data = raw;
+    tracks.push(track);
+    *total_bytes = next_total;
+    true
 }
 
 fn ok_reply(tracks: Vec<SubTrack>) -> SubsReply {
@@ -537,47 +592,34 @@ fn ok_reply(tracks: Vec<SubTrack>) -> SubsReply {
         ok: true,
         error: None,
         tracks,
+        partial: false,
     }
 }
 
 fn error_reply(error: &'static str, tracks: Vec<SubTrack>) -> SubsReply {
+    let refusal = is_refusal(Some(error));
     SubsReply {
         ok: false,
         error: Some(error),
-        tracks,
+        tracks: if refusal { Vec::new() } else { tracks },
+        partial: !refusal,
     }
 }
 
-fn fail_cached(
+fn remembered_reply(result: Option<&'static str>, tracks: Vec<SubTrack>) -> SubsReply {
+    match result {
+        None => ok_reply(tracks),
+        Some("ffmpeg_timeout") => error_reply("cached_ffmpeg_timeout", tracks),
+        Some(_) => error_reply("cached_ffmpeg_failed", tracks),
+    }
+}
+
+fn run_ffprobe(
     ctx: &SubsCtx<'_>,
-    key: &FailureKey,
-    error: &'static str,
-    tracks: Vec<SubTrack>,
-) -> SubsReply {
-    ctx.failures.remember(key.clone(), error);
-    error_reply(error, tracks)
-}
-
-fn cached_error_name(error: &'static str) -> &'static str {
-    match error {
-        "ffprobe_timeout" => "cached_ffprobe_timeout",
-        "ffprobe_failed" => "cached_ffprobe_failed",
-        "ffmpeg_timeout" => "cached_ffmpeg_timeout",
-        "ffmpeg_error" => "cached_ffmpeg_error",
-        "ffmpeg_failed" => "cached_ffmpeg_failed",
-        _ => "cached_ffprobe_failed",
-    }
-}
-
-fn fs_error_name(error: FsError) -> &'static str {
-    match error {
-        FsError::NotFound => "not_found",
-        FsError::NotAllowed => "not_allowed",
-        FsError::Io => "ffprobe_failed",
-    }
-}
-
-fn run_ffprobe(ctx: &SubsCtx<'_>, input: File) -> Result<Vec<WantedTrack>, &'static str> {
+    slot: &MediaSlot,
+    input: File,
+    rel: &str,
+) -> Result<Result<(Vec<WantedTrack>, usize), &'static str>, SubsError> {
     let args = [
         "-v",
         "error",
@@ -609,14 +651,29 @@ fn run_ffprobe(ctx: &SubsCtx<'_>, input: File) -> Result<Vec<WantedTrack>, &'sta
             ..Default::default()
         },
     };
-    let output = sandbox::run(spec).map_err(|error| match error {
-        ChildError::Timeout => "ffprobe_timeout",
-        _ => "ffprobe_failed",
-    })?;
+    let output = match sandbox::run(slot, spec, ctx.config.landlock, ctx.is_stopped) {
+        Ok(output) => output,
+        Err(ChildError::Stopped) => return Err(SubsError::Stopped),
+        Err(error) => {
+            let error_name = match error {
+                ChildError::Timeout => "ffprobe_timeout",
+                _ => "ffprobe_failed",
+            };
+            warn_failure("ffprobe", rel, error_name, "");
+            return Ok(Err(error_name));
+        }
+    };
     if !output.status_ok {
-        return Err("ffprobe_failed");
+        warn_failure("ffprobe", rel, "ffprobe_failed", &output.stderr_tail);
+        return Ok(Err("ffprobe_failed"));
     }
-    parse_wanted(&output.stdout).map_err(|_| "ffprobe_failed")
+    match parse_wanted(&output.stdout) {
+        Ok(wanted) => Ok(Ok(wanted)),
+        Err(_) => {
+            warn_failure("ffprobe", rel, "ffprobe_failed", &output.stderr_tail);
+            Ok(Err("ffprobe_failed"))
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -624,16 +681,6 @@ struct WantedTrack {
     index: i64,
     ext: String,
     codec: &'static str,
-    lang: String,
-    title: String,
-    forced: bool,
-    default: bool,
-}
-
-#[derive(Debug)]
-struct OutputTrack {
-    path: PathBuf,
-    ext: String,
     lang: String,
     title: String,
     forced: bool,
@@ -658,9 +705,10 @@ struct ProbeStream {
     disposition: Option<HashMap<String, Value>>,
 }
 
-fn parse_wanted(raw: &[u8]) -> Result<Vec<WantedTrack>, ()> {
+fn parse_wanted(raw: &[u8]) -> Result<(Vec<WantedTrack>, usize), ()> {
     let document: ProbeDocument = serde_json::from_slice(raw).map_err(|_| ())?;
     let mut wanted = Vec::new();
+    let mut left_out = 0;
     for stream in document.streams.unwrap_or_default() {
         let ProbeStream {
             index,
@@ -680,6 +728,10 @@ fn parse_wanted(raw: &[u8]) -> Result<Vec<WantedTrack>, ()> {
         let Some(index) = index.as_ref().and_then(stream_index) else {
             continue;
         };
+        if wanted.len() >= MAX_EMBEDDED_TRACKS {
+            left_out += 1;
+            continue;
+        }
         let mut title = String::new();
         let mut language = String::new();
         if let Some(tags) = tags {
@@ -720,11 +772,8 @@ fn parse_wanted(raw: &[u8]) -> Result<Vec<WantedTrack>, ()> {
             forced: forced_disposition || forced_from_title,
             default: default_disposition,
         });
-        if wanted.len() >= MAX_EMBEDDED_TRACKS {
-            break;
-        }
     }
-    Ok(wanted)
+    Ok((wanted, left_out))
 }
 
 fn stream_index(value: &Value) -> Option<i64> {
@@ -770,7 +819,7 @@ fn value_string(value: &Value) -> String {
     }
 }
 
-fn subtitle_timeout(config: &Config, file_size: u64) -> Duration {
+pub fn subtitle_timeout(config: &Config, file_size: u64) -> Duration {
     let megabytes = file_size as f64 / (1024.0 * 1024.0);
     let rate = config.sub_min_read_mbytes_per_sec;
     let extra = if rate.is_finite() && rate > 0.0 {
@@ -778,7 +827,7 @@ fn subtitle_timeout(config: &Config, file_size: u64) -> Duration {
     } else {
         0.0
     };
-    let seconds = 60.0 + extra;
+    let seconds = (60.0 + extra).max(90.0);
     let maximum = config.sub_timeout_max;
     let maximum_nanos = maximum.as_nanos();
     if !seconds.is_finite() || seconds <= 0.0 {
@@ -790,9 +839,6 @@ fn subtitle_timeout(config: &Config, file_size: u64) -> Duration {
     }
     if desired_nanos <= 0.0 {
         return Duration::ZERO;
-    }
-    if desired_nanos >= u64::MAX as f64 {
-        return Duration::from_nanos(u64::MAX).min(maximum);
     }
     Duration::from_nanos(desired_nanos as u64).min(maximum)
 }
@@ -811,8 +857,13 @@ fn resolve_path(root: &MediaRoot, rel: &str) -> Option<ResolvedNode> {
             ".." => {
                 parts.pop()?;
             }
+            _ if component.contains('\\') => return None,
             _ => {
-                let candidate = join_parts(&parts, &component);
+                let candidate = if parts.is_empty() {
+                    component.clone()
+                } else {
+                    format!("{}/{}", parts.join("/"), component)
+                };
                 let metadata = root.dir().symlink_metadata(Path::new(&candidate)).ok()?;
                 if metadata.file_type().is_symlink() {
                     links += 1;
@@ -854,11 +905,26 @@ fn resolve_path(root: &MediaRoot, rel: &str) -> Option<ResolvedNode> {
     Some(ResolvedNode {
         rel: resolved_rel,
         kind,
+        id: FileId::of(&metadata),
     })
 }
 
 fn list_entries(ctx: &SubsCtx<'_>, root: &MediaRoot, dir: &str) -> Option<Vec<EntryInfo>> {
-    let read = root.dir().read_dir(Path::new(cap_rel(dir))).ok()?;
+    list_entries_at(ctx, root, dir, dir)
+}
+
+fn list_entries_at(
+    ctx: &SubsCtx<'_>,
+    root: &MediaRoot,
+    dir: &str,
+    logical_dir: &str,
+) -> Option<Vec<EntryInfo>> {
+    let path = if dir.is_empty() {
+        Path::new(".")
+    } else {
+        Path::new(dir)
+    };
+    let read = root.dir().read_dir(path).ok()?;
     let mut entries = Vec::new();
     for entry in read {
         let Ok(entry) = entry else {
@@ -867,13 +933,38 @@ fn list_entries(ctx: &SubsCtx<'_>, root: &MediaRoot, dir: &str) -> Option<Vec<En
         let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
-        let rel = join_rel(dir, &name);
-        let Some(resolved) = resolve_path(root, &rel) else {
+        if !is_video_name(&name) && !is_subtitle_name(&name) && !is_subtitle_directory(&name) {
             continue;
+        }
+        if entries.len() >= MAX_FOLDER_ENTRIES {
+            log::warn!(
+                "more than {MAX_FOLDER_ENTRIES} videos and subtitles in {}: the rest is left out",
+                escape_log(logical_dir)
+            );
+            break;
+        }
+        let rel = if logical_dir.is_empty() {
+            name.clone()
+        } else {
+            format!("{logical_dir}/{name}")
         };
-        let is_dir = resolved.kind == NodeKind::Directory;
+        if name.contains('\\') {
+            if !is_video_name(&name) {
+                warn_refused(&rel);
+            }
+            continue;
+        }
+        let resolved = resolve_path(root, &rel);
+        if resolved.is_none() && !is_video_name(&name) {
+            warn_refused(&rel);
+        }
+        let is_dir = resolved
+            .as_ref()
+            .is_some_and(|resolved| resolved.kind == NodeKind::Directory);
         let excluded = (ctx.is_excluded)(&rel, is_dir)
-            || (resolved.rel != rel && (ctx.is_excluded)(&resolved.rel, is_dir));
+            || resolved.as_ref().is_some_and(|resolved| {
+                resolved.rel != rel && (ctx.is_excluded)(&resolved.rel, is_dir)
+            });
         entries.push(EntryInfo {
             name,
             resolved,
@@ -881,6 +972,11 @@ fn list_entries(ctx: &SubsCtx<'_>, root: &MediaRoot, dir: &str) -> Option<Vec<En
         });
     }
     Some(entries)
+}
+
+fn is_subtitle_name(name: &str) -> bool {
+    let (_, extension) = split_name(name);
+    is_subtitle_extension(extension)
 }
 
 fn read_capped(
@@ -891,70 +987,33 @@ fn read_capped(
     total_bytes: usize,
 ) -> Option<Vec<u8>> {
     let size_usize = usize::try_from(size).ok()?;
-    if size_usize < minimum_size || size_usize > maximum_size {
+    if !(minimum_size..=maximum_size).contains(&size_usize) {
         return None;
     }
-    let total_with_file = total_bytes.checked_add(size_usize)?;
-    if total_with_file > MAX_SUB_TOTAL_BYTES {
+    if total_bytes.checked_add(size_usize)? > MAX_SUB_TOTAL_BYTES {
         return None;
     }
-    let limit = size.checked_add(1)?;
     let mut raw = Vec::new();
-    file.take(limit).read_to_end(&mut raw).ok()?;
-    if raw.len() != size_usize || raw.len() < minimum_size || raw.len() > maximum_size {
-        return None;
-    }
-    let total_with_file = total_bytes.checked_add(raw.len())?;
-    if total_with_file > MAX_SUB_TOTAL_BYTES {
+    file.take(size.checked_add(1)?).read_to_end(&mut raw).ok()?;
+    if raw.len() != size_usize {
         return None;
     }
     Some(raw)
 }
 
 fn split_name(name: &str) -> (&str, &str) {
-    if let Some((stem, extension)) = name.rsplit_once('.') {
-        if !stem.is_empty() && !extension.is_empty() {
-            return (stem, extension);
-        }
+    if let Some((stem, extension)) = name.rsplit_once('.')
+        && !stem.is_empty()
+        && !extension.is_empty()
+    {
+        return (stem, extension);
     }
     (name, "")
 }
 
-fn file_name(rel: &str) -> &str {
-    rel.rsplit('/').next().unwrap_or(rel)
-}
-
-fn parent_rel(rel: &str) -> String {
-    match rel.rsplit_once('/') {
-        Some((parent, _)) => parent.to_owned(),
-        None => String::new(),
-    }
-}
-
-fn join_rel(parent: &str, name: &str) -> String {
-    if parent.is_empty() {
-        name.to_owned()
-    } else {
-        format!("{parent}/{name}")
-    }
-}
-
-fn join_parts(parts: &[String], name: &str) -> String {
-    let mut result = parts.join("/");
-    if !result.is_empty() {
-        result.push('/');
-    }
-    result.push_str(name);
-    result
-}
-
-fn cap_rel(rel: &str) -> &str {
-    if rel.is_empty() { "." } else { rel }
-}
-
 fn is_video_name(name: &str) -> bool {
     let (_, extension) = split_name(name);
-    !extension.is_empty() && is_video_extension(extension)
+    is_video_extension(extension)
 }
 
 fn is_video_extension(extension: &str) -> bool {
@@ -977,11 +1036,6 @@ fn is_subtitle_directory(name: &str) -> bool {
 }
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-static ACTIVE_TEMP_DIRS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
-
-fn active_temp_dirs() -> &'static Mutex<HashSet<PathBuf>> {
-    ACTIVE_TEMP_DIRS.get_or_init(|| Mutex::new(HashSet::new()))
-}
 
 struct TempDirGuard {
     path: PathBuf,
@@ -1004,7 +1058,6 @@ impl TempDirGuard {
             match builder.create(&path) {
                 Ok(()) => {
                     let guard = Self { path };
-                    lock(active_temp_dirs()).insert(guard.path.clone());
                     if let Err(error) = std::fs::set_permissions(
                         &guard.path,
                         std::fs::Permissions::from_mode(0o700),
@@ -1031,36 +1084,58 @@ impl TempDirGuard {
 
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
-        lock(active_temp_dirs()).remove(&self.path);
         let _ = std::fs::remove_dir_all(&self.path);
     }
 }
 
-fn sweep_leftovers(tmpdir: &Path) {
+pub fn sweep_leftovers(tmpdir: &Path) {
     let Ok(entries) = std::fs::read_dir(tmpdir) else {
         return;
     };
-    let active = lock(active_temp_dirs()).clone();
     for entry in entries.flatten() {
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        if !file_type.is_dir() {
-            continue;
-        }
         let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        if !name.starts_with(TEMP_PREFIX) {
-            continue;
+        let is_temp_dir = entry.file_type().is_ok_and(|kind| kind.is_dir())
+            && name
+                .to_str()
+                .is_some_and(|name| name.starts_with(TEMP_PREFIX));
+        if is_temp_dir {
+            let _ = std::fs::remove_dir_all(entry.path());
         }
-        let path = entry.path();
-        if active.contains(&path) {
-            continue;
-        }
-        let _ = std::fs::remove_dir_all(path);
     }
+}
+
+fn warn_failure(tool: &str, rel: &str, error: &str, stderr: &str) {
+    log::warn!(
+        "{} subtitle extraction failed for {}: {}; stderr: {}",
+        tool,
+        escape_log(rel),
+        escape_log(error),
+        escape_log(cap_stderr(stderr))
+    );
+}
+
+fn warn_refused(rel: &str) {
+    log::warn!("refused sidecar {}", escape_log(rel));
+}
+
+pub fn cap_stderr(text: &str) -> &str {
+    let mut start = text.len().saturating_sub(STDERR_TAIL_BYTES);
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    text.get(start..).unwrap_or("")
+}
+
+fn escape_log(text: &str) -> String {
+    let mut escaped = String::new();
+    for character in text.chars() {
+        if character.is_control() {
+            escaped.extend(character.escape_default());
+        } else {
+            escaped.push(character);
+        }
+    }
+    escaped
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

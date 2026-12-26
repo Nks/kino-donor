@@ -1,12 +1,18 @@
 use std::ffi::OsString;
 use std::fmt;
 use std::fs;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use log::LevelFilter;
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::usage::parse_active_hours;
+
+pub const BUILT_IN_HUB_URL: &str = "https://kino.vas3k.cloud";
+const DEFAULT_MBPS: f64 = 300.0;
 const MAX_DURATION_SECONDS: f64 = 366.0 * 24.0 * 60.0 * 60.0;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,6 +21,43 @@ pub struct HubUrl {
     pub host: String,
     pub port: u16,
     pub base: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct HubAddress {
+    inner: Arc<HubAddressInner>,
+}
+
+#[derive(Debug)]
+struct HubAddressInner {
+    configured: HubUrl,
+    built_in: OnceLock<HubUrl>,
+}
+
+impl HubAddress {
+    pub fn switch_to_built_in(&self) -> bool {
+        parse_hub_url(BUILT_IN_HUB_URL, false)
+            .is_ok_and(|built_in| self.inner.built_in.set(built_in).is_ok())
+    }
+}
+
+impl From<HubUrl> for HubAddress {
+    fn from(configured: HubUrl) -> Self {
+        Self {
+            inner: Arc::new(HubAddressInner {
+                configured,
+                built_in: OnceLock::new(),
+            }),
+        }
+    }
+}
+
+impl Deref for HubAddress {
+    type Target = HubUrl;
+
+    fn deref(&self) -> &HubUrl {
+        self.inner.built_in.get().unwrap_or(&self.inner.configured)
+    }
 }
 
 pub struct Secret(String);
@@ -103,7 +146,7 @@ impl std::error::Error for ConfigError {}
 
 #[derive(Debug)]
 pub struct Config {
-    pub hub: HubUrl,
+    pub hub: HubAddress,
     pub token: Secret,
     pub allow_insecure_http: bool,
     pub pledged_mbps: f64,
@@ -160,8 +203,8 @@ impl Config {
         let allow_insecure_http = parser.bool("ALLOW_INSECURE_HTTP", false)?;
         let hub_value = parser
             .string("HUB_URL")?
-            .unwrap_or_else(|| "https://kino.vas3k.cloud".to_owned());
-        let hub = parse_hub_url(&hub_value, allow_insecure_http)?;
+            .unwrap_or_else(|| BUILT_IN_HUB_URL.to_owned());
+        let hub = HubAddress::from(parse_hub_url(&hub_value, allow_insecure_http)?);
         let token = parser.token()?;
         let pledged_mbps = parser.pledged_mbps()?;
         let rate_limit_enabled = parser.bool("RATE_LIMIT_ENABLED", true)?;
@@ -203,11 +246,17 @@ impl Config {
             Some(path) => path,
             None => match probe_cache.as_ref().and_then(|path| path.parent()) {
                 Some(parent) if parent.as_os_str().is_empty() => PathBuf::from("."),
+                Some(parent) if is_file_system_root(parent) => {
+                    return Err(config_error(
+                        "PROBE_CACHE",
+                        "must not lie directly in the root folder / unless STATE_DIR is set",
+                    ));
+                }
                 Some(parent) => parent.to_path_buf(),
                 None => PathBuf::from("/state"),
             },
         };
-        let tmpdir = parser.path_or("TMPDIR", "/tmp")?;
+        let tmpdir = parser.tmpdir()?;
         let log_format = parser.log_format()?;
         let ffmpeg_path = parser.path_or("FFMPEG_PATH", "/usr/local/bin/ffmpeg")?;
         if !ffmpeg_path.is_absolute() {
@@ -223,6 +272,22 @@ impl Config {
         let scan_yield_to_streams = parser.bool("SCAN_YIELD_TO_STREAMS", true)?;
         let root_missing_grace = parser.duration("ROOT_MISSING_GRACE_SEC", 21_600.0, 0.0)?;
         let hub_ca_file = parser.optional_path("HUB_CA_FILE")?;
+        for (name, path) in [
+            ("MOVIES_DIR", Some(&movies_dir)),
+            ("TV_DIR", Some(&tv_dir)),
+            ("PLEX_DB", plex_db.as_ref()),
+            ("JELLYFIN_DB", jellyfin_db.as_ref()),
+            ("PROBE_CACHE", probe_cache.as_ref()),
+            ("STATE_DIR", Some(&state_dir)),
+            ("TMPDIR", Some(&tmpdir)),
+            ("FFMPEG_PATH", Some(&ffmpeg_path)),
+            ("FFPROBE_PATH", Some(&ffprobe_path)),
+            ("HUB_CA_FILE", hub_ca_file.as_ref()),
+        ] {
+            if path.is_some_and(|path| is_file_system_root(path)) {
+                return Err(config_error(name, "must not be the root folder /"));
+            }
+        }
         let landlock = parser.landlock_mode()?;
         let allow_root = parser.bool("ALLOW_ROOT", false)?;
         let child_memory_limit_mb = parser.u64("CHILD_MEMORY_LIMIT_MB", 512, 64, None)?;
@@ -230,9 +295,8 @@ impl Config {
         let monthly_limit_gb = parser.nonnegative_float("MONTHLY_LIMIT_GB", 0.0)?;
         let active_hours = parser.string("ACTIVE_HOURS")?.unwrap_or_default();
         let active_hours = active_hours.trim().to_owned();
-        if !valid_active_hours(&active_hours) {
-            return Err(config_error("ACTIVE_HOURS", "invalid active hours"));
-        }
+        parse_active_hours(&active_hours)
+            .map_err(|message| config_error("ACTIVE_HOURS", &message))?;
         let tz = parser.string("TZ")?.unwrap_or_else(|| "UTC".to_owned());
         let tz = tz.trim().to_owned();
         if !valid_tz(&tz) {
@@ -470,16 +534,16 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn tmpdir(&self) -> Result<PathBuf, ConfigError> {
+        self.path_or("TMPDIR", "/tmp")
+    }
+
     fn bool(&self, name: &str, default: bool) -> Result<bool, ConfigError> {
         let raw = self.string(name)?;
         let Some(raw) = raw else {
             return Ok(default);
         };
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "1" | "true" | "yes" | "on" => Ok(true),
-            "0" | "false" | "no" | "off" => Ok(false),
-            _ => Err(config_error(name, "expected a boolean")),
-        }
+        parse_bool(&raw).ok_or_else(|| config_error(name, "expected a boolean"))
     }
 
     fn integer(
@@ -501,11 +565,11 @@ impl<'a> Parser<'a> {
             value = minimum;
             self.warnings.push(format!("{name} clamped to {value}"));
         }
-        if let Some(maximum) = maximum {
-            if value > maximum {
-                value = maximum;
-                self.warnings.push(format!("{name} clamped to {value}"));
-            }
+        if let Some(maximum) = maximum
+            && value > maximum
+        {
+            value = maximum;
+            self.warnings.push(format!("{name} clamped to {value}"));
         }
         Ok(value)
     }
@@ -517,10 +581,7 @@ impl<'a> Parser<'a> {
         minimum: usize,
         maximum: Option<usize>,
     ) -> Result<usize, ConfigError> {
-        let maximum = match maximum {
-            Some(maximum) => maximum,
-            None => usize::MAX,
-        };
+        let maximum = maximum.unwrap_or(usize::MAX);
         let value = self.integer(
             name,
             default as i128,
@@ -537,10 +598,7 @@ impl<'a> Parser<'a> {
         minimum: u64,
         maximum: Option<u64>,
     ) -> Result<u64, ConfigError> {
-        let maximum = match maximum {
-            Some(maximum) => maximum,
-            None => u64::MAX,
-        };
+        let maximum = maximum.unwrap_or(u64::MAX);
         let value = self.integer(
             name,
             default as i128,
@@ -670,17 +728,31 @@ impl<'a> Parser<'a> {
         Ok(Secret::from(token.as_str()))
     }
 
-    fn pledged_mbps(&self) -> Result<f64, ConfigError> {
+    fn pledged_mbps(&mut self) -> Result<f64, ConfigError> {
         for name in ["PLEDGED_MBPS", "RATE_LIMIT_MBPS", "MAX_MBPS"] {
             if let Some(raw) = self.string(name)? {
                 if raw.trim_start().starts_with('-') {
                     return Err(config_error(name, "must not be negative"));
                 }
-                return Ok(parse_pledged_mbps(Some(raw.as_str()), 300.0));
+                return Ok(leading_mbps(&raw).unwrap_or_else(|| {
+                    self.warnings.push(format!(
+                        "{name} does not start with a number, using {DEFAULT_MBPS} Mbps"
+                    ));
+                    DEFAULT_MBPS
+                }));
             }
         }
-        Ok(300.0)
+        Ok(DEFAULT_MBPS)
     }
+}
+
+pub(crate) fn tmpdir_from_env() -> Result<PathBuf, ConfigError> {
+    Parser::new(&|name| std::env::var_os(name)).tmpdir()
+}
+
+pub(crate) fn is_file_system_root(path: &Path) -> bool {
+    path.canonicalize()
+        .is_ok_and(|resolved| resolved.parent().is_none())
 }
 
 fn config_error(variable: &str, message: &str) -> ConfigError {
@@ -694,10 +766,19 @@ fn valid_token_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-')
 }
 
+pub fn parse_bool(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
 pub fn parse_pledged_mbps(raw: Option<&str>, default: f64) -> f64 {
-    let Some(raw) = raw else {
-        return default;
-    };
+    raw.and_then(leading_mbps).unwrap_or(default)
+}
+
+fn leading_mbps(raw: &str) -> Option<f64> {
     let mut chars = raw.trim_start().chars().peekable();
     let mut number = String::new();
     while chars.peek().is_some_and(|ch| ch.is_ascii_digit()) {
@@ -706,7 +787,7 @@ pub fn parse_pledged_mbps(raw: Option<&str>, default: f64) -> f64 {
         }
     }
     if number.is_empty() {
-        return default;
+        return None;
     }
     if chars.peek().is_some_and(|ch| *ch == '.' || *ch == ',') {
         let _ = chars.next();
@@ -719,10 +800,7 @@ pub fn parse_pledged_mbps(raw: Option<&str>, default: f64) -> f64 {
             }
         }
     }
-    match number.parse::<f64>() {
-        Ok(value) if value >= 0.0 => value,
-        _ => default,
-    }
+    number.parse::<f64>().ok()
 }
 
 fn parse_hub_url(raw: &str, allow_http: bool) -> Result<HubUrl, ConfigError> {
@@ -826,11 +904,11 @@ fn parse_hub_url(raw: &str, allow_http: bool) -> Result<HubUrl, ConfigError> {
     if explicit_port {
         base.push_str(&format!(":{port}"));
     }
-    if let Some(path) = path {
-        if !path.is_empty() {
-            base.push('/');
-            base.push_str(path);
-        }
+    if let Some(path) = path
+        && !path.is_empty()
+    {
+        base.push('/');
+        base.push_str(path);
     }
     let base = base.trim_end_matches('/').to_owned();
     Ok(HubUrl {
@@ -861,43 +939,6 @@ fn valid_tz(value: &str) -> bool {
         return false;
     }
     jiff::tz::TimeZone::get(value).is_ok()
-}
-
-fn valid_active_hours(value: &str) -> bool {
-    if value.is_empty() {
-        return true;
-    }
-    value.split(',').all(|entry| {
-        let entry = entry.trim();
-        let Some((start, end)) = entry.split_once('-') else {
-            return false;
-        };
-        if end.contains('-') {
-            return false;
-        }
-        valid_clock(start.trim()) && valid_clock(end.trim())
-    })
-}
-
-fn valid_clock(value: &str) -> bool {
-    let mut parts = value.split(':');
-    let (Some(hour), Some(minute), None) = (parts.next(), parts.next(), parts.next()) else {
-        return false;
-    };
-    if hour.len() != 2
-        || minute.len() != 2
-        || !hour.bytes().all(|byte| byte.is_ascii_digit())
-        || !minute.bytes().all(|byte| byte.is_ascii_digit())
-    {
-        return false;
-    }
-    let Ok(hour) = hour.parse::<u32>() else {
-        return false;
-    };
-    let Ok(minute) = minute.parse::<u32>() else {
-        return false;
-    };
-    hour < 24 && minute < 60
 }
 
 fn render_bool(value: bool) -> &'static str {
