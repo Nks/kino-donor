@@ -7,6 +7,9 @@
     clippy::unimplemented
 )]
 
+#[path = "common/landlock.rs"]
+mod landlock;
+
 use std::fs;
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
@@ -55,8 +58,10 @@ impl Fixture {
             .env("HUB_URL", "http://127.0.0.1:9")
             .env("ALLOW_INSECURE_HTTP", "1")
             .env("ALLOW_ROOT", "1")
-            .env("LANDLOCK", "off")
             .envs(extra.iter().copied());
+        if !extra.iter().any(|(name, _)| *name == "LANDLOCK") {
+            command.env("LANDLOCK", landlock::mode());
+        }
         command
     }
 
@@ -312,13 +317,16 @@ fn check_config_exits_one_for_an_invalid_value() {
 
 #[test]
 fn missing_state_and_temporary_folders_are_created_under_landlock() {
+    if landlock::skip_requested() {
+        return;
+    }
     for command in ["check-config", "run"] {
         for legacy in [false, true] {
             let mut fixture = Fixture::new();
             fixture.state = fixture.state.join("new/state");
             fixture.tmp = fixture.tmp.join("new/tmp");
             let cache = fixture.state.join("probe.json");
-            let mut extra = vec![("DONOR_TOKEN", "check-token"), ("LANDLOCK", "require")];
+            let mut extra = vec![("DONOR_TOKEN", "check-token")];
             if legacy {
                 extra.push(("STATE_DIR", ""));
                 extra.push(("PROBE_CACHE", cache.to_str().unwrap()));
@@ -341,7 +349,7 @@ fn a_state_folder_that_cannot_be_created_is_named_under_landlock() {
     let parent = fixture.state.clone();
     set_mode(&parent, 0o500);
     fixture.state = parent.join("new");
-    let extra = [("DONOR_TOKEN", "check-token"), ("LANDLOCK", "require")];
+    let extra = [("DONOR_TOKEN", "check-token")];
     let check = fixture.output(&["check-config"], &extra);
     let run = fixture.output(&["run"], &extra);
     set_mode(&parent, 0o700);
