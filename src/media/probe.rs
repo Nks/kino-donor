@@ -11,6 +11,7 @@ use serde_json::Value;
 
 use super::sandbox::{self, ChildSpec, Limits};
 use crate::config::Config;
+use crate::shutdown::Stop;
 use crate::types::{ProbeMeta, ProbeOutcome};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,13 +41,10 @@ fn warn_sandbox(stderr: &str) {
     log::warn!("media sandbox setup failed: {message}");
 }
 
-fn has_sandbox_error(stderr: &str) -> bool {
-    stderr
-        .lines()
-        .any(|line| line.trim_start().starts_with("sandbox-exec:"))
-}
-
-pub fn probe(cfg: &Config, input: File) -> ProbeOutcome {
+pub fn probe(cfg: &Config, stop: &Stop, input: File) -> ProbeOutcome {
+    let Ok(slot) = sandbox::media_slot(stop, None) else {
+        return ProbeOutcome::Failed { at_unix: 0 };
+    };
     let args = [
         "-v",
         "error",
@@ -76,10 +74,10 @@ pub fn probe(cfg: &Config, input: File) -> ProbeOutcome {
             ..Default::default()
         },
     };
-    let outcome = match sandbox::run_with_landlock(spec, cfg.landlock) {
+    let outcome = match sandbox::run(&slot, spec, cfg.landlock) {
         Ok(output) if output.status_ok => parse(&output.stdout),
         Ok(output) => {
-            if has_sandbox_error(&output.stderr_tail) {
+            if output.set_up_failed {
                 warn_sandbox(&output.stderr_tail);
             }
             Err(ProbeError)
