@@ -154,6 +154,7 @@ impl Scanner {
 
     pub fn scan_once(&self) -> ScanSummary {
         let mut summary = ScanSummary::default();
+        let had_catalog = self.ctx.index.is_ready();
         if self.ctx.stop.is_set() {
             summary.aborted = true;
             return summary;
@@ -176,7 +177,6 @@ impl Scanner {
             }
         }
         let previous_index = self.ctx.index.load();
-        let previous_entries = sorted_entries(&previous_index);
         let journal_map = self.ctx.state.load_journal();
         let env_rules = parse_env(&self.ctx.config.exclude_dirs);
         let mut writer = match self.ctx.state.writer() {
@@ -204,65 +204,70 @@ impl Scanner {
         let mut unreadable_since = unreadable_snapshot;
         let mut new_failed: HashMap<(Kind, String), u64> = HashMap::new();
         let mut aborted = false;
+        let mut catalog_changed = false;
+        let mut active_unreadable = HashSet::new();
 
         'kinds: for kind in Kind::ALL {
             if self.ctx.stop.is_set() {
                 aborted = true;
                 break;
             }
-            let previous_for_kind: Vec<((Kind, Box<str>), Entry)> = previous_entries
-                .iter()
-                .filter(|((entry_kind, _), _)| *entry_kind == kind)
-                .cloned()
-                .collect();
             let Some(root) = self.ctx.roots.get(kind) else {
-                summary.roots_failed.push(kind);
-                if missing_within_grace(
-                    &mut first_missing,
+                let prefix = format!("{}\u{0}", kind.as_str());
+                saved_dirs.retain(|key, _| !key.starts_with(prefix.as_str()));
+                if previous_index
+                    .iter()
+                    .any(|((entry_kind, _), _)| *entry_kind == kind)
+                {
+                    catalog_changed = true;
+                }
+                let kept = self.preserve_missing_root(
+                    &mut writer,
+                    &previous_index,
                     kind,
-                    self.ctx.config.root_missing_grace,
-                ) {
-                    for ((_, _), entry) in previous_for_kind.iter().cloned() {
-                        if let Some(record) = self.push_previous(&mut writer, entry) {
-                            summary.preserved += 1;
-                            note_failed(&mut new_failed, &record);
-                        }
-                    }
+                    &mut first_missing,
+                    &mut summary,
+                    &mut new_failed,
+                );
+                if kept {
+                    summary.roots_failed.push(kind);
                 }
                 continue;
             };
-            let walk_result = walk(root.as_ref(), &env_rules);
-            summary.scan_errors += walk_result.counts.scan_errors;
-            summary.dirs += walk_result.dirs.len();
-            if walk_result.files.is_empty() && !previous_for_kind.is_empty() {
-                let mut any_missing = false;
-                for ((_, rel), entry) in previous_for_kind.iter().cloned() {
-                    let present = root
-                        .dir()
-                        .metadata(rel.as_ref())
-                        .is_ok_and(|metadata| metadata.file_type().is_file());
-                    if present {
-                        continue;
+            match root.dir().metadata(".") {
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    summary.scan_errors += 1;
+                    let prefix = format!("{}\u{0}", kind.as_str());
+                    saved_dirs.retain(|key, _| !key.starts_with(prefix.as_str()));
+                    if previous_index
+                        .iter()
+                        .any(|((entry_kind, _), _)| *entry_kind == kind)
+                    {
+                        catalog_changed = true;
                     }
-                    any_missing = true;
-                    if missing_within_grace(
-                        &mut first_missing,
+                    let kept = self.preserve_missing_root(
+                        &mut writer,
+                        &previous_index,
                         kind,
-                        self.ctx.config.root_missing_grace,
-                    ) {
-                        if let Some(record) = self.push_previous(&mut writer, entry) {
-                            summary.preserved += 1;
-                            note_failed(&mut new_failed, &record);
-                        }
+                        &mut first_missing,
+                        &mut summary,
+                        &mut new_failed,
+                    );
+                    if kept {
+                        summary.roots_failed.push(kind);
                     }
-                }
-                if any_missing {
-                    summary.roots_failed.push(kind);
                     continue;
                 }
-                first_missing.remove(&kind);
+                Err(_) => {}
             }
             first_missing.remove(&kind);
+            let mut walk_result = walk(root.as_ref(), &env_rules);
+            walk_result
+                .files
+                .sort_by(|left, right| left.rel.cmp(&right.rel));
+            summary.scan_errors += walk_result.counts.scan_errors;
+            summary.dirs += walk_result.dirs.len();
             let prefix = format!("{}\u{0}", kind.as_str());
             saved_dirs.retain(|key, _| !key.starts_with(prefix.as_str()));
             for dir in walk_result.dirs.iter() {
@@ -273,42 +278,48 @@ impl Scanner {
                     saved_dirs.insert(encode_dir_key(kind, unreadable_rel), *old);
                 }
             }
-            for unreadable_rel in walk_result.unreadable_dirs.iter() {
-                unreadable_since
-                    .entry((kind, unreadable_rel.clone()))
-                    .or_insert_with(Instant::now);
-            }
-            for dir in walk_result.dirs.iter() {
-                if !dir.rel.ends_with(".kinoignore") {
-                    unreadable_since.remove(&(kind, dir.rel.clone()));
-                }
-            }
-            let walked: HashSet<String> = walk_result
-                .files
-                .iter()
-                .map(|file| file.rel.clone())
-                .collect();
-            for ((_, rel), entry) in previous_for_kind.iter().cloned() {
-                if walked.contains(rel.as_ref()) {
+            let mut exclusion_state = new_walk_state(&env_rules);
+            let mut kept = false;
+            for ((entry_kind, rel), entry) in previous_index.iter() {
+                if *entry_kind != kind {
                     continue;
                 }
-                let Some(unreadable_rel) = walk_result
-                    .unreadable_dirs
-                    .iter()
-                    .find(|candidate| is_under_path(rel.as_ref(), candidate))
-                else {
+                let rel: &str = rel.as_ref();
+                if walk_result
+                    .files
+                    .binary_search_by(|file| file.rel.as_str().cmp(rel))
+                    .is_ok()
+                {
+                    continue;
+                }
+                catalog_changed = true;
+                let Some(grace_rel) = previous_grace_key(
+                    root.as_ref(),
+                    &env_rules,
+                    &walk_result,
+                    rel,
+                    entry.size,
+                    &mut exclusion_state,
+                ) else {
                     continue;
                 };
-                let Some(first) = unreadable_since.get(&(kind, unreadable_rel.clone())) else {
-                    continue;
-                };
-                if first.elapsed() >= self.ctx.config.root_missing_grace {
+                if !grace_allows(
+                    &mut unreadable_since,
+                    &mut active_unreadable,
+                    kind,
+                    &grace_rel,
+                    self.ctx.config.root_missing_grace,
+                ) {
                     continue;
                 }
-                if let Some(record) = self.push_previous(&mut writer, entry) {
+                if let Some(record) = self.push_previous(&mut writer, *entry) {
                     summary.preserved += 1;
                     note_failed(&mut new_failed, &record);
+                    kept = true;
                 }
+            }
+            if kept {
+                summary.roots_failed.push(kind);
             }
             for walked_file in walk_result.files.iter() {
                 if self.ctx.stop.is_set() {
@@ -332,10 +343,18 @@ impl Scanner {
                         probe: probe.clone(),
                         ids,
                     };
+                    let unchanged = previous_index
+                        .get(kind, &walked_file.rel)
+                        .and_then(|entry| self.ctx.state.read_record(entry.offset).ok())
+                        .is_some_and(|old| old.eq(&record));
                     if writer.push(&record).is_ok() {
                         summary.reused_from_journal += 1;
+                        if !unchanged {
+                            catalog_changed = true;
+                        }
                         note_failure(&mut summary, &mut new_failed, &record);
                     } else {
+                        catalog_changed = true;
                         summary.scan_errors += 1;
                     }
                     continue;
@@ -356,13 +375,19 @@ impl Scanner {
                                     path: walked_file.rel.clone(),
                                     size: walked_file.size,
                                     mtime_ns: walked_file.mtime_ns,
-                                    probe: old.probe,
+                                    probe: old.probe.clone(),
                                     ids,
                                 };
+                                let unchanged = old.eq(&record);
                                 if writer.push(&record).is_ok() {
                                     summary.reused += 1;
+                                    if !unchanged {
+                                        catalog_changed = true;
+                                    }
                                     note_failure(&mut summary, &mut new_failed, &record);
                                     reused = true;
+                                } else {
+                                    catalog_changed = true;
                                 }
                             }
                         }
@@ -377,9 +402,13 @@ impl Scanner {
                         break 'kinds;
                     }
                     ProbeAttempt::OpenError => {
+                        if previous_index.get(kind, &walked_file.rel).is_some() {
+                            catalog_changed = true;
+                        }
                         summary.scan_errors += 1;
                     }
                     ProbeAttempt::Probed(probe, size, mtime_ns) => {
+                        catalog_changed = true;
                         summary.probed += 1;
                         let ids = (self.ctx.provider_ids)(root.as_ref(), &walked_file.rel, size);
                         let record = Record {
@@ -408,6 +437,24 @@ impl Scanner {
             summary.aborted = true;
             return summary;
         }
+        unreadable_since.retain(|key, _| active_unreadable.contains(key));
+        if !catalog_changed && had_catalog {
+            summary.items = previous_index.len();
+            if saved_dirs != saved_snapshot {
+                let _ = self.ctx.state.save_dirs(&saved_dirs);
+            }
+            {
+                let mut guard = lock(&self.state);
+                guard.saved_dirs = saved_dirs;
+                guard.failed = new_failed;
+                guard.first_missing = first_missing;
+                guard.unreadable_since = unreadable_since;
+            }
+            if let Some(journal_handle) = journal.as_ref() {
+                let _ = journal_handle.clear();
+            }
+            return summary;
+        }
         let (finished_index, _publish) = match writer.finish() {
             Ok(finished) => finished,
             Err(_) => {
@@ -418,7 +465,9 @@ impl Scanner {
         summary.items = finished_index.len();
         summary.published = true;
         self.ctx.index.store(finished_index);
-        let _ = self.ctx.state.save_dirs(&saved_dirs);
+        if saved_dirs != saved_snapshot {
+            let _ = self.ctx.state.save_dirs(&saved_dirs);
+        }
         {
             let mut guard = lock(&self.state);
             guard.saved_dirs = saved_dirs;
@@ -426,7 +475,7 @@ impl Scanner {
             guard.first_missing = first_missing;
             guard.unreadable_since = unreadable_since;
         }
-        if let Some(journal_handle) = journal {
+        if let Some(journal_handle) = journal.as_ref() {
             let _ = journal_handle.clear();
         }
         (self.ctx.on_published)();
@@ -661,6 +710,53 @@ impl Scanner {
         ProbeAttempt::Probed(outcome, opened.size, opened.mtime_ns)
     }
 
+    fn preserve_missing_root(
+        &self,
+        writer: &mut CatalogWriter,
+        previous_index: &Index,
+        kind: Kind,
+        first_missing: &mut HashMap<Kind, Instant>,
+        summary: &mut ScanSummary,
+        new_failed: &mut HashMap<(Kind, String), u64>,
+    ) -> bool {
+        let env_rules = parse_env(&self.ctx.config.exclude_dirs);
+        let grace = self.ctx.config.root_missing_grace;
+        if grace.is_zero() {
+            first_missing.remove(&kind);
+            return false;
+        }
+        let has_eligible = previous_index.iter().any(|((entry_kind, rel), entry)| {
+            if *entry_kind != kind {
+                return false;
+            }
+            let rel: &str = rel.as_ref();
+            !env_path_excluded(&env_rules, rel, entry.size)
+        });
+        if !has_eligible {
+            first_missing.remove(&kind);
+            return false;
+        }
+        if !missing_within_grace(first_missing, kind, grace) {
+            return false;
+        }
+        let mut kept = false;
+        for ((entry_kind, rel), entry) in previous_index.iter() {
+            if *entry_kind != kind {
+                continue;
+            }
+            let rel: &str = rel.as_ref();
+            if env_path_excluded(&env_rules, rel, entry.size) {
+                continue;
+            }
+            if let Some(record) = self.push_previous(writer, *entry) {
+                summary.preserved += 1;
+                note_failed(new_failed, &record);
+                kept = true;
+            }
+        }
+        kept
+    }
+
     fn push_previous(&self, writer: &mut CatalogWriter, entry: Entry) -> Option<Record> {
         let record = self.ctx.state.read_record(entry.offset).ok()?;
         if record.size != entry.size || record.mtime_ns != entry.mtime_ns {
@@ -716,15 +812,7 @@ impl Scanner {
 }
 
 pub fn walk(root: &MediaRoot, env_rules: &[Rule]) -> Walk {
-    let mut state = WalkState {
-        env_rules,
-        files: Vec::new(),
-        dirs: Vec::new(),
-        unreadable_dirs: Vec::new(),
-        counts: WalkCounts::default(),
-        ignore_cache: HashMap::new(),
-        depth_warned: false,
-    };
+    let mut state = new_walk_state(env_rules);
     let mut path = PathBuf::new();
     let mut rules = env_rules.to_vec();
     visit_dir(root, &mut state, &mut path, &mut rules, 0);
@@ -756,16 +844,23 @@ fn visit_dir(
     } else {
         path.as_path()
     };
-    let Ok(metadata) = root.dir().metadata(dir_path) else {
-        state.unreadable_dirs.push(rel);
-        state.counts.scan_errors += 1;
-        return;
+    let metadata = match root.dir().metadata(dir_path) {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            state.counts.scan_errors += 1;
+            if error.kind() != std::io::ErrorKind::NotFound {
+                note_unreadable(state, &rel);
+            }
+            return;
+        }
     };
     let read_dir = match root.dir().read_dir(dir_path) {
         Ok(read_dir) => read_dir,
-        Err(_) => {
-            state.unreadable_dirs.push(rel);
+        Err(error) => {
             state.counts.scan_errors += 1;
+            if error.kind() != std::io::ErrorKind::NotFound {
+                note_unreadable(state, &rel);
+            }
             return;
         }
     };
@@ -776,7 +871,12 @@ fn visit_dir(
                 state.counts.entries += 1;
                 names.push(entry.file_name());
             }
-            Err(_) => state.counts.scan_errors += 1,
+            Err(error) => {
+                state.counts.scan_errors += 1;
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    note_unreadable(state, &rel);
+                }
+            }
         }
     }
     state.dirs.push(ScannedDir {
@@ -816,9 +916,16 @@ fn visit_entry(
     name: &str,
     depth: usize,
 ) {
-    let Ok(metadata) = root.dir().symlink_metadata(path.as_path()) else {
-        state.counts.scan_errors += 1;
-        return;
+    let metadata = match root.dir().symlink_metadata(path.as_path()) {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            state.counts.scan_errors += 1;
+            if error.kind() != std::io::ErrorKind::NotFound {
+                let rel = path.to_string_lossy().into_owned();
+                note_unreadable(state, &rel);
+            }
+            return;
+        }
     };
     let file_type = metadata.file_type();
     if file_type.is_symlink() {
@@ -1126,11 +1233,203 @@ fn is_under_path(rel: &str, dir_rel: &str) -> bool {
     rel == dir_rel || rel.starts_with(&format!("{dir_rel}/"))
 }
 
+fn note_unreadable(state: &mut WalkState<'_>, rel: &str) {
+    if !state
+        .unreadable_dirs
+        .iter()
+        .any(|candidate| candidate == rel)
+    {
+        state.unreadable_dirs.push(rel.to_owned());
+    }
+}
+
+fn new_walk_state(env_rules: &[Rule]) -> WalkState<'_> {
+    WalkState {
+        env_rules,
+        files: Vec::new(),
+        dirs: Vec::new(),
+        unreadable_dirs: Vec::new(),
+        counts: WalkCounts::default(),
+        ignore_cache: HashMap::new(),
+        depth_warned: false,
+    }
+}
+
+fn env_path_excluded(env_rules: &[Rule], rel: &str, size: u64) -> bool {
+    let Some(parts) = path_part_refs(Path::new(rel)) else {
+        return false;
+    };
+    let mut directories: Vec<&str> = Vec::new();
+    for (index, part) in parts.iter().enumerate() {
+        if index + 1 == parts.len() {
+            break;
+        }
+        directories.push(*part);
+        if is_excluded(&directories, env_rules, true, None) {
+            return true;
+        }
+    }
+    is_excluded(&parts, env_rules, false, Some(size))
+}
+
+fn previous_excluded(
+    root: &MediaRoot,
+    env_rules: &[Rule],
+    walk_result: &Walk,
+    rel: &str,
+    size: u64,
+    state: &mut WalkState<'_>,
+) -> bool {
+    if walk_result
+        .unreadable_dirs
+        .iter()
+        .any(|candidate| candidate.is_empty())
+    {
+        return env_path_excluded(env_rules, rel, size);
+    }
+    let Some(parts) = path_part_refs(Path::new(rel)) else {
+        return false;
+    };
+    let mut rules = env_rules.to_vec();
+    let mut loaded = load_ignore(root, state, Path::new(""));
+    if loaded.unreadable {
+        return true;
+    }
+    rules.append(&mut loaded.ignore.rules);
+    let mut directories: Vec<&str> = Vec::new();
+    for (index, part) in parts.iter().enumerate() {
+        if index + 1 == parts.len() {
+            break;
+        }
+        directories.push(*part);
+        if is_excluded(&directories, &rules, true, None) {
+            return true;
+        }
+        let ancestor = directories.join("/");
+        if walk_result
+            .unreadable_dirs
+            .iter()
+            .any(|candidate| candidate == &ancestor)
+        {
+            return is_excluded(&parts, &rules, false, Some(size));
+        }
+        let mut loaded = load_ignore(root, state, Path::new(&ancestor));
+        if loaded.unreadable || loaded.ignore.skip_all {
+            return true;
+        }
+        rules.append(&mut loaded.ignore.rules);
+    }
+    is_excluded(&parts, &rules, false, Some(size))
+}
+
+fn dir_path(rel: &str) -> &Path {
+    if rel.is_empty() {
+        Path::new(".")
+    } else {
+        Path::new(rel)
+    }
+}
+
+fn parent_path(rel: &str) -> Option<String> {
+    Path::new(rel)
+        .parent()
+        .map(|parent| parent.to_string_lossy().into_owned())
+}
+
+fn previous_grace_key(
+    root: &MediaRoot,
+    env_rules: &[Rule],
+    walk_result: &Walk,
+    rel: &str,
+    size: u64,
+    state: &mut WalkState<'_>,
+) -> Option<String> {
+    if previous_excluded(root, env_rules, walk_result, rel, size, state) {
+        return None;
+    }
+    let mut unreadable: Option<&str> = None;
+    for candidate in walk_result.unreadable_dirs.iter() {
+        if !is_under_path(rel, candidate) {
+            continue;
+        }
+        let replace = match unreadable {
+            Some(current) => candidate.len() > current.len(),
+            None => true,
+        };
+        if replace {
+            unreadable = Some(candidate);
+        }
+    }
+    if let Some(candidate) = unreadable {
+        return Some(candidate.to_owned());
+    }
+    let mut current = parent_path(rel);
+    loop {
+        let current_rel = current?;
+        match root.dir().metadata(dir_path(&current_rel)) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if current_rel.is_empty() {
+                    return None;
+                }
+                current = parent_path(&current_rel);
+                continue;
+            }
+            Err(_) => return Some(current_rel),
+            Ok(metadata) => {
+                if !metadata.file_type().is_dir() {
+                    return None;
+                }
+                let visible = walk_result.dirs.iter().any(|dir| dir.rel == current_rel);
+                if !visible {
+                    return None;
+                }
+                match root.dir().read_dir(dir_path(&current_rel)) {
+                    Ok(mut entries) => match entries.next() {
+                        None => return Some(current_rel),
+                        Some(Ok(_)) => return None,
+                        Some(Err(error)) if error.kind() != std::io::ErrorKind::NotFound => {
+                            return Some(current_rel);
+                        }
+                        Some(Err(_)) => return None,
+                    },
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        if current_rel.is_empty() {
+                            return None;
+                        }
+                        current = parent_path(&current_rel);
+                        continue;
+                    }
+                    Err(_) => return Some(current_rel),
+                }
+            }
+        }
+    }
+}
+
+fn grace_allows(
+    unreadable_since: &mut HashMap<(Kind, String), Instant>,
+    active: &mut HashSet<(Kind, String)>,
+    kind: Kind,
+    rel: &str,
+    grace: Duration,
+) -> bool {
+    if grace.is_zero() {
+        return false;
+    }
+    let key = (kind, rel.to_owned());
+    active.insert(key.clone());
+    let first = unreadable_since.entry(key).or_insert_with(Instant::now);
+    first.elapsed() < grace
+}
+
 fn missing_within_grace(
     first_missing: &mut HashMap<Kind, Instant>,
     kind: Kind,
     grace: Duration,
 ) -> bool {
+    if grace.is_zero() {
+        return false;
+    }
     match first_missing.get(&kind) {
         None => {
             first_missing.insert(kind, Instant::now());

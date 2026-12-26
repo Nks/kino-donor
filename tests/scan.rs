@@ -18,7 +18,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use kino_donor::catalog::ignore::{KinoIgnore, is_excluded, parse_env, parse_kinoignore};
 use kino_donor::catalog::index::{Index, SharedIndex};
 use kino_donor::catalog::scan::{ProviderIdsFn, ScanCtx, Scanner, walk};
-use kino_donor::catalog::state::{JOURNAL_FILE, Journal, PUBLISH_FILE, Record, StateDir};
+use kino_donor::catalog::state::{
+    CATALOG_FILE, DIRS_FILE, JOURNAL_FILE, Journal, PUBLISH_FILE, Record, StateDir,
+};
 use kino_donor::config::Config;
 use kino_donor::fsroot::{MediaRoot, Roots};
 use kino_donor::shutdown::Stop;
@@ -87,7 +89,26 @@ fn build_scanner(
     mode: ProbeMode,
     exclude_dirs: &str,
 ) -> (Scanner, Counters, Stop) {
-    let config = make_config(movies, tv, state_path, exclude_dirs);
+    build_scanner_with_grace(
+        movies,
+        tv,
+        state_path,
+        mode,
+        exclude_dirs,
+        Duration::from_secs(3_600),
+    )
+}
+
+fn build_scanner_with_grace(
+    movies: &Path,
+    tv: &Path,
+    state_path: &Path,
+    mode: ProbeMode,
+    exclude_dirs: &str,
+    grace: Duration,
+) -> (Scanner, Counters, Stop) {
+    let mut config = make_config(movies, tv, state_path, exclude_dirs);
+    Arc::get_mut(&mut config).unwrap().root_missing_grace = grace;
     let counters = Counters::new();
     let roots = Roots::open(&config);
     let index = SharedIndex::new();
@@ -428,11 +449,38 @@ fn scan_once_publishes_and_reuses_saved_records() {
     assert_eq!(counters.published_calls.load(Ordering::SeqCst), 1);
 
     let second = scanner.scan_once();
-    assert!(second.published);
+    assert!(!second.published);
     assert_eq!(second.reused, 1);
     assert_eq!(counters.probe_calls.load(Ordering::SeqCst), 1);
     assert_eq!(counters.provider_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(counters.published_calls.load(Ordering::SeqCst), 1);
     assert_eq!(published_paths(&state_path), vec!["a/ep1.mkv"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn scan_once_unchanged_pass_preserves_catalog_inode() {
+    use std::os::unix::fs::MetadataExt;
+
+    let (_temp, movies, tv, state_path) = fixture();
+    write_sparse(&movies.join("a/ep1.mkv"), BIG);
+    let (scanner, counters, _stop) = build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
+    assert!(scanner.scan_once().published);
+    let catalog = state_path.join(CATALOG_FILE);
+    let dirs = state_path.join(DIRS_FILE);
+    let catalog_inode = std::fs::metadata(&catalog).unwrap().ino();
+    let dirs_inode = std::fs::metadata(&dirs).unwrap().ino();
+    let published_calls = counters.published_calls.load(Ordering::SeqCst);
+    let second = scanner.scan_once();
+    assert!(!second.published);
+    assert_eq!(second.items, 1);
+    assert_eq!(second.reused, 1);
+    assert_eq!(
+        counters.published_calls.load(Ordering::SeqCst),
+        published_calls
+    );
+    assert_eq!(std::fs::metadata(&catalog).unwrap().ino(), catalog_inode);
+    assert_eq!(std::fs::metadata(&dirs).unwrap().ino(), dirs_inode);
 }
 
 #[test]
@@ -449,7 +497,7 @@ fn restart_serves_from_saved_state_without_one_probe() {
         build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
     assert_eq!(published_index(&state_path).len(), 1);
     let summary = restarted.scan_once();
-    assert!(summary.published);
+    assert!(!summary.published);
     assert_eq!(summary.reused, 1);
     assert_eq!(restarted_counters.probe_calls.load(Ordering::SeqCst), 0);
     assert_eq!(restarted_counters.provider_calls.load(Ordering::SeqCst), 1);
@@ -544,6 +592,115 @@ fn root_emptied_then_back_keeps_records_within_grace() {
     write_sparse(&path, BIG);
     assert!(scanner.scan_once().published);
     assert_eq!(published_paths(&state_path), vec!["a/ep1.mkv"]);
+}
+
+#[test]
+fn scan_once_grace_keeps_emptied_nested_folder() {
+    let (_temp, movies, tv, state_path) = fixture();
+    write_sparse(&movies.join("keep.mkv"), BIG);
+    write_sparse(&movies.join("nested/ep.mkv"), BIG);
+    let (scanner, _counters, _stop) = build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
+    assert!(scanner.scan_once().published);
+    std::fs::remove_file(movies.join("nested/ep.mkv")).unwrap();
+    let summary = scanner.scan_once();
+    assert!(summary.published);
+    assert!(summary.roots_failed.contains(&Kind::Movies));
+    assert_eq!(
+        published_paths(&state_path),
+        vec!["keep.mkv", "nested/ep.mkv"]
+    );
+}
+
+#[test]
+fn scan_once_grace_drops_deleted_file_from_nonempty_folder() {
+    let (_temp, movies, tv, state_path) = fixture();
+    write_sparse(&movies.join("a/ep1.mkv"), BIG);
+    write_text(&movies.join("a/notes.txt"), "keep");
+    let (scanner, _counters, _stop) = build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
+    assert!(scanner.scan_once().published);
+    std::fs::remove_file(movies.join("a/ep1.mkv")).unwrap();
+    let summary = scanner.scan_once();
+    assert!(summary.published);
+    assert!(!summary.roots_failed.contains(&Kind::Movies));
+    assert!(published_paths(&state_path).is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn scan_once_grace_applies_new_exclusions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_temp, movies, tv, state_path) = fixture();
+    write_sparse(&movies.join("keep.mkv"), BIG);
+    write_sparse(&movies.join("Locked/ep.mkv"), BIG);
+    let (scanner, _counters, _stop) = build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
+    assert!(scanner.scan_once().published);
+    write_text(&movies.join(".kinoignore"), "*.mkv\n");
+    std::fs::set_permissions(
+        movies.join("Locked"),
+        std::fs::Permissions::from_mode(0o000),
+    )
+    .unwrap();
+    let summary = scanner.scan_once();
+    let _ = std::fs::set_permissions(
+        movies.join("Locked"),
+        std::fs::Permissions::from_mode(0o700),
+    );
+    assert!(summary.published);
+    assert!(published_paths(&state_path).is_empty());
+}
+
+#[test]
+fn scan_once_grace_zero_drops_missing_records() {
+    let (_temp, movies, tv, state_path) = fixture();
+    write_sparse(&movies.join("a/ep1.mkv"), BIG);
+    let (scanner, _counters, _stop) =
+        build_scanner_with_grace(&movies, &tv, &state_path, ProbeMode::Ok, "", Duration::ZERO);
+    assert!(scanner.scan_once().published);
+    std::fs::remove_file(movies.join("a/ep1.mkv")).unwrap();
+    let summary = scanner.scan_once();
+    assert!(summary.published);
+    assert!(!summary.roots_failed.contains(&Kind::Movies));
+    assert!(published_paths(&state_path).is_empty());
+}
+
+#[test]
+fn scan_once_grace_ignores_root_without_records() {
+    let (_temp, movies, tv, state_path) = fixture();
+    std::fs::remove_dir(&tv).unwrap();
+    write_sparse(&movies.join("keep.mkv"), BIG);
+    let (scanner, _counters, _stop) = build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
+    let summary = scanner.scan_once();
+    assert!(summary.published);
+    assert!(!summary.roots_failed.contains(&Kind::Tv));
+}
+
+#[cfg(unix)]
+#[test]
+fn scan_once_grace_retries_unreadable_folder() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_temp, movies, tv, state_path) = fixture();
+    write_sparse(&movies.join("keep.mkv"), BIG);
+    write_sparse(&movies.join("Locked/ep.mkv"), BIG);
+    let (scanner, _counters, _stop) = build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
+    assert!(scanner.scan_once().published);
+    std::fs::set_permissions(
+        movies.join("Locked"),
+        std::fs::Permissions::from_mode(0o000),
+    )
+    .unwrap();
+    let summary = scanner.scan_once();
+    let _ = std::fs::set_permissions(
+        movies.join("Locked"),
+        std::fs::Permissions::from_mode(0o700),
+    );
+    assert!(summary.published);
+    assert!(summary.roots_failed.contains(&Kind::Movies));
+    assert_eq!(
+        published_paths(&state_path),
+        vec!["Locked/ep.mkv", "keep.mkv"]
+    );
 }
 
 #[test]
