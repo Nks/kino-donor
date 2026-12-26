@@ -256,7 +256,7 @@ impl Config {
                 None => PathBuf::from("/state"),
             },
         };
-        let tmpdir = parser.path_or("TMPDIR", "/tmp")?;
+        let tmpdir = parser.tmpdir()?;
         let log_format = parser.log_format()?;
         let ffmpeg_path = parser.path_or("FFMPEG_PATH", "/usr/local/bin/ffmpeg")?;
         if !ffmpeg_path.is_absolute() {
@@ -534,6 +534,10 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn tmpdir(&self) -> Result<PathBuf, ConfigError> {
+        self.path_or("TMPDIR", "/tmp")
+    }
+
     fn bool(&self, name: &str, default: bool) -> Result<bool, ConfigError> {
         let raw = self.string(name)?;
         let Some(raw) = raw else {
@@ -746,6 +750,10 @@ impl<'a> Parser<'a> {
         }
         Ok(DEFAULT_MBPS)
     }
+}
+
+pub(crate) fn tmpdir_from_env() -> Result<PathBuf, ConfigError> {
+    Parser::new(&|name| std::env::var_os(name)).tmpdir()
 }
 
 pub(crate) fn is_file_system_root(path: &Path) -> bool {

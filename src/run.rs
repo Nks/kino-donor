@@ -13,7 +13,7 @@ use crate::app::App;
 use crate::catalog::ids::{self, merge};
 use crate::catalog::scan::{ScanCtx, ScanSummary, Scanner};
 use crate::catalog::state::StateDir;
-use crate::config::{Config, is_file_system_root, parse_bool};
+use crate::config::{Config, is_file_system_root, parse_bool, tmpdir_from_env};
 use crate::fsroot::{MediaRoot, Roots};
 use crate::health;
 use crate::heartbeat::{
@@ -181,12 +181,9 @@ pub fn run() -> ExitCode {
 }
 
 pub fn healthcheck() -> ExitCode {
-    let directory = std::env::var_os("TMPDIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp"));
-    let status = match health::read(&directory) {
-        Ok(status) => status,
-        Err(_) => {
+    let status = match tmpdir_from_env().map(|directory| health::read(&directory)) {
+        Ok(Ok(status)) => status,
+        _ => {
             println!("healthcheck: unavailable");
             return ExitCode::from(1);
         }
@@ -537,6 +534,11 @@ fn finish_shutdown(app: &App, pool: &PoolHandle) -> bool {
 }
 
 pub(crate) fn enforce(config: &Config) -> io::Result<Enforced> {
+    if !refuses_root() {
+        for folder in [&config.state_dir, &config.tmpdir] {
+            let _ = std::fs::create_dir_all(folder);
+        }
+    }
     let (policy, closed) = policy(config);
     let enforced = landlock::enforce(&policy, config.landlock)?;
     for warning in closed_warnings(&enforced, closed) {
