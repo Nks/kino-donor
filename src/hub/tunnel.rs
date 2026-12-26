@@ -9,6 +9,7 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, RootCertStore, StreamOwned};
 use socket2::{Domain, Protocol, Socket, TcpKeepalive, Type};
+use zeroize::Zeroizing;
 
 use crate::config::{Config, HubUrl};
 
@@ -516,10 +517,15 @@ fn try_connect(
     } else {
         TunnelIo::Plain(socket)
     };
-    let request = format!(
-        "GET /bridge/tunnel HTTP/1.1\r\nHost: {}\r\nConnection: Upgrade\r\nUpgrade: vas3k-donor\r\nX-Donor-Token: {}\r\n\r\n",
-        hub.host,
-        cfg.token.expose()
+    let request = Zeroizing::new(
+        [
+            "GET /bridge/tunnel HTTP/1.1\r\nHost: ",
+            hub.host.as_str(),
+            "\r\nConnection: Upgrade\r\nUpgrade: vas3k-donor\r\nX-Donor-Token: ",
+            cfg.token.expose(),
+            "\r\n\r\n",
+        ]
+        .concat(),
     );
     io.write_all(request.as_bytes())
         .map_err(map_connect_io_error)?;

@@ -11,6 +11,7 @@ use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
 
@@ -1283,6 +1284,50 @@ fn hub_heartbeat_publish_io_error_is_transport() {
 }
 
 #[test]
+fn hub_catalog_upload_ends_when_it_is_interrupted() {
+    let cert = make_cert();
+    let (port, captured) = start_http_server(
+        &cert,
+        HttpResponse::Json {
+            paused: false,
+            hub_url: None,
+        },
+    );
+    let cfg = make_config("127.0.0.1", port, Some(cert.ca_file.clone()));
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("publish.json");
+    let length = 32 * 1024 * 1024;
+    std::fs::File::create(&path)
+        .unwrap()
+        .set_len(length)
+        .unwrap();
+    let publish = Publish {
+        path,
+        len: length,
+        sha256: "abc".to_owned(),
+        items: 0,
+    };
+    let left = AtomicUsize::new(4);
+    let client = HubClient::new(&cfg, &tls_for(&cfg)).interrupted_by(Arc::new(move || {
+        left.try_update(Ordering::AcqRel, Ordering::Acquire, |left| {
+            left.checked_sub(1)
+        })
+        .is_err()
+    }));
+    let error = client
+        .heartbeat(&Heartbeat::default(), Some(&publish))
+        .unwrap_err();
+    assert!(
+        matches!(&error, HubError::Transport(message) if message.contains("stop or a pause")),
+        "{error}"
+    );
+    client.heartbeat(&Heartbeat::default(), None).unwrap();
+    let requests = captured.lock().unwrap();
+    let sent = requests[0].body.len();
+    assert!(sent > 0 && sent < 1024 * 1024, "sent {sent} bytes");
+}
+
+#[test]
 fn hub_rtt_uses_health_endpoint() {
     let cert = make_cert();
     let (port, captured) = start_http_server(
@@ -1403,7 +1448,7 @@ fn start_closing_pool() -> (RunningPool, CapturedList) {
     config.pool_backoff_max = Duration::from_secs(1);
     let tls = tls_for(&config);
     let stop = Stop::new();
-    let handler: TunnelHandler = Arc::new(|_, _| {});
+    let handler: TunnelHandler = Arc::new(|_, _, accepted| accepted());
     let handle = Supervisor::run(SupervisorCtx::new(
         Arc::new(config),
         tls,

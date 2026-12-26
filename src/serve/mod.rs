@@ -23,7 +23,12 @@ pub mod ratelimit;
 const REPLY_BUFFER_BYTES: usize = 16 * 1024;
 const SUBTITLE_EXTENSIONS: [&str; 4] = ["srt", "ass", "ssa", "vtt"];
 
-pub fn handle_line(app: &App, out: &mut dyn Write, line: &[u8]) -> io::Result<()> {
+pub fn handle_line(
+    app: &App,
+    out: &mut dyn Write,
+    line: &[u8],
+    accepted: &dyn Fn(),
+) -> io::Result<()> {
     let parsed = command::parse(line);
     if inactive(app) {
         return Ok(());
@@ -37,15 +42,18 @@ pub fn handle_line(app: &App, out: &mut dyn Write, line: &[u8]) -> io::Result<()
             if inactive(app) {
                 return Ok(());
             }
+            accepted();
             out.write_all(b"{\"ok\": true, \"pong\": true}\n")?;
             out.flush()
         }
-        Command::Range { kind, path, range } => handle_range(app, out, kind, &path, range),
+        Command::Range { kind, path, range } => {
+            handle_range(app, out, kind, &path, range, accepted)
+        }
         Command::ExtractSubs {
             kind,
             path,
             max_bytes,
-        } => handle_subs(app, out, kind, &path, max_bytes),
+        } => handle_subs(app, out, kind, &path, max_bytes, accepted),
     }
 }
 
@@ -108,6 +116,7 @@ fn handle_range(
     kind: Kind,
     path: &str,
     range: Result<(u64, u64), WireError>,
+    accepted: &dyn Fn(),
 ) -> io::Result<()> {
     if inactive(app) {
         return Ok(());
@@ -135,6 +144,7 @@ fn handle_range(
         Ok(plan) => plan,
         Err(error) => return write_runtime_error(app, out, &mut access, error),
     };
+    accepted();
     let Some(_permit) = app.transfers.acquire(app.cfg.transfer_semaphore_timeout) else {
         return write_runtime_error(app, out, &mut access, WireError::Busy);
     };
@@ -259,6 +269,7 @@ fn handle_subs(
     kind: Kind,
     path: &str,
     max_bytes: Result<usize, WireError>,
+    accepted: &dyn Fn(),
 ) -> io::Result<()> {
     if inactive(app) {
         return Ok(());
@@ -278,6 +289,7 @@ fn handle_subs(
         return Ok(());
     }
     let mut access = AccessLog::new(app, kind, path, 0);
+    accepted();
     let Some(_permit) = app.subs.acquire(app.cfg.transfer_semaphore_timeout) else {
         return write_runtime_error(app, out, &mut access, WireError::Busy);
     };

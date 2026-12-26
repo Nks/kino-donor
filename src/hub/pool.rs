@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
@@ -82,6 +83,7 @@ pub struct PoolState {
     losses: u32,
     loss_warning: Option<Duration>,
     recovered_at: Option<Instant>,
+    refused_at: Option<Instant>,
     recovery: u64,
     next_attempt: u64,
     attempts: HashMap<u64, ConnectAttempt>,
@@ -120,6 +122,7 @@ impl PoolState {
             losses: 0,
             loss_warning: None,
             recovered_at: None,
+            refused_at: None,
             recovery: 0,
             next_attempt: 0,
             attempts: HashMap::new(),
@@ -513,6 +516,45 @@ impl PoolState {
         proven
     }
 
+    fn is_refusing(&self, now: Instant) -> bool {
+        self.refused_at
+            .is_some_and(|at| now.saturating_duration_since(at) < LOSS_QUIET_TIME)
+    }
+
+    pub fn hold_for_answer(&mut self, now: Instant) -> bool {
+        let hold = self.is_refusing(now);
+        if hold {
+            self.hold_one();
+        }
+        hold
+    }
+
+    pub fn command_accepted(&mut self, now: Instant, held: bool) {
+        if held {
+            self.held = self.held.saturating_sub(1);
+        }
+        if self.is_refusing(now) {
+            self.losses = 0;
+            self.clear_loss();
+        }
+        self.refused_at = None;
+    }
+
+    pub fn command_refused(&mut self, now: Instant, held: bool, lived: Duration, random: f64) {
+        self.refresh(now);
+        if held {
+            self.held = self.held.saturating_sub(1);
+        }
+        if lived >= self.young_lifetime {
+            return;
+        }
+        let refusing = self.is_refusing(now);
+        self.refused_at = Some(now);
+        if refusing {
+            self.begin_loss(now, lived, random);
+        }
+    }
+
     fn account_command(&mut self) {
         if self.idle > 0 {
             self.idle -= 1;
@@ -674,7 +716,7 @@ fn auth_pause_duration(base: Duration, random: f64) -> Duration {
 }
 
 pub type BoolCallback = Arc<dyn Fn() -> bool + Send + Sync>;
-pub type TunnelHandler = Arc<dyn Fn(&mut Tunnel, &[u8]) + Send + Sync>;
+pub type TunnelHandler = Arc<dyn Fn(&mut Tunnel, &[u8], &dyn Fn()) + Send + Sync>;
 
 pub struct SupervisorCtx {
     pub config: Arc<Config>,
@@ -1372,6 +1414,7 @@ fn worker_main(worker: WorkerCtx) {
     };
     if let Some(bytes) = command {
         let proven = inner.pool.command_received_for(now, attempt.id());
+        let held = inner.pool.hold_for_answer(now);
         let recovered = note_good_tunnel(&mut inner, proven);
         shared.notify_change(&mut inner);
         drop(inner);
@@ -1379,7 +1422,30 @@ fn worker_main(worker: WorkerCtx) {
             log::info!("hub tunnel connected after recovery");
         }
         let _active_guard = ActiveGuard::new(&shared);
-        (handle)(&mut tunnel, &bytes);
+        let accepted = Cell::new(false);
+        (handle)(&mut tunnel, &bytes, &|| {
+            if !accepted.replace(true) {
+                let mut inner = lock(&shared.inner);
+                inner.pool.command_accepted(Instant::now(), held);
+                shared.notify_change(&mut inner);
+            }
+        });
+        if accepted.get() || stop.is_set() || (blocked)() {
+            return;
+        }
+        let refusal_warning = {
+            let mut inner = lock(&shared.inner);
+            inner
+                .pool
+                .command_refused(Instant::now(), held, lived, random_unit());
+            shared.notify_change(&mut inner);
+            inner.pool.take_loss_warning()
+        };
+        if let Some(bound) = refusal_warning {
+            log::warn!(
+                "hub keeps sending commands that are refused; waiting up to {bound:?} before the next connect"
+            );
+        }
     } else {
         let proven = if lost {
             inner
