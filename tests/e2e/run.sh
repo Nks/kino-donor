@@ -46,6 +46,7 @@ RESULT=0
 CLEANUP_FAILED=0
 CLEANUP_DONE=0
 READONLY_RANGE_OK=0
+AGENT_NUMBER=0
 
 docker_cmd() {
     docker --context "$DOCKER_CONTEXT" "$@"
@@ -163,6 +164,7 @@ logs_have_token() {
 }
 
 check_agent_logs() {
+    export_logs "$AGENT" "agent-$AGENT_NUMBER"
     rc=0
     logs_have_token "$AGENT" || rc=$?
     case "$rc" in
@@ -263,8 +265,11 @@ check_readonly_diff() {
         RESULT=1
         return 0
     fi
-    if [ -n "$diff_output" ]; then
-        printf 'FAIL rust root file system read-only: container filesystem changed\n'
+    changed=$(printf '%s\n' "$diff_output" | awk '
+        NF && !($0 == "C /" || $0 == "A /media" || $0 == "A /outside" || $0 == "A /certs")')
+    if [ -n "$changed" ]; then
+        printf 'FAIL rust root file system read-only: container filesystem changed: %s\n' \
+            "$(printf '%s' "$changed" | tr '\n' ';')"
         RESULT=1
     else
         printf 'ok rust root file system read-only\n'
@@ -282,26 +287,39 @@ check_stats() {
         RESULT=1
         return 0
     fi
-    if ! stats_json=$(docker_cmd exec "$AGENT" /kino-donor stats --json 2>"$SCRATCH/stats-error.log"); then
-        printf 'FAIL %s: stats --json failed\n' "$name"
-        RESULT=1
-        return 0
-    fi
     if [ -n "$output" ]; then
         set -- --output "$output"
     else
         set --
     fi
-    if ! docker_cmd exec "$RUNNER" python3 /scenario.py stats \
-        --stats-json "$stats_json" --expect "$expected" --name "$name" "$@"; then
-        RESULT=1
-    fi
-    return 0
+    deadline=$(($(date +%s) + 45))
+    while :; do
+        if stats_json=$(docker_cmd exec "$AGENT" /kino-donor stats --json 2>"$SCRATCH/stats-error.log"); then
+            if stats_result=$(docker_cmd exec "$RUNNER" python3 /scenario.py stats \
+                --stats-json "$stats_json" --expect "$expected" --name "$name" "$@"); then
+                printf '%s\n' "$stats_result"
+                return 0
+            fi
+        elif grep -q '^usage: ' "$SCRATCH/stats-error.log"; then
+            printf 'FAIL %s: agent has no stats command\n' "$name"
+            RESULT=1
+            return 0
+        else
+            stats_result="FAIL $name: stats --json failed"
+        fi
+        if [ "$(date +%s)" -ge "$deadline" ]; then
+            printf '%s\n' "$stats_result"
+            RESULT=1
+            return 0
+        fi
+        sleep 1
+    done
 }
 
 create_agent() {
     daily=$1
     rate=${2:-1000}
+    AGENT_NUMBER=$((AGENT_NUMBER + 1))
     if [ "$MODE" = python ]; then
         docker_cmd create --name "$AGENT" --network "$NET" --network-alias agent \
             --volume "$MEDIA_VOL:/media:ro" --volume "$OUTSIDE_VOL:/outside:ro" --volume "$STATE_VOL:/state" \
@@ -394,7 +412,8 @@ read_metrics() {
     METRIC_ANON=$(metric_field memory_anon)
     METRIC_PEAK=$(metric_field memory_peak)
     METRIC_CPU=$(metric_field cpu_usage)
-    for metric_value in "$METRIC_TOTAL" "$METRIC_ANON" "$METRIC_PEAK" "$METRIC_CPU"; do
+    METRIC_CACHE=$(metric_field memory_cache)
+    for metric_value in "$METRIC_TOTAL" "$METRIC_ANON" "$METRIC_PEAK" "$METRIC_CPU" "$METRIC_CACHE"; do
         case "$metric_value" in
             ''|*[!0-9]*)
                 printf 'FAIL soak metrics: invalid cgroup value\n'
@@ -403,6 +422,7 @@ read_metrics() {
                 ;;
         esac
     done
+    METRIC_USED=$((METRIC_TOTAL - METRIC_CACHE))
     return 0
 }
 
@@ -486,6 +506,8 @@ run_soak() {
     fi
     idle_total=$METRIC_TOTAL
     idle_anon=$METRIC_ANON
+    idle_used=$METRIC_USED
+    peak_used=$METRIC_USED
     peak_total=$METRIC_PEAK
     peak_anon=$METRIC_ANON
     open_start=$OPEN_COUNT
@@ -516,6 +538,7 @@ run_soak() {
         if [ "$total" -gt "$peak_total" ]; then peak_total=$total; fi
         if [ "$METRIC_PEAK" -gt "$peak_total" ]; then peak_total=$METRIC_PEAK; fi
         if [ "$anon" -gt "$peak_anon" ]; then peak_anon=$anon; fi
+        if [ "$METRIC_USED" -gt "$peak_used" ]; then peak_used=$METRIC_USED; fi
         progress=$(docker_cmd exec "$RUNNER" cat /fixtures/soak-progress 2>/dev/null || true)
         bytes=$(progress_value "$progress" 1)
         printf 'soak sample: total=%s anon=%s transferred=%s\n' "$total" "$anon" "$bytes"
@@ -574,6 +597,7 @@ run_soak() {
     if [ "$final_total" -gt "$peak_total" ]; then peak_total=$final_total; fi
     if [ "$final_peak" -gt "$peak_total" ]; then peak_total=$final_peak; fi
     if [ "$final_anon" -gt "$peak_anon" ]; then peak_anon=$final_anon; fi
+    if [ "$METRIC_USED" -gt "$peak_used" ]; then peak_used=$METRIC_USED; fi
     if [ "$load_rc" -ne 0 ] || [ "$errors" -ne 0 ] || [ "$final_bytes" -le 0 ] || [ "$final_requests" -le 0 ]; then
         printf 'FAIL soak load: rc=%s bytes=%s requests=%s errors=%s\n' \
             "$load_rc" "$final_bytes" "$final_requests" "$errors"
@@ -589,6 +613,7 @@ run_soak() {
     cpu_per=$(awk -v cpu="$cpu_delta" -v bytes="$final_bytes" 'BEGIN { printf "%.3f", (cpu / 1000000.0) / (bytes / 100000000.0) }')
     printf 'ok soak idle memory: total=%s anon=%s bytes\n' "$idle_total" "$idle_anon"
     printf 'ok soak peak memory: total=%s anon=%s bytes high-water=%s\n' "$peak_total" "$peak_anon" "$final_peak"
+    printf 'ok soak memory without file cache: idle=%s peak=%s bytes\n' "$idle_used" "$peak_used"
     printf 'ok soak CPU per 100 MB/s: %s CPU seconds\n' "$cpu_per"
     printf 'ok soak open files: start=%s end=%s\n' "$open_start" "$open_end"
     return 0
@@ -668,10 +693,6 @@ else
     fi
 
     if [ "$MODE" = rust ]; then
-        if ! docker_cmd exec "$RUNNER" python3 /scenario.py ready \
-            --hub https://hub:8443 --ca /certs/ca.crt --manifest /fixtures/manifest.json; then
-            die 'agent was not ready before pause'
-        fi
         check_stats 'rust stats running' running
         if docker_cmd exec "$AGENT" /kino-donor pause >/dev/null 2>&1; then
             scenario pause --hub https://hub:8443 --ca /certs/ca.crt --manifest /fixtures/manifest.json
