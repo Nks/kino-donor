@@ -14,7 +14,7 @@ use serde_json::Value;
 use super::is_refusal;
 use super::sandbox::{self, ChildError, ChildSpec, Limits};
 use crate::config::Config;
-use crate::fsroot::{FsError, MediaRoot, normalize_rel};
+use crate::fsroot::{FileId, FsError, MediaRoot, OpenFile, normalize_rel};
 use crate::shutdown::Stop;
 use crate::types::{Kind, SubTrack};
 
@@ -185,6 +185,17 @@ enum NodeKind {
 struct ResolvedNode {
     rel: String,
     kind: NodeKind,
+    id: FileId,
+}
+
+impl ResolvedNode {
+    fn open(&self, root: &MediaRoot) -> Result<OpenFile, FsError> {
+        let opened = root.open_file(&self.rel)?;
+        if opened.id != self.id {
+            return Err(FsError::NotAllowed);
+        }
+        Ok(opened)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -342,7 +353,7 @@ fn collect(
                 *left_out += 1;
                 continue;
             }
-            let Some(opened) = root.open_file(&resolved.rel).ok() else {
+            let Some(opened) = resolved.open(root).ok() else {
                 warn_refused(&resolved.rel);
                 *left_out += 1;
                 continue;
@@ -371,7 +382,7 @@ fn collect(
             }
         }
     }
-    let opened = match root.open_file(&target.rel) {
+    let opened = match target.open(root) {
         Ok(opened) => opened,
         Err(error) => {
             let error = match error {
@@ -425,7 +436,7 @@ fn collect(
             return Ok(error_reply("ffmpeg_error", tracks));
         }
     };
-    let input = match root.open_file(&target.rel) {
+    let input = match target.open(root) {
         Ok(input) => input.file,
         Err(error) => {
             warn_failure("ffmpeg", &target.rel, &error.to_string(), "");
@@ -876,6 +887,7 @@ fn resolve_path(root: &MediaRoot, rel: &str) -> Option<ResolvedNode> {
     Some(ResolvedNode {
         rel: resolved_rel,
         kind,
+        id: FileId::of(&metadata),
     })
 }
 

@@ -971,6 +971,127 @@ fn a_second_extraction_waits_until_the_temp_folder_is_gone() {
     assert_temp_empty(scratch.path());
 }
 
+fn swap_for_link(folder: &Path, name: &str, target: &str) {
+    std::fs::remove_file(folder.join(name)).unwrap();
+    std::os::unix::fs::symlink(target, folder.join(name)).unwrap();
+}
+
+#[test]
+fn files_swapped_after_the_owner_check_are_refused() {
+    for (name, hidden) in [
+        ("movie.mp4", ".hidden.mp4"),
+        ("movie.en.srt", ".hidden.srt"),
+    ] {
+        let library = tempfile::tempdir().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        make_video(&library.path().join("movie.mp4"));
+        make_mp4(&library.path().join(".hidden.mp4"));
+        write_srt(&library.path().join("movie.en.srt"));
+        write_srt(&library.path().join(".hidden.srt"));
+        let root = MediaRoot::open(Kind::Movies, library.path()).unwrap();
+        let config = test_config(scratch.path());
+        let stop = Stop::new();
+        let failures = FailureMemory::new();
+        let swapped = AtomicBool::new(false);
+        let is_excluded = |rel: &str, _: bool| {
+            if rel == name && !swapped.swap(true, Ordering::Relaxed) {
+                swap_for_link(library.path(), name, hidden);
+            }
+            rel.starts_with('.')
+        };
+        let ctx = SubsCtx {
+            config: &config,
+            stop: &stop,
+            failures: &failures,
+            is_excluded: &is_excluded,
+        };
+
+        let reply = extract(&ctx, &root, "movie.mp4", MAX_SUB_TRACK_BYTES).unwrap();
+        assert!(swapped.load(Ordering::Relaxed));
+        if name == "movie.mp4" {
+            assert_eq!(reply.error, Some("not_allowed"));
+        } else {
+            assert!(reply.ok, "{reply:?}");
+            assert!(reply.tracks.is_empty(), "{reply:?}");
+        }
+    }
+}
+
+#[test]
+fn a_film_swapped_between_the_two_tools_is_refused() {
+    let library = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let films = library.path().join("root");
+    std::fs::create_dir(&films).unwrap();
+    make_mp4(&films.join("movie.mp4"));
+    make_mp4(&films.join(".hidden.mp4"));
+    let gate = library.path().join("gate");
+    let created = std::process::Command::new("mkfifo")
+        .arg(&gate)
+        .status()
+        .unwrap();
+    assert!(created.success());
+    let gated_ffprobe = library.path().join("gated-ffprobe");
+    std::fs::write(
+        &gated_ffprobe,
+        format!(
+            "#!/bin/sh\nread -r _ < '{}'\necho '{{\"streams\":[{{\"index\":1,\"codec_name\":\"mov_text\"}}]}}'\n",
+            gate.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        &gated_ffprobe,
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
+    let mut config = test_config(scratch.path());
+    config.ffprobe_path = gated_ffprobe;
+    config.landlock = LandlockMode::Off;
+    let root = MediaRoot::open(Kind::Movies, &films).unwrap();
+    for (swap, error) in [(false, None), (true, Some("ffmpeg_error"))] {
+        let reply = std::thread::scope(|scope| {
+            let extraction = scope.spawn(|| {
+                let stop = Stop::new();
+                let failures = FailureMemory::new();
+                let is_excluded = |_: &str, _: bool| false;
+                let ctx = SubsCtx {
+                    config: &config,
+                    stop: &stop,
+                    failures: &failures,
+                    is_excluded: &is_excluded,
+                };
+                extract(&ctx, &root, "movie.mp4", MAX_SUB_TRACK_BYTES).unwrap()
+            });
+            let deadline = std::time::Instant::now() + Duration::from_secs(8);
+            let mut opened = loop {
+                let opened = std::os::unix::fs::OpenOptionsExt::custom_flags(
+                    std::fs::OpenOptions::new().write(true),
+                    rustix::fs::OFlags::NONBLOCK.bits() as i32,
+                )
+                .open(&gate);
+                if let Ok(opened) = opened {
+                    break opened;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "ffprobe did not start"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            if swap {
+                swap_for_link(&films, "movie.mp4", ".hidden.mp4");
+            }
+            std::io::Write::write_all(&mut opened, b"\n").unwrap();
+            drop(opened);
+            extraction.join().unwrap()
+        });
+        assert_eq!(reply.error, error, "{reply:?}");
+        assert_eq!(reply.tracks.len(), usize::from(!swap), "{reply:?}");
+    }
+    assert_temp_empty(scratch.path());
+}
+
 #[test]
 fn parent_folder_is_listed_once() {
     let library = tempfile::tempdir().unwrap();
