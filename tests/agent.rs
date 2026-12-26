@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use common::{TestCert, make_cert, server_config};
+use common::{TestCert, landlock, make_cert, server_config};
 
 const TOKEN: &str = "agent-proof-token";
 const FILE_SIZE: usize = 1_048_576 + 16;
@@ -477,7 +477,6 @@ fn spawn_agent(
         .env("STATE_DIR", &dirs.state)
         .env("TMPDIR", &dirs.scratch)
         .env("ALLOW_ROOT", "1")
-        .env("LANDLOCK", "off")
         .env("POOL_SIZE", "1")
         .env("HEARTBEAT_INTERVAL_SEC", "10")
         .env("PROBE_TIMEOUT_SEC", "1")
@@ -487,6 +486,9 @@ fn spawn_agent(
         .env("RATE_LIMIT_ENABLED", "0")
         .env("ACCESS_LOG", "0")
         .env("LOG_LEVEL", "off");
+    if !extra.iter().any(|(name, _)| *name == "LANDLOCK") {
+        command.env("LANDLOCK", landlock::mode());
+    }
     for &(name, value) in extra {
         command.env(name, value);
     }
@@ -554,7 +556,7 @@ fn real_agent_serves_catalog_ranges_and_stops_cleanly() {
         .env("STATE_DIR", &state)
         .env("TMPDIR", &scratch)
         .env("ALLOW_ROOT", "1")
-        .env("LANDLOCK", "off")
+        .env("LANDLOCK", landlock::mode())
         .env("POOL_SIZE", "1")
         .env("HEARTBEAT_INTERVAL_SEC", "10")
         .env("PROBE_TIMEOUT_SEC", "1")
@@ -858,7 +860,12 @@ fn unwritable_state_with_a_limit_exits_with_the_reason() {
     let dirs = AgentDirs::new();
     std::fs::remove_dir(&dirs.state).unwrap();
     std::fs::write(&dirs.state, b"not a directory").unwrap();
-    let mut child = spawn_agent(&dirs, &hub, &cert, &[("DAILY_LIMIT_GB", "1")]);
+    let mut child = spawn_agent(
+        &dirs,
+        &hub,
+        &cert,
+        &[("DAILY_LIMIT_GB", "1"), ("HUB_CA_FILE", "")],
+    );
     let status = wait_for_child(&mut child.child, Duration::from_secs(10));
     let (_, stderr) = child_output(&mut child);
     assert!(!status.success(), "agent unexpectedly started");
@@ -1075,6 +1082,8 @@ fn saved_index_serves_while_the_first_rescan_is_blocked() {
         &cert,
         &[
             ("FFPROBE_PATH", probe.script.to_str().unwrap()),
+            // The probe is a shell script; the policy lets the probe run, but not its interpreter.
+            ("LANDLOCK", "off"),
             ("PROBE_TIMEOUT_SEC", "60"),
         ],
     );
@@ -1192,6 +1201,8 @@ fn restart_keeps_the_old_catalog_private_until_the_first_scan_ends() {
         &[
             ("EXCLUDE_DIRS", "Private"),
             ("FFPROBE_PATH", probe.script.to_str().unwrap()),
+            // The probe is a shell script; the policy lets the probe run, but not its interpreter.
+            ("LANDLOCK", "off"),
             ("PROBE_TIMEOUT_SEC", "60"),
         ],
     );
@@ -1397,6 +1408,8 @@ fn unwritable_state_holds_the_old_list_back_and_names_the_cause() {
         &cert,
         &[
             ("FFPROBE_PATH", probe.script.to_str().unwrap()),
+            // The probe is a shell script; the policy lets the probe run, but not its interpreter.
+            ("LANDLOCK", "off"),
             ("PROBE_TIMEOUT_SEC", "60"),
             ("LOG_LEVEL", "warn"),
         ],
@@ -1432,6 +1445,8 @@ fn failing_hub_gets_one_early_heartbeat_per_scan() {
         &cert,
         &[
             ("FFPROBE_PATH", probe.script.to_str().unwrap()),
+            // The probe is a shell script; the policy lets the probe run, but not its interpreter.
+            ("LANDLOCK", "off"),
             ("PROBE_TIMEOUT_SEC", "60"),
         ],
     );
@@ -1530,7 +1545,7 @@ fn configuration_errors_name_the_variable_and_the_reason() {
             "Configuration error: HUB_URL: invalid authority or userinfo",
         ),
     ] {
-        let mut agent = spawn_agent(&dirs, &hub, &cert, &[(name, value)]);
+        let mut agent = spawn_agent(&dirs, &hub, &cert, &[(name, value), ("HUB_CA_FILE", "")]);
         let status = wait_for_child(&mut agent.child, Duration::from_secs(10));
         let (stdout, stderr) = child_output(&mut agent);
         assert_eq!(status.code(), Some(2));
@@ -1561,12 +1576,7 @@ fn database_in_the_root_folder_is_read_under_landlock() {
     let database = "/kino-root.db";
     std::fs::copy(&built, database).expect("scripts/check.Dockerfile creates /kino-root.db");
     let hub = AgentHub::start(&cert);
-    let mut agent = spawn_agent(
-        &dirs,
-        &hub,
-        &cert,
-        &[("JELLYFIN_DB", database), ("LANDLOCK", "require")],
-    );
+    let mut agent = spawn_agent(&dirs, &hub, &cert, &[("JELLYFIN_DB", database)]);
     let read = wait_until(
         || {
             hub.heartbeats()
@@ -1599,6 +1609,8 @@ fn every_scan_reads_the_media_server_ids_again() {
         &[
             ("JELLYFIN_DB", database.to_str().unwrap()),
             ("FFPROBE_PATH", probe.script.to_str().unwrap()),
+            // The probe is a shell script; the policy lets the probe run, but not its interpreter.
+            ("LANDLOCK", "off"),
             ("PROBE_TIMEOUT_SEC", "60"),
         ],
     );
@@ -1627,6 +1639,9 @@ fn every_scan_reads_the_media_server_ids_again() {
 
 #[test]
 fn missing_media_folder_below_the_file_system_root_is_named() {
+    if landlock::skip_requested() {
+        return;
+    }
     let cert = make_cert();
     let dirs = AgentDirs::new();
     let hub = AgentHub::start(&cert);
@@ -1634,11 +1649,7 @@ fn missing_media_folder_below_the_file_system_root_is_named() {
         &dirs,
         &hub,
         &cert,
-        &[
-            ("TV_DIR", "/kino-missing-tv"),
-            ("LANDLOCK", "auto"),
-            ("LOG_LEVEL", "warn"),
-        ],
+        &[("TV_DIR", "/kino-missing-tv"), ("LOG_LEVEL", "warn")],
     );
     assert!(
         wait_until(|| hub.catalog_seen(), Duration::from_secs(25)),

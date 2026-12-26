@@ -7,7 +7,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdout, Command, ExitCode, ExitStatus, Stdio};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -16,7 +16,6 @@ use rustix::process::{Resource, Rlimit, setrlimit};
 
 use crate::config::LandlockMode;
 use crate::serve::permits::{Permit, Permits};
-use crate::shutdown::Stop;
 
 const SET_UP_FAILED: u8 = 125;
 const SLOT_CHECK_INTERVAL: Duration = Duration::from_millis(100);
@@ -64,6 +63,7 @@ pub enum ChildError {
     Timeout,
     Spawn,
     OutputTooLarge,
+    Stopped,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,16 +78,26 @@ pub struct MediaSlot {
 }
 
 static MEDIA_SLOT: LazyLock<Permits> = LazyLock::new(|| Permits::new(1));
+static LEFT_BEHIND: AtomicUsize = AtomicUsize::new(0);
 
-pub fn media_slot(stop: &Stop, limit: Option<Duration>) -> Result<MediaSlot, SlotError> {
+pub fn media_slot(
+    is_stopped: &dyn Fn() -> bool,
+    limit: Option<Duration>,
+) -> Result<MediaSlot, SlotError> {
     let started = Instant::now();
     loop {
-        if stop.is_set() {
+        if is_stopped() {
             return Err(SlotError::Stopped);
+        }
+        if LEFT_BEHIND.load(Ordering::Acquire) > 0 {
+            return Err(SlotError::Busy);
         }
         let left = limit.map(|limit| limit.saturating_sub(started.elapsed()));
         let wait = left.map_or(SLOT_CHECK_INTERVAL, |left| left.min(SLOT_CHECK_INTERVAL));
         if let Some(permit) = MEDIA_SLOT.acquire(wait) {
+            if LEFT_BEHIND.load(Ordering::Acquire) > 0 {
+                return Err(SlotError::Busy);
+            }
             return Ok(MediaSlot { _permit: permit });
         }
         if left.is_some_and(|left| left.is_zero()) {
@@ -100,6 +110,7 @@ pub fn run(
     _slot: &MediaSlot,
     spec: ChildSpec,
     landlock: LandlockMode,
+    is_stopped: &dyn Fn() -> bool,
 ) -> Result<ChildOutput, ChildError> {
     let deadline = Instant::now()
         .checked_add(spec.timeout)
@@ -164,14 +175,23 @@ pub fn run(
         }
     };
     let mut timed_out = false;
+    let mut stopped = false;
     while !overflow.load(Ordering::Relaxed) && matches!(child.try_wait(), Ok(None)) {
         if Instant::now() >= deadline {
             timed_out = true;
             break;
         }
+        if is_stopped() {
+            stopped = true;
+            break;
+        }
         thread::sleep(Duration::from_millis(10));
     }
-    let Some(status) = reap(child) else {
+    let status = reap(child);
+    if stopped {
+        return Err(ChildError::Stopped);
+    }
+    let Some(status) = status else {
         return Err(ChildError::Timeout);
     };
     let stdout = stdout_handle.join().unwrap_or_default();
@@ -201,12 +221,19 @@ fn reap(mut child: Child) -> Option<ExitStatus> {
         }
     }
     log::warn!(
-        "media process {} is still there after the kill; going on without it",
+        "media process {} is still there after the kill; no other film is read until it ends",
         child.id()
     );
-    let _ = thread::Builder::new()
+    LEFT_BEHIND.fetch_add(1, Ordering::AcqRel);
+    let reaper = thread::Builder::new()
         .name("sandbox-reaper".to_owned())
-        .spawn(move || child.wait());
+        .spawn(move || {
+            let _ = child.wait();
+            LEFT_BEHIND.fetch_sub(1, Ordering::AcqRel);
+        });
+    if reaper.is_err() {
+        LEFT_BEHIND.fetch_sub(1, Ordering::AcqRel);
+    }
     None
 }
 

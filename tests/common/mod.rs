@@ -8,6 +8,8 @@
     clippy::unimplemented
 )]
 
+pub mod landlock;
+
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};

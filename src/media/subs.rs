@@ -15,7 +15,6 @@ use super::is_refusal;
 use super::sandbox::{self, ChildError, ChildSpec, Limits, MediaSlot, SlotError};
 use crate::config::Config;
 use crate::fsroot::{FileId, FsError, MediaRoot, OpenFile, normalize_rel};
-use crate::shutdown::Stop;
 use crate::types::{Kind, SubTrack};
 
 pub const MAX_SUB_TRACK_BYTES: usize = 5 * 1024 * 1024;
@@ -39,7 +38,7 @@ const TEXT_SUBTITLE_CODECS: [&str; 9] = [
 
 pub struct SubsCtx<'a> {
     pub config: &'a Config,
-    pub stop: &'a Stop,
+    pub is_stopped: &'a dyn Fn() -> bool,
     pub failures: &'a FailureMemory,
     pub is_excluded: &'a dyn Fn(&str, bool) -> bool,
 }
@@ -230,7 +229,7 @@ fn collect(
 ) -> Result<SubsReply, SubsError> {
     let mut tracks = Vec::new();
     let mut total_bytes = 0usize;
-    if ctx.stop.is_set() {
+    if (ctx.is_stopped)() {
         return Err(SubsError::Stopped);
     }
     let Some(normalized) = normalize_rel(rel) else {
@@ -409,15 +408,16 @@ fn collect(
         };
         return Ok(error_reply(error, tracks));
     }
-    if ctx.stop.is_set() {
+    if (ctx.is_stopped)() {
         return Err(SubsError::Stopped);
     }
-    let slot = match sandbox::media_slot(ctx.stop, Some(ctx.config.transfer_semaphore_timeout)) {
-        Ok(slot) => slot,
-        Err(SlotError::Stopped) => return Err(SubsError::Stopped),
-        Err(SlotError::Busy) => return Ok(error_reply("busy", tracks)),
-    };
-    let (wanted, wanted_left_out) = match run_ffprobe(ctx, &slot, opened.file, &target.rel) {
+    let slot =
+        match sandbox::media_slot(ctx.is_stopped, Some(ctx.config.transfer_semaphore_timeout)) {
+            Ok(slot) => slot,
+            Err(SlotError::Stopped) => return Err(SubsError::Stopped),
+            Err(SlotError::Busy) => return Ok(error_reply("busy", tracks)),
+        };
+    let (wanted, wanted_left_out) = match run_ffprobe(ctx, &slot, opened.file, &target.rel)? {
         Ok(wanted) => wanted,
         Err(error) => return Ok(error_reply(error, tracks)),
     };
@@ -429,7 +429,7 @@ fn collect(
         *left_out += wanted.len();
         return Ok(ok_reply(tracks));
     }
-    if ctx.stop.is_set() {
+    if (ctx.is_stopped)() {
         return Err(SubsError::Stopped);
     }
     let temp = match TempDirGuard::create(&ctx.config.tmpdir) {
@@ -453,7 +453,7 @@ fn collect(
         "-v",
         "error",
         "-protocol_whitelist",
-        "fd,file",
+        "fd",
         "-fd",
         "0",
         "-i",
@@ -472,6 +472,8 @@ fn collect(
         args.push(OsString::from(wanted.codec));
         args.push(OsString::from("-fs"));
         args.push(OsString::from(FFMPEG_OUTPUT_BYTES.to_string()));
+        args.push(OsString::from("-protocol_whitelist"));
+        args.push(OsString::from("file"));
         args.push(output_path.clone().into_os_string());
         output_tracks.push((output_path, wanted));
     }
@@ -489,13 +491,14 @@ fn collect(
         },
     };
     let started = Instant::now();
-    let output = match sandbox::run(&slot, spec, ctx.config.landlock) {
+    let output = match sandbox::run(&slot, spec, ctx.config.landlock, ctx.is_stopped) {
         Ok(output) => output,
+        Err(ChildError::Stopped) => return Err(SubsError::Stopped),
         Err(error) => {
             let cached = matches!(error, ChildError::Timeout | ChildError::OutputTooLarge);
             let error_name = match error {
                 ChildError::Timeout => "ffmpeg_timeout",
-                ChildError::Spawn => "ffmpeg_error",
+                ChildError::Spawn | ChildError::Stopped => "ffmpeg_error",
                 ChildError::OutputTooLarge => "ffmpeg_failed",
             };
             warn_failure("ffmpeg", &target.rel, error_name, "");
@@ -511,6 +514,10 @@ fn collect(
             return Ok(error_reply(error_name, tracks));
         }
     };
+    if output.set_up_failed {
+        warn_failure("ffmpeg", &target.rel, "ffmpeg_error", &output.stderr_tail);
+        return Ok(error_reply("ffmpeg_error", tracks));
+    }
     if !output.status_ok {
         warn_failure("ffmpeg", &target.rel, "ffmpeg_failed", &output.stderr_tail);
         return Ok(fail_cached(
@@ -521,7 +528,7 @@ fn collect(
             tracks,
         ));
     }
-    if ctx.stop.is_set() {
+    if (ctx.is_stopped)() {
         return Err(SubsError::Stopped);
     }
     for (path, wanted) in output_tracks {
@@ -620,7 +627,7 @@ fn run_ffprobe(
     slot: &MediaSlot,
     input: File,
     rel: &str,
-) -> Result<(Vec<WantedTrack>, usize), &'static str> {
+) -> Result<Result<(Vec<WantedTrack>, usize), &'static str>, SubsError> {
     let args = [
         "-v",
         "error",
@@ -652,26 +659,27 @@ fn run_ffprobe(
             ..Default::default()
         },
     };
-    let output = match sandbox::run(slot, spec, ctx.config.landlock) {
+    let output = match sandbox::run(slot, spec, ctx.config.landlock, ctx.is_stopped) {
         Ok(output) => output,
+        Err(ChildError::Stopped) => return Err(SubsError::Stopped),
         Err(error) => {
             let error_name = match error {
                 ChildError::Timeout => "ffprobe_timeout",
                 _ => "ffprobe_failed",
             };
             warn_failure("ffprobe", rel, error_name, "");
-            return Err(error_name);
+            return Ok(Err(error_name));
         }
     };
     if !output.status_ok {
         warn_failure("ffprobe", rel, "ffprobe_failed", &output.stderr_tail);
-        return Err("ffprobe_failed");
+        return Ok(Err("ffprobe_failed"));
     }
     match parse_wanted(&output.stdout) {
-        Ok(wanted) => Ok(wanted),
+        Ok(wanted) => Ok(Ok(wanted)),
         Err(_) => {
             warn_failure("ffprobe", rel, "ffprobe_failed", &output.stderr_tail);
-            Err("ffprobe_failed")
+            Ok(Err("ffprobe_failed"))
         }
     }
 }

@@ -9,7 +9,7 @@ use serde::Deserializer;
 use serde::de::{MapAccess, Visitor};
 use serde_json::Value;
 
-use super::sandbox::{self, ChildSpec, Limits};
+use super::sandbox::{self, ChildSpec, Limits, SlotError};
 use crate::config::Config;
 use crate::shutdown::Stop;
 use crate::types::{ProbeMeta, ProbeOutcome};
@@ -42,8 +42,14 @@ fn warn_sandbox(stderr: &str) {
 }
 
 pub fn probe(cfg: &Config, stop: &Stop, input: File) -> ProbeOutcome {
-    let Ok(slot) = sandbox::media_slot(stop, None) else {
-        return ProbeOutcome::Failed { at_unix: 0 };
+    let slot = match sandbox::media_slot(&|| stop.is_set(), None) {
+        Ok(slot) => slot,
+        Err(SlotError::Stopped) => return ProbeOutcome::Failed { at_unix: 0 },
+        Err(SlotError::Busy) => {
+            return ProbeOutcome::Failed {
+                at_unix: now_unix(),
+            };
+        }
     };
     let args = [
         "-v",
@@ -74,7 +80,7 @@ pub fn probe(cfg: &Config, stop: &Stop, input: File) -> ProbeOutcome {
             ..Default::default()
         },
     };
-    let outcome = match sandbox::run(&slot, spec, cfg.landlock) {
+    let outcome = match sandbox::run(&slot, spec, cfg.landlock, &|| false) {
         Ok(output) if output.status_ok => parse(&output.stdout),
         Ok(output) => {
             if output.set_up_failed {

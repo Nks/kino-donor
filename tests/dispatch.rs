@@ -344,6 +344,52 @@ fn dispatch_busy_is_counted_and_stop_does_not_write_payload() {
 }
 
 #[test]
+fn a_pause_ends_a_running_subtitle_extraction_without_an_answer() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut app = single_file_app(&temp, "movie.mkv", b"abcdef".to_vec(), false, None);
+    let config = std::sync::Arc::get_mut(&mut app.cfg).unwrap();
+    let streams = r#"{"streams":[{"index":1,"codec_name":"subrip"}]}"#;
+    for (program, name, script) in [
+        (
+            &mut config.ffprobe_path,
+            "fake-ffprobe",
+            format!("#!/bin/sh\necho '{streams}'\n"),
+        ),
+        (
+            &mut config.ffmpeg_path,
+            "slow-ffmpeg",
+            "#!/bin/sh\nexec sleep 20\n".to_owned(),
+        ),
+    ] {
+        *program = temp.path().join(name);
+        fs::write(&*program, script).unwrap();
+        fs::set_permissions(
+            &*program,
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+    }
+    config.transfer_semaphore_timeout = Duration::from_secs(60);
+    config.landlock = kino_donor::config::LandlockMode::Off;
+    kino_donor::media::sandbox::set_test_sandbox_exe(env!("CARGO_BIN_EXE_kino-donor").into());
+    let mut output = Vec::new();
+    std::thread::scope(|scope| {
+        let extraction =
+            scope.spawn(|| handle_line(&app, &mut output, &subs_command("movie.mkv")).unwrap());
+        while fs::read_dir(&app.cfg.tmpdir).unwrap().next().is_none() {
+            assert!(!extraction.is_finished(), "ffmpeg did not start");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        fs::write(app.cfg.state_dir.join("paused"), b"").unwrap();
+        app.usage.tick();
+        let paused = std::time::Instant::now();
+        extraction.join().unwrap();
+        assert!(paused.elapsed() < Duration::from_secs(5));
+    });
+    assert_eq!(String::from_utf8(output).unwrap(), "");
+}
+
+#[test]
 fn dispatch_published_link_must_resolve_to_indexed_video() {
     let temp = tempfile::tempdir().unwrap();
     let app = single_file_app(&temp, "movie.mkv", b"abcdef".to_vec(), false, None);
