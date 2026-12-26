@@ -13,6 +13,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use kino_donor::catalog::state::{
     CATALOG_FILE, CatalogWriter, JOURNAL_FILE, Journal, PUBLISH_FILE, PUBLISH_META_FILE, Record,
@@ -549,6 +550,49 @@ fn load_index_returns_index_when_rebuild_fails() {
     fs::set_permissions(&state.path, fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(result.unwrap().len(), 1);
     assert_eq!(state.publish(), None);
+}
+
+#[test]
+fn missing_film_list_is_rebuilt_at_a_bounded_rate() {
+    let (_temp, state) = open_state();
+    let mut writer = CatalogWriter::new(&state).unwrap();
+    let expected = record(0);
+    writer.push(&expected).unwrap();
+    writer.finish().unwrap();
+    fs::remove_file(state.path.join(PUBLISH_FILE)).unwrap();
+    fs::create_dir(state.path.join(PUBLISH_FILE)).unwrap();
+
+    let restarted = StateDir::open(&state.path).unwrap();
+    let index = restarted.load_index().unwrap();
+    let loaded = Instant::now();
+    let retry = Duration::from_secs(60);
+    assert_eq!(restarted.publish(), None);
+    assert_eq!(restarted.publish_at(loaded + retry), None);
+
+    fs::remove_dir(state.path.join(PUBLISH_FILE)).unwrap();
+    assert_eq!(restarted.publish_at(loaded + retry), None);
+    assert!(!state.path.join(PUBLISH_FILE).exists());
+    let publish = restarted.publish_at(loaded + retry * 2).unwrap();
+    assert_eq!(publish.items, 1);
+    let bytes = fs::read(state.path.join(PUBLISH_FILE)).unwrap();
+    assert_eq!(publish.len, bytes.len() as u64);
+    assert_eq!(restarted.publish(), Some(publish));
+    let (_, entry) = index.iter().next().unwrap();
+    assert_eq!(restarted.read_record(entry.offset).unwrap(), expected);
+}
+
+#[test]
+fn failed_catalog_rename_keeps_the_current_film_list() {
+    let (_temp, state) = open_state();
+    let mut writer = CatalogWriter::new(&state).unwrap();
+    writer.push(&record(0)).unwrap();
+    let (_, held) = writer.finish().unwrap();
+    let mut writer = CatalogWriter::new(&state).unwrap();
+    writer.push(&record(1)).unwrap();
+    fs::remove_file(state.path.join(CATALOG_FILE)).unwrap();
+    fs::create_dir(state.path.join(CATALOG_FILE)).unwrap();
+    assert!(writer.finish().is_err());
+    assert_eq!(state.publish(), Some(held));
 }
 
 #[test]

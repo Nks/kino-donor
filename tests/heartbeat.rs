@@ -17,6 +17,7 @@ use kino_donor::catalog::state::Publish;
 use kino_donor::health::Status;
 use kino_donor::heartbeat::{
     CatalogSend, HeartbeatCtx, HeartbeatSettings, SharedHeartbeat, beats, housekeeping,
+    random_fraction,
 };
 use kino_donor::hub::http::{Heartbeat, HeartbeatReply, HubError};
 use kino_donor::shutdown::Stop;
@@ -33,6 +34,7 @@ type ObservedClosure = dyn Fn() -> Option<f64> + Send + Sync;
 type RejectedClosure = dyn Fn(u16) + Send + Sync;
 type WakeClosure = dyn Fn(Duration) -> bool + Send + Sync;
 type StatusClosure = dyn Fn(&Status) + Send + Sync;
+type RandomClosure = dyn Fn() -> f64 + Send + Sync;
 
 struct Harness {
     send: Box<SendClosure>,
@@ -48,6 +50,7 @@ struct Harness {
     stop: Stop,
     wake: Box<WakeClosure>,
     status_writer: Box<StatusClosure>,
+    random: Box<RandomClosure>,
     shared: SharedHeartbeat,
     settings: HeartbeatSettings,
     started_at: u64,
@@ -72,6 +75,7 @@ impl Harness {
                 false
             }),
             status_writer: Box::new(|_| {}),
+            random: Box::new(|| 0.0),
             shared: SharedHeartbeat::new(),
             settings,
             started_at: 100,
@@ -93,6 +97,7 @@ impl Harness {
             stop: &self.stop,
             wake: self.wake.as_ref(),
             status_writer: self.status_writer.as_ref(),
+            random: self.random.as_ref(),
             shared: &self.shared,
             settings: self.settings,
             started_at: self.started_at,
@@ -481,6 +486,7 @@ fn heartbeat_run_publish_change_retries_once_in_same_beat() {
     let mut harness = Harness::new(settings);
     let old = publish("old");
     let new = publish("new");
+    harness.shared.finish_scan();
     let publish_calls = Arc::new(AtomicUsize::new(0));
     let sent_hashes = Arc::new(Mutex::new(Vec::new()));
     let finished = Arc::new(Event::default());
@@ -538,6 +544,7 @@ fn heartbeat_run_keeps_rtt_and_caps_observed_speed() {
     let mut settings = settings();
     settings.pledged_mbps = 123.455;
     let mut harness = Harness::new(settings);
+    harness.shared.finish_scan();
     let rtt_calls = Arc::new(AtomicUsize::new(0));
     let heartbeats = Arc::new(Mutex::new(Vec::new()));
     let catalog_sent = Arc::new(Mutex::new(Vec::new()));
@@ -685,4 +692,139 @@ fn heartbeat_housekeeping_continues_while_send_hangs() {
     assert!(blocked_ticks.load(Ordering::SeqCst) >= 1);
     assert!(saw_blocked_status.load(Ordering::SeqCst));
     assert!(observed_while_send.load(Ordering::SeqCst));
+}
+
+type SentBeats = Arc<Mutex<Vec<(bool, Option<String>)>>>;
+
+fn wait_for_beats(sent: &SentBeats, count: usize) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if sent.lock().unwrap().len() >= count {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    false
+}
+
+fn record_beats(harness: &mut Harness, wake: &Arc<Event>, fail: bool) -> SentBeats {
+    let sent: SentBeats = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&sent);
+    harness.send = Box::new(move |heartbeat, publish| {
+        recorded
+            .lock()
+            .unwrap()
+            .push((heartbeat.scanning, publish.map(|item| item.sha256.clone())));
+        if fail {
+            Err(HubError::Status(502))
+        } else {
+            Ok(reply(false))
+        }
+    });
+    let wake = Arc::clone(wake);
+    harness.wake = Box::new(move |timeout| wake.wait(timeout));
+    sent
+}
+
+#[test]
+fn heartbeat_run_holds_the_saved_catalog_until_the_first_scan_ends() {
+    let mut harness = Harness::new(settings());
+    harness.publish = Box::new(|| Some(publish("catalog")));
+    let wake = Arc::new(Event::default());
+    let sent = record_beats(&mut harness, &wake, false);
+    let ctx = harness.ctx();
+    thread::scope(|scope| {
+        scope.spawn(move || beats(ctx));
+        let before = wait_for_beats(&sent, 3);
+        harness.shared.finish_scan();
+        wake.notify();
+        let held = sent.lock().unwrap().len();
+        let after = wait_for_beats(&sent, held + 3);
+        harness.stop.request();
+        assert!(before && after);
+    });
+    let sent = sent.lock().unwrap();
+    let released = sent.iter().position(|(scanning, _)| !scanning).unwrap();
+    assert!(released >= 3);
+    assert!(
+        sent[..released]
+            .iter()
+            .all(|(scanning, items)| *scanning && items.is_none())
+    );
+    assert_eq!(sent[released].1.as_deref(), Some("catalog"));
+    assert!(
+        sent[released + 1..]
+            .iter()
+            .all(|(scanning, items)| !scanning && items.is_none())
+    );
+}
+
+#[test]
+fn heartbeat_run_failing_hub_gets_one_early_beat_per_scan() {
+    let mut settings = settings();
+    settings.heartbeat_interval = Duration::from_secs(60);
+    let mut harness = Harness::new(settings);
+    harness.publish = Box::new(|| Some(publish("catalog")));
+    harness.shared.finish_scan();
+    let wake = Arc::new(Event::default());
+    let sent = record_beats(&mut harness, &wake, true);
+    let ctx = harness.ctx();
+    thread::scope(|scope| {
+        scope.spawn(move || beats(ctx));
+        let mut counts = Vec::new();
+        for scan in 0..4 {
+            if scan > 0 {
+                wake.notify();
+            }
+            let arrived = wait_for_beats(&sent, scan + 1);
+            thread::sleep(Duration::from_millis(300));
+            counts.push((arrived, sent.lock().unwrap().len()));
+        }
+        harness.stop.request();
+        assert_eq!(counts, vec![(true, 1), (true, 2), (true, 3), (true, 4)]);
+    });
+}
+
+#[test]
+fn heartbeat_run_spreads_only_failed_beats() {
+    let mut settings = settings();
+    settings.heartbeat_interval = Duration::from_millis(500);
+    let mut harness = Harness::new(settings);
+    harness.random = Box::new(|| 1.0);
+    let times = Arc::new(Mutex::new(Vec::new()));
+    {
+        let times = Arc::clone(&times);
+        let stop = harness.stop.clone();
+        harness.send = Box::new(move |_, _| {
+            let mut times = times.lock().unwrap();
+            times.push(Instant::now());
+            match times.len() {
+                1 | 2 => Err(HubError::Status(502)),
+                3 => Ok(reply(false)),
+                _ => {
+                    stop.request();
+                    Ok(reply(false))
+                }
+            }
+        });
+    }
+    run_loops(&harness);
+    let times = times.lock().unwrap();
+    let gaps = times
+        .windows(2)
+        .map(|pair| pair[1].duration_since(pair[0]))
+        .collect::<Vec<_>>();
+    assert_eq!(gaps.len(), 3);
+    assert!(gaps[0] >= Duration::from_millis(600), "{gaps:?}");
+    assert!(gaps[1] >= Duration::from_millis(600), "{gaps:?}");
+    assert!(gaps[2] >= Duration::from_millis(500), "{gaps:?}");
+    assert!(gaps[2] < Duration::from_millis(600), "{gaps:?}");
+}
+
+#[test]
+fn heartbeat_random_fractions_cover_the_range() {
+    let values = (0..1_000).map(|_| random_fraction()).collect::<Vec<_>>();
+    assert!(values.iter().all(|value| (0.0..1.0).contains(value)));
+    assert!(values.iter().any(|value| *value < 0.1));
+    assert!(values.iter().any(|value| *value > 0.9));
 }

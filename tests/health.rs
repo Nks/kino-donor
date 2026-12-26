@@ -82,6 +82,26 @@ fn verdict_future_written_at_over_grace_is_unhealthy() {
 }
 
 #[test]
+fn verdict_ignores_an_active_since_in_the_future() {
+    let mut value = status();
+    value.active_since = 10_120;
+    assert!(health::verdict(&value, 10_000).is_ok());
+    value.active_since = 10_121;
+    assert!(health::verdict(&value, 10_000).is_err());
+    value.last_heartbeat_ok = Some(9_950);
+    assert!(health::verdict(&value, 10_000).is_ok());
+}
+
+#[test]
+fn verdict_ignores_a_heartbeat_in_the_future() {
+    let mut value = status();
+    value.last_heartbeat_ok = Some(10_120);
+    assert!(health::verdict(&value, 10_000).is_ok());
+    value.last_heartbeat_ok = Some(10_121);
+    assert!(health::verdict(&value, 10_000).is_err());
+}
+
+#[test]
 fn write_and_read_round_trip() {
     let directory = tempdir().unwrap();
     let dir = directory.path().join("tmp");

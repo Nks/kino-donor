@@ -393,6 +393,7 @@ enum HttpResponse {
         paused: bool,
         hub_url: Option<String>,
     },
+    Raw(&'static str),
     Status(u16),
     Redirect,
     Transport,
@@ -456,6 +457,15 @@ fn start_http_server_on(
                             text.push_str(&format!(",\"hub_url\":\"{url}\""));
                         }
                         text.push('}');
+                        let _ = tls.write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{text}",
+                                text.len()
+                            )
+                            .as_bytes(),
+                        );
+                    }
+                    HttpResponse::Raw(text) => {
                         let _ = tls.write_all(
                             format!(
                                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{text}",
@@ -902,6 +912,137 @@ fn hub_heartbeat_body_matches_publish_file() {
 }
 
 #[test]
+fn hub_heartbeat_paused_counts_by_truth_value() {
+    let cert = make_cert();
+    for (body, expected) in [
+        (r#"{"paused":true}"#, true),
+        (r#"{"paused":1}"#, true),
+        (r#"{"paused":0.5}"#, true),
+        (r#"{"paused":"true"}"#, true),
+        (r#"{"paused":"false"}"#, true),
+        (r#"{"paused":[0]}"#, true),
+        (r#"{"paused":{"a":1}}"#, true),
+        (r#"{"paused":false}"#, false),
+        (r#"{"paused":0}"#, false),
+        (r#"{"paused":0.0}"#, false),
+        (r#"{"paused":""}"#, false),
+        (r#"{"paused":null}"#, false),
+        (r#"{"paused":[]}"#, false),
+        (r#"{"paused":{}}"#, false),
+        ("{}", false),
+        ("[]", false),
+        ("not json", false),
+    ] {
+        let (port, _captured) = start_http_server(&cert, HttpResponse::Raw(body));
+        let cfg = make_config("127.0.0.1", port, Some(cert.ca_file.clone()));
+        let tls = tls_for(&cfg);
+        let client = HubClient::new(&cfg, &tls);
+        let reply = client.heartbeat(&Heartbeat::default(), None).unwrap();
+        assert_eq!(reply.paused, expected, "body: {body}");
+    }
+}
+
+fn start_plain_heartbeat_server(status: u16, body: &'static str) -> u16 {
+    let listener = TcpListener::bind(("127.0.0.1", 0u16)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else {
+                continue;
+            };
+            let head = read_head(&mut stream);
+            let _ = read_body(&mut stream, &head);
+            let _ = stream.write_all(
+                format!(
+                    "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            );
+        }
+    });
+    port
+}
+
+fn own_info_lines() -> Vec<String> {
+    THREAD_LOGS.with_borrow(|logs| {
+        logs.iter()
+            .filter(|entry| entry.starts_with("INFO"))
+            .cloned()
+            .collect()
+    })
+}
+
+#[test]
+fn hub_switch_moves_every_client_to_the_built_in_address() {
+    install_capture_logger();
+    let port = start_plain_heartbeat_server(200, r#"{"hub_url":"https://kino.vas3k.cloud/"}"#);
+    let cfg = make_http_config("127.0.0.1", port, None);
+    let tls = tls_for(&cfg);
+    let client = HubClient::new(&cfg, &tls);
+    let tunnel_view = cfg.hub.clone();
+    client.heartbeat(&Heartbeat::default(), None).unwrap();
+    for hub in [&cfg.hub, &tunnel_view] {
+        assert!(hub.https);
+        assert_eq!(hub.host, "kino.vas3k.cloud");
+        assert_eq!(hub.port, 443);
+        assert_eq!(hub.base, "https://kino.vas3k.cloud");
+    }
+    assert!(format!("{client:?}").contains("https://kino.vas3k.cloud"));
+    assert_eq!(
+        own_info_lines(),
+        ["INFO Switching HUB_URL -> https://kino.vas3k.cloud"]
+    );
+    assert!(!cfg.hub.switch_to_built_in());
+}
+
+#[test]
+fn hub_switch_ignores_every_other_reply() {
+    for (status, body) in [
+        (200, r#"{"hub_url":"http://kino.vas3k.cloud"}"#),
+        (200, r#"{"hub_url":"https://kino.vas3k.cloud.example"}"#),
+        (200, r#"{"hub_url":"https://kino.vas3k.cloud:8443"}"#),
+        (200, r#"{"hub_url":"https://KINO.vas3k.cloud"}"#),
+        (200, r#"{"hub_url":"https://kino.vas3k.cloud/x"}"#),
+        (200, r#"{"hub_url":" https://kino.vas3k.cloud"}"#),
+        (200, r#"{"hub_url":["https://kino.vas3k.cloud"]}"#),
+        (200, r#"{"hub_url":null}"#),
+        (500, r#"{"hub_url":"https://kino.vas3k.cloud"}"#),
+        (302, r#"{"hub_url":"https://kino.vas3k.cloud"}"#),
+        (401, r#"{"hub_url":"https://kino.vas3k.cloud"}"#),
+    ] {
+        let port = start_plain_heartbeat_server(status, body);
+        let cfg = make_http_config("127.0.0.1", port, None);
+        let tls = tls_for(&cfg);
+        let client = HubClient::new(&cfg, &tls);
+        let _ = client.heartbeat(&Heartbeat::default(), None);
+        assert!(!cfg.hub.https, "switched on {status} {body}");
+        assert_eq!(cfg.hub.host, "127.0.0.1");
+        assert_eq!(cfg.hub.port, port);
+    }
+}
+
+#[test]
+fn hub_switch_is_refused_once_when_the_certificates_are_replaced() {
+    install_capture_logger();
+    let cert = make_cert();
+    let port = start_plain_heartbeat_server(200, r#"{"hub_url":"https://kino.vas3k.cloud"}"#);
+    let cfg = make_http_config("127.0.0.1", port, Some(cert.ca_file.clone()));
+    let tls = tls_for(&cfg);
+    let client = HubClient::new(&cfg, &tls);
+    for _ in 0..3 {
+        client.heartbeat(&Heartbeat::default(), None).unwrap();
+    }
+    assert_eq!(cfg.hub.host, "127.0.0.1");
+    assert_eq!(cfg.hub.port, port);
+    assert!(!cfg.hub.https);
+    assert_eq!(
+        own_info_lines(),
+        ["INFO Not switching HUB_URL -> https://kino.vas3k.cloud: HUB_CA_FILE is set"]
+    );
+}
+
+#[test]
 fn hub_heartbeat_rejects_publish_length_mismatch() {
     let cert = make_cert();
     let (port, captured) = start_http_server(
@@ -1029,14 +1170,20 @@ struct CaptureLogger;
 
 static CAPTURED_LOGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
+thread_local! {
+    static THREAD_LOGS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 impl log::Log for CaptureLogger {
     fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
         metadata.level() <= log::Level::Debug
     }
 
     fn log(&self, record: &log::Record<'_>) {
+        let line = format!("{} {}", record.level(), record.args());
+        THREAD_LOGS.with_borrow_mut(|logs| logs.push(line.clone()));
         if let Ok(mut guard) = CAPTURED_LOGS.lock() {
-            guard.push(format!("{} {}", record.level(), record.args()));
+            guard.push(line);
         }
     }
 

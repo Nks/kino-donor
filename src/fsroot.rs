@@ -6,7 +6,7 @@ use std::os::unix::fs::MetadataExt as StdMetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use cap_std::fs::{Dir, MetadataExt, OpenOptions, OpenOptionsExt};
+use cap_std::fs::{Dir, Metadata, MetadataExt, OpenOptions, OpenOptionsExt};
 
 use crate::config::Config;
 use crate::types::Kind;
@@ -88,6 +88,7 @@ impl MediaRoot {
             file: File::from(owned),
             size: metadata.len(),
             mtime_ns,
+            id: FileId::of(&metadata),
         })
     }
 }
@@ -96,6 +97,22 @@ pub struct OpenFile {
     pub file: File,
     pub size: u64,
     pub mtime_ns: i64,
+    pub id: FileId,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileId {
+    device: u64,
+    inode: u64,
+}
+
+impl FileId {
+    pub fn of(metadata: &Metadata) -> Self {
+        Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
