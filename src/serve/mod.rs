@@ -803,4 +803,43 @@ mod tests {
             Some(WireError::NotFound)
         );
     }
+
+    #[test]
+    fn a_folder_swapped_for_a_link_after_the_rules_path_is_known_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = |name: &str| temp.path().join(name);
+        std::fs::create_dir_all(path("Store/Show")).unwrap();
+        std::fs::create_dir(path("Hidden")).unwrap();
+        std::fs::write(path("Store/Show/film.mkv"), b"film").unwrap();
+        std::fs::write(path("Hidden/film.mkv"), b"hidden").unwrap();
+        std::os::unix::fs::symlink("Store/Show", path("Link")).unwrap();
+        let root = MediaRoot::open(Kind::Movies, temp.path()).unwrap();
+        let resolved = canonical_relative(&root, "Link/film.mkv").unwrap();
+        assert_eq!(resolved, "Store/Show/film.mkv");
+        let checked = check_resolved(&root, resolved.clone(), false).unwrap();
+        assert_eq!(
+            root.open_checked(&checked.path, checked.id).unwrap().size,
+            4
+        );
+        for (folder, away, target) in [
+            ("Store/Show", "Store/Away", "../Hidden"),
+            ("Store", "Away", "Other"),
+        ] {
+            std::fs::create_dir_all(path("Other")).unwrap();
+            std::fs::rename(path(folder), path(away)).unwrap();
+            if folder == "Store" {
+                std::fs::rename(path("Hidden"), path("Other/Show")).unwrap();
+            }
+            std::os::unix::fs::symlink(target, path(folder)).unwrap();
+            let checked = check_resolved(&root, resolved.clone(), false).unwrap();
+            assert_eq!(checked.size, 6);
+            assert_eq!(
+                root.open_checked(&checked.path, checked.id).err(),
+                Some(FsError::NotAllowed),
+                "{folder}"
+            );
+            std::fs::remove_file(path(folder)).unwrap();
+            std::fs::rename(path(away), path(folder)).unwrap();
+        }
+    }
 }
