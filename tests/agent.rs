@@ -1256,6 +1256,50 @@ fn restart_without_changes_releases_the_saved_catalog() {
 }
 
 #[test]
+fn restart_walks_the_library_once() {
+    let cert = make_cert();
+    let dirs = AgentDirs::new();
+    save_first_catalog(&dirs, &cert);
+    let hub = AgentHub::start(&cert);
+    let mut agent = spawn_agent(&dirs, &hub, &cert, &[("LOG_LEVEL", "info")]);
+    let released = wait_until(
+        || hub.heartbeats().iter().any(|(_, body)| !is_scanning(body)),
+        Duration::from_secs(5),
+    );
+    thread::sleep(Duration::from_secs(3));
+    let (status, stdout, stderr) = stop_agent(&mut agent);
+    assert!(status.success(), "agent exit status was {status}");
+    assert!(released, "an unchanged first scan did not end scanning");
+    let walks = format!("{stdout}{stderr}")
+        .matches("Catalog scan finished")
+        .count();
+    assert_eq!(walks, 1);
+}
+
+#[test]
+fn log_shows_the_scan_and_the_published_list_without_names() {
+    let cert = make_cert();
+    let dirs = AgentDirs::new();
+    std::fs::create_dir(dirs.movies.join("Extras")).unwrap();
+    let hub = AgentHub::start(&cert);
+    let mut agent = spawn_agent(&dirs, &hub, &cert, &[("LOG_LEVEL", "info")]);
+    let seen = wait_until(|| hub.catalog_seen(), Duration::from_secs(25));
+    thread::sleep(Duration::from_millis(500));
+    let (status, stdout, stderr) = stop_agent(&mut agent);
+    assert!(status.success(), "agent exit status was {status}");
+    assert!(seen, "the catalog was not published");
+    let log = format!("{stdout}{stderr}");
+    for line in [
+        "Skipped 1 excluded/hidden subfolder(s) locally",
+        "Catalog scan finished: 1 media files in ",
+        "Published catalog (1 files, RTT ",
+    ] {
+        assert_eq!(log.matches(line).count(), 1, "{line}: {log}");
+    }
+    assert!(!log.contains("Extras") && !log.contains("movie.mkv"));
+}
+
+#[test]
 fn failing_hub_gets_one_early_heartbeat_per_scan() {
     let cert = make_cert();
     let dirs = AgentDirs::new();
@@ -1407,6 +1451,7 @@ fn every_scan_reads_the_media_server_ids_again() {
     connection
         .execute_batch("UPDATE BaseItemProviders SET ProviderValue = 'tt2222222';")
         .unwrap();
+    std::fs::create_dir(dirs.movies.join("new")).unwrap();
     probe.release(1);
     let published = |id: &str| {
         wait_until(

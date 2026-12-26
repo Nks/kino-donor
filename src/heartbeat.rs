@@ -416,13 +416,27 @@ fn send_with_retry(
 ) -> Result<bool, HubError> {
     let result = (ctx.send)(heartbeat, publish.as_ref());
     match result {
-        Ok(reply) => Ok(apply_reply(ctx, catalog, publish, reply, retry)),
+        Ok(reply) => Ok(apply_reply(
+            ctx,
+            catalog,
+            publish,
+            reply,
+            retry,
+            heartbeat.rtt_ms,
+        )),
         Err(error) => {
             if publish.is_some() && matches!(&error, HubError::PublishChanged) {
                 let fresh = (ctx.publish)();
                 let retry_result = (ctx.send)(heartbeat, fresh.as_ref());
                 return match retry_result {
-                    Ok(reply) => Ok(apply_reply(ctx, catalog, fresh, reply, retry)),
+                    Ok(reply) => Ok(apply_reply(
+                        ctx,
+                        catalog,
+                        fresh,
+                        reply,
+                        retry,
+                        heartbeat.rtt_ms,
+                    )),
                     Err(retry_error) => Err(retry_error),
                 };
             }
@@ -437,6 +451,7 @@ fn apply_reply(
     publish: Option<Publish>,
     reply: HeartbeatReply,
     retry: Duration,
+    rtt_ms: f64,
 ) -> bool {
     (ctx.auth_ok)();
     let now = Instant::now();
@@ -444,12 +459,26 @@ fn apply_reply(
         Some(publish) => {
             if reply.paused {
                 catalog.mark_paused(publish.sha256.as_str(), now, retry);
+                log::info!(
+                    "Hub paused catalog ingest; deferring catalog resend for {}s",
+                    retry.as_secs()
+                );
             } else {
                 catalog.mark_sent(publish.sha256.as_str(), now);
+                log::info!(
+                    "Published catalog ({} files, RTT {rtt_ms:.1} ms)",
+                    publish.items
+                );
             }
             false
         }
-        None => !reply.paused && catalog.clear_paused(),
+        None => {
+            let unpaused = !reply.paused && catalog.clear_paused();
+            if unpaused {
+                log::info!("Hub unpaused catalog ingest; will republish catalog on next heartbeat");
+            }
+            unpaused
+        }
     }
 }
 
