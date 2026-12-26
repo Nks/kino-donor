@@ -173,6 +173,9 @@ _EXCLUSION_CASES = [
     ("foo/", ("foo",), False),
     ("foo/", ("a", "foo"), False),
     ("foo/bar/", ("foo", "bar"), False),
+    ("/a*file", ("a", "b", "file"), False),
+    ("a/*.mkv", ("a", "b", "x.mkv"), False),
+    ("a/*.mkv", ("a", "b", "file"), False),
 ]
 
 
