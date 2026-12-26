@@ -78,6 +78,8 @@ run_donor "$version_container" version
 run_donor "$config_container" check-config
 # Re-exec through /proc/self/exe with the same root and tmpfs restrictions.
 run_donor "$sandbox_container" sandbox-exec /kino-donor version
+docker_cmd run --rm --network none --entrypoint /usr/local/bin/ffmpeg "$image" -hide_banner -version >/dev/null || fail "ffmpeg -version failed in final image"
+docker_cmd run --rm --network none --entrypoint /usr/local/bin/ffprobe "$image" -hide_banner -version >/dev/null || fail "ffprobe -version failed in final image"
 
 if ! image_user=$(docker_cmd image inspect --format '{{.Config.User}}' "$image"); then
   fail "could not inspect the image user"

@@ -1,9 +1,4 @@
 #!/bin/sh
-# Build-time corpus test for the minimal static ffmpeg/ffprobe built by the
-# "ffmpeg" stage. Generates a corpus with Alpine's full ffmpeg, then probes
-# and extracts with the binaries under test, feeding every file on stdin
-# through the fd: protocol (-fd 0 -i fd: -protocol_whitelist fd), exactly
-# as src/media/sandbox.rs does. Exits non-zero on the first failed assertion.
 set -eu
 
 KINO_FFMPEG="${KINO_FFMPEG:-/opt/kino/ffmpeg}"
@@ -20,43 +15,48 @@ fail() {
   exit 1
 }
 
-# --- 0. the binaries under test: static, minimal, LGPL, no network ---
-
 "$KINO_FFMPEG" -hide_banner -version > ffmpeg-version.txt
 grep -q -- '--disable-everything' ffmpeg-version.txt || fail "ffmpeg not built with --disable-everything"
 grep -q -- '--disable-network' ffmpeg-version.txt || fail "ffmpeg not built with --disable-network"
 grep -q -- '--disable-autodetect' ffmpeg-version.txt || fail "ffmpeg not built with --disable-autodetect"
-grep -q -- '--enable-static' ffmpeg-version.txt || fail "ffmpeg not built --enable-static"
 grep -q -- '--enable-zlib' ffmpeg-version.txt || fail "ffmpeg not built with --enable-zlib"
 if grep -qE -- '--enable-(gpl|nonfree)' ffmpeg-version.txt; then fail "GPL or nonfree enabled"; fi
 if grep -q 'libx26\|libvpx' ffmpeg-version.txt; then fail "external encoder library present"; fi
 grep -q -- '--disable-gpl' ffmpeg-version.txt || fail "ffmpeg not built --disable-gpl"
 grep -q -- '--disable-nonfree' ffmpeg-version.txt || fail "ffmpeg not built --disable-nonfree"
 
-# --- helpers ---
+for bin in "$KINO_FFMPEG" "$KINO_FFPROBE"; do
+  if readelf -l "$bin" | grep -q 'INTERP'; then fail "$bin has an INTERP segment"; fi
+  if readelf -d "$bin" | grep -q 'NEEDED'; then fail "$bin has a NEEDED entry"; fi
+done
 
-# Probe $1 (JSON, -show_format -show_streams) with stdin redirected from the
-# file, so fd 0 is a seekable regular file.
+check_protocols() {
+  out="$(timeout 10 "$1" -hide_banner -protocols)" || fail "$1 -protocols failed"
+  names="$(printf '%s\n' "$out" | awk '/^(Input|Output):/ {next} /^[[:space:]]+[a-z0-9_+-]+[[:space:]]*$/ {gsub(/[[:space:]]/, ""); print}' | sort -u | tr '\n' ' ')"
+  [ "$names" = "fd file " ] || fail "$1 -protocols lists '$names', expected exactly fd and file"
+}
+check_protocols "$KINO_FFMPEG"
+check_protocols "$KINO_FFPROBE"
+
 probe_json() {
-  "$KINO_FFPROBE" -v error -protocol_whitelist fd -fd 0 -i fd: \
+  timeout 30 "$KINO_FFPROBE" -v error -protocol_whitelist fd -fd 0 -i fd: \
     -show_format -show_streams -of json < "$1"
 }
 
-# Format duration of $1 as a plain number, probed the same way.
 duration_of() {
-  "$KINO_FFPROBE" -v error -protocol_whitelist fd -fd 0 -i fd: \
+  timeout 30 "$KINO_FFPROBE" -v error -protocol_whitelist fd -fd 0 -i fd: \
     -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 < "$1"
 }
 
-expect_json() { # $1 file, $2 fixed string that must appear in the JSON
+expect_json() {
   probe_json "$1" | grep -qF "$2" || fail "$1 JSON missing: $2"
 }
 
-expect_tag() { # $1 file, $2 tag key, $3 tag value
+expect_tag() {
   expect_json "$1" "\"$2\": \"$3\""
 }
 
-check_probe() { # $1 file, $2 codec_name pattern; width, height, duration, codec
+check_probe() {
   expect_json "$1" '"width": 320'
   expect_json "$1" '"height": 240'
   expect_json "$1" "$2"
@@ -65,13 +65,49 @@ check_probe() { # $1 file, $2 codec_name pattern; width, height, duration, codec
     || fail "duration of $1 is $d, expected ~2.0"
 }
 
-extract_check() { # $1 file, $2 stream spec, $3 marker text, $4 output file
-  timeout 30 "$KINO_FFMPEG" -v error -protocol_whitelist fd,file -fd 0 -i fd: \
-    -map "$2" -f srt -y "$4" < "$1"
-  grep -qF "$3" "$4" || fail "extracted $4 is missing marker $3"
+check_audio() {
+  expect_json "$1" "$2"
+  d="$(duration_of "$1")"
+  awk -v d="$d" 'BEGIN { exit !(d > 1.8 && d < 2.2) }' \
+    || fail "duration of $1 is $d, expected ~2.0"
 }
 
-# --- 1. generate the corpus with Alpine's full ffmpeg ---
+check_bit_rate() {
+  out="$(timeout 30 "$KINO_FFPROBE" -v error -protocol_whitelist fd -fd 0 -i fd: \
+    -show_entries format=bit_rate,duration -of default=noprint_wrappers=1 < "$1")" \
+    || fail "could not probe format of $1"
+  br="$(printf '%s\n' "$out" | sed -n 's/^bit_rate=//p')"
+  dur="$(printf '%s\n' "$out" | sed -n 's/^duration=//p')"
+  size="$(wc -c < "$1" | tr -d '[:space:]')"
+  awk -v br="$br" -v dur="$dur" -v size="$size" 'BEGIN {
+    if (br == "" || dur == "" || !(br > 0) || !(dur > 0)) exit 1
+    expected = size * 8 / dur
+    if (br < expected * 0.75 || br > expected * 1.25) exit 1
+  }' || fail "format bit_rate of $1 is $br, expected ~size*8/duration (size=$size, duration=$dur)"
+}
+
+extract_copy() {
+  timeout 30 "$KINO_FFMPEG" -v error -protocol_whitelist fd -fd 0 -i fd: \
+    -map "$2" -c:s copy -protocol_whitelist file -fs 6M "$3" < "$1" \
+    || fail "extraction of $2 from $1 failed"
+  grep -qF "$4" "$3" || fail "extracted $3 is missing marker $4"
+}
+
+extract_convert() {
+  timeout 30 "$KINO_FFMPEG" -v error -protocol_whitelist fd -fd 0 -i fd: \
+    -map "$2" -c:s subrip -protocol_whitelist file -fs 6M "$3" < "$1" \
+    || fail "conversion of $2 from $1 failed"
+  grep -qF "$4" "$3" || fail "extracted $3 is missing marker $4"
+}
+
+expect_refused() {
+  set +e
+  timeout 10 "$@" >/dev/null 2>&1
+  rc=$?
+  set -e
+  if [ "$rc" -eq 0 ]; then fail "command unexpectedly succeeded: $*"; fi
+  if [ "$rc" -eq 124 ]; then fail "command timed out (124): $*"; fi
+}
 
 mkdir -p corpus
 
@@ -115,16 +151,14 @@ CORPUS-VTT-SECOND
 
 EOF
 
-# mkv: h264 + srt + ass
 "$GEN_FFMPEG" -hide_banner -loglevel error -y \
   -f lavfi -i testsrc2=size=320x240:rate=10:duration=2 \
   -f lavfi -i sine=frequency=440:duration=2 \
-  -i subs.srt -i subs.ass \
-  -map 0:v -map 1:a -map 2 -map 3 \
-  -c:v libx264 -c:a aac -c:s:0 srt -c:s:1 ass \
+  -i subs.srt -i subs.ass -i subs.ass \
+  -map 0:v -map 1:a -map 2 -map 3 -map 4 \
+  -c:v libx264 -c:a aac -c:s:0 srt -c:s:1 ass -c:s:2 ssa \
   -metadata title=corpus-h264 corpus/h264.mkv
 
-# mkv: hevc + srt, subtitle track zlib-compressed by mkvmerge
 "$GEN_FFMPEG" -hide_banner -loglevel error -y \
   -f lavfi -i testsrc2=size=320x240:rate=10:duration=2 \
   -i subs.srt \
@@ -134,8 +168,7 @@ mkvmerge -q -o corpus/hevc-zlib.mkv --compression 1:zlib corpus/hevc-plain.mkv
 mkvinfo corpus/hevc-zlib.mkv | grep -q 'Content compression' \
   || fail "mkvmerge did not compress the subtitle track"
 
-# mp4: h264 + mov_text, no +faststart, so moov sits at the end (the hard
-# case for a seekable fd: input)
+# no +faststart: moov at the end is the hard case for a seekable fd: input
 "$GEN_FFMPEG" -hide_banner -loglevel error -y \
   -f lavfi -i testsrc2=size=320x240:rate=10:duration=2 \
   -f lavfi -i sine=frequency=440:duration=2 \
@@ -145,31 +178,58 @@ mkvinfo corpus/hevc-zlib.mkv | grep -q 'Content compression' \
 tail -c 8192 corpus/movtext.mp4 > movtext-tail.bin
 grep -a -q 'moov' movtext-tail.bin || fail "movtext.mp4 does not have moov at the end"
 
-# webm: vp9 + webvtt
 "$GEN_FFMPEG" -hide_banner -loglevel error -y \
   -f lavfi -i testsrc2=size=320x240:rate=10:duration=2 \
   -i subs.vtt \
   -map 0:v -map 1 -c:v libvpx-vp9 -c:s webvtt \
   -metadata title=corpus-vp9 corpus/vp9.webm
 
-# avi: mpeg4
 "$GEN_FFMPEG" -hide_banner -loglevel error -y \
   -f lavfi -i testsrc2=size=320x240:rate=10:duration=2 \
   -f lavfi -i sine=frequency=440:duration=2 \
   -map 0:v -map 1:a -c:v mpeg4 -c:a pcm_s16le \
   -metadata title=corpus-mpeg4 corpus/mpeg4.avi
 
-# ts: h264
 "$GEN_FFMPEG" -hide_banner -loglevel error -y \
   -f lavfi -i testsrc2=size=320x240:rate=10:duration=2 \
   -f lavfi -i sine=frequency=440:duration=2 \
   -map 0:v -map 1:a -c:v libx264 -c:a aac \
   -metadata title=corpus-h264-ts corpus/h264.ts
 
+"$GEN_FFMPEG" -hide_banner -loglevel error -y \
+  -f lavfi -i testsrc2=size=320x240:rate=10:duration=2 \
+  -f lavfi -i sine=frequency=440:duration=2 \
+  -map 0:v -map 1:a -c:v libaom-av1 -pix_fmt yuv420p -b:v 400k -c:a aac \
+  -metadata title=corpus-av1 corpus/av1.mkv
+
+"$GEN_FFMPEG" -hide_banner -loglevel error -y \
+  -f lavfi -i testsrc2=size=320x240:rate=10:duration=2 \
+  -map 0:v -c:v libvpx -pix_fmt yuv420p -b:v 400k \
+  -metadata title=corpus-vp8 corpus/vp8.webm
+
+"$GEN_FFMPEG" -hide_banner -loglevel error -y \
+  -f lavfi -i testsrc2=size=320x240:rate=10:duration=2 \
+  -f lavfi -i sine=frequency=440:duration=2 \
+  -map 0:v -map 1:a -c:v mpeg2video -c:a libmp3lame -b:a 128k \
+  -metadata title=corpus-mpeg2 corpus/mpeg2.ts
+
+"$GEN_FFMPEG" -hide_banner -loglevel error -y \
+  -f lavfi -i sine=frequency=440:duration=2:sample_rate=48000 \
+  -map 0:a -c:a ac3 -b:a 192k \
+  -metadata title=corpus-ac3 corpus/ac3.mkv
+
+"$GEN_FFMPEG" -hide_banner -loglevel error -y \
+  -f lavfi -i sine=frequency=440:duration=2:sample_rate=48000 \
+  -map 0:a -c:a eac3 -b:a 256k \
+  -metadata title=corpus-eac3 corpus/eac3.mkv
+
+"$GEN_FFMPEG" -hide_banner -loglevel error -y \
+  -f lavfi -i sine=frequency=440:duration=2:sample_rate=48000 \
+  -map 0:a -c:a dca -strict -2 -b:a 1536k \
+  -metadata title=corpus-dts corpus/dts.mkv
+
 # truncated mkv: must fail to probe, not hang
 head -c 1024 corpus/h264.mkv > corpus/truncated.mkv
-
-# --- 2. probe every file with our ffprobe, stdin through fd: ---
 
 check_probe corpus/h264.mkv '"codec_name": "h264"'
 expect_tag corpus/h264.mkv title corpus-h264
@@ -191,34 +251,56 @@ expect_json corpus/vp9.webm '"codec_name": "webvtt"'
 check_probe corpus/mpeg4.avi '"codec_name": "mpeg4"'
 check_probe corpus/h264.ts '"codec_name": "h264"'
 
-# --- 3. extract every text track with our ffmpeg, stdin through fd: ---
+check_probe corpus/av1.mkv '"codec_name": "av1"'
+expect_tag corpus/av1.mkv title corpus-av1
 
-extract_check corpus/h264.mkv 0:s:0 CORPUS-SRT-MARKER out-h264-srt.srt
-extract_check corpus/h264.mkv 0:s:1 CORPUS-ASS-MARKER out-h264-ass.srt
-extract_check corpus/hevc-zlib.mkv 0:s:0 CORPUS-SRT-MARKER out-hevc.srt
-extract_check corpus/movtext.mp4 0:s:0 CORPUS-SRT-MARKER out-movtext.srt
-extract_check corpus/vp9.webm 0:s:0 CORPUS-VTT-MARKER out-vp9.srt
+check_probe corpus/vp8.webm '"codec_name": "vp8"'
+expect_tag corpus/vp8.webm title corpus-vp8
 
-# --- 4. network and path inputs are refused ---
+check_probe corpus/mpeg2.ts '"codec_name": "mpeg2video"'
 
-if timeout 10 "$KINO_FFPROBE" -v error -protocol_whitelist fd \
-    -i 'https://example.invalid/x.mkv' -show_format >/dev/null 2>&1; then
-  fail "ffprobe accepted an https:// input"
-fi
-if timeout 10 "$KINO_FFPROBE" -v error -protocol_whitelist fd \
-    -i 'file:/etc/passwd' -show_format >/dev/null 2>&1; then
-  fail "ffprobe accepted a file: input under an fd-only whitelist"
-fi
-if timeout 10 "$KINO_FFMPEG" -v error -protocol_whitelist fd,file \
-    -i 'https://example.invalid/x.mkv' -f null - >/dev/null 2>&1; then
-  fail "ffmpeg accepted an https:// input"
-fi
+check_audio corpus/ac3.mkv '"codec_name": "ac3"'
+expect_tag corpus/ac3.mkv title corpus-ac3
 
-# --- 5. truncated input fails fast ---
+check_audio corpus/eac3.mkv '"codec_name": "eac3"'
+expect_tag corpus/eac3.mkv title corpus-eac3
 
-if timeout 10 "$KINO_FFPROBE" -v error -protocol_whitelist fd -fd 0 -i fd: \
-    -show_format < corpus/truncated.mkv >/dev/null 2>&1; then
-  fail "truncated mkv probed successfully"
-fi
+check_audio corpus/dts.mkv '"codec_name": "dts"'
+expect_tag corpus/dts.mkv title corpus-dts
+
+for f in corpus/*; do
+  case "$f" in
+    *truncated*) continue ;;
+  esac
+  check_bit_rate "$f"
+done
+
+timeout 30 "$KINO_FFMPEG" -v error -protocol_whitelist fd -fd 0 -i fd: \
+  -map 0:s:0 -c:s copy -protocol_whitelist file -fs 6M out-h264-srt.srt \
+  -map 0:s:1 -c:s copy -protocol_whitelist file -fs 6M out-h264-ass.ass \
+  -map 0:s:2 -c:s copy -protocol_whitelist file -fs 6M out-h264-ssa.ssa \
+  < corpus/h264.mkv || fail "multi-track extraction from corpus/h264.mkv failed"
+grep -qF 'CORPUS-SRT-MARKER' out-h264-srt.srt || fail "extracted out-h264-srt.srt is missing marker"
+grep -qF 'CORPUS-ASS-MARKER' out-h264-ass.ass || fail "extracted out-h264-ass.ass is missing marker"
+grep -qF 'CORPUS-ASS-MARKER' out-h264-ssa.ssa || fail "extracted out-h264-ssa.ssa is missing marker"
+
+extract_copy corpus/hevc-zlib.mkv 0:s:0 out-hevc.srt CORPUS-SRT-MARKER
+extract_convert corpus/movtext.mp4 0:s:0 out-movtext.srt CORPUS-SRT-MARKER
+extract_copy corpus/vp9.webm 0:s:0 out-vp9.vtt CORPUS-VTT-MARKER
+
+expect_refused "$KINO_FFPROBE" -v error -protocol_whitelist fd \
+  -i 'https://example.invalid/x.mkv' -show_format
+expect_refused "$KINO_FFPROBE" -v error -protocol_whitelist fd \
+  -i 'file:/etc/passwd' -show_format
+expect_refused "$KINO_FFMPEG" -v error -protocol_whitelist fd,file \
+  -i 'https://example.invalid/x.mkv' -f null -
+
+set +e
+timeout 10 "$KINO_FFPROBE" -v error -protocol_whitelist fd -fd 0 -i fd: \
+  -show_format < corpus/truncated.mkv >/dev/null 2>&1
+rc=$?
+set -e
+if [ "$rc" -eq 0 ]; then fail "truncated mkv probed successfully"; fi
+if [ "$rc" -eq 124 ]; then fail "truncated mkv probe timed out"; fi
 
 echo "ffmpeg corpus: OK"
