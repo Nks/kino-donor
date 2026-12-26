@@ -23,7 +23,7 @@ The steps here need the owner of the repository. The release workflow does the r
    - `Dockerfile`: `FFMPEG_VERSION` with `FFMPEG_SHA256`. Nothing reports a security release of FFmpeg, so look at ffmpeg.org. Check the archive against its PGP signature before you pin the hash. `README.md` names both values too.
    - `Dockerfile`: the musl archive for the licence text, with its checksum.
 
-2. Set the version in `Cargo.toml`, in `Cargo.lock` and in `heartbeat_prefix` in `src/hub/http.rs`, which tells it to the hub; `tests/hub_client.rs` checks that text. Merge everything and wait until CI is green.
+2. Set the version in `Cargo.toml` and `Cargo.lock`. Merge everything and wait until CI is green.
 3. Push the tag `vX.Y.Z`. Wait until its workflow ends before you push the next tag, because GitHub cancels a waiting release when a newer one arrives.
 
 The workflow pushes `X.Y.Z`, signs it, and only then moves `X.Y`, `X` and `latest`. If signing fails, `X.Y.Z` exists without a signature and the other tags stay where they were. Use "Re-run failed jobs".
