@@ -125,8 +125,11 @@ pub(crate) struct IgnoreLoad {
     pub(crate) unreadable: bool,
 }
 
+pub type OnExcluded<'a> = dyn FnMut(&Path, &'static str) + 'a;
+
 struct WalkState<'a> {
     env_rules: &'a [Rule],
+    on_excluded: Option<&'a mut OnExcluded<'a>>,
     files: Vec<WalkedFile>,
     dirs: Vec<ScannedDir>,
     unreadable_dirs: Vec<String>,
@@ -1193,9 +1196,22 @@ impl Scanner {
 }
 
 pub fn walk(root: &MediaRoot, env_rules: &[Rule]) -> Walk {
+    walk_state(root, new_walk_state(env_rules))
+}
+
+pub fn walk_explained<'a>(
+    root: &MediaRoot,
+    env_rules: &'a [Rule],
+    on_excluded: &'a mut OnExcluded<'a>,
+) -> Walk {
     let mut state = new_walk_state(env_rules);
+    state.on_excluded = Some(on_excluded);
+    walk_state(root, state)
+}
+
+fn walk_state(root: &MediaRoot, mut state: WalkState<'_>) -> Walk {
     let mut path = PathBuf::new();
-    let mut rules = env_rules.to_vec();
+    let mut rules = state.env_rules.to_vec();
     visit_dir(root, &mut state, &mut path, &mut rules, 0);
     state.counts.files = state.files.len();
     state.counts.dirs = state.dirs.len();
@@ -1229,6 +1245,7 @@ fn visit_dir(
         Ok(metadata) => metadata,
         Err(error) => {
             state.counts.scan_errors += 1;
+            state.exclude_dir(path, "cannot be read");
             if error.kind() != std::io::ErrorKind::NotFound {
                 note_unreadable(state, &rel);
             }
@@ -1239,6 +1256,7 @@ fn visit_dir(
         Ok(read_dir) => read_dir,
         Err(error) => {
             state.counts.scan_errors += 1;
+            state.exclude_dir(path, "cannot be read");
             if error.kind() != std::io::ErrorKind::NotFound {
                 note_unreadable(state, &rel);
             }
@@ -1254,6 +1272,7 @@ fn visit_dir(
             }
             Err(error) => {
                 state.counts.scan_errors += 1;
+                state.exclude_dir(path, "cannot be read completely");
                 if error.kind() != std::io::ErrorKind::NotFound {
                     note_unreadable(state, &rel);
                 }
@@ -1268,19 +1287,25 @@ fn visit_dir(
     let mut loaded = load_ignore(root, state, path);
     if loaded.unreadable {
         state.counts.excluded_dirs += 1;
+        state.exclude_dir(path, "unusable .kinoignore");
         return;
     }
     if loaded.ignore.skip_all && !path.as_os_str().is_empty() {
         state.counts.excluded_dirs += 1;
+        state.exclude_dir(path, ".kinoignore");
         return;
     }
     let rules_len = rules.len();
     rules.append(&mut loaded.ignore.rules);
     names.sort_by(|left, right| left.as_bytes().cmp(right.as_bytes()));
     for name_os in names {
-        let Ok(name) = name_os.into_string() else {
-            state.counts.non_utf8 += 1;
-            continue;
+        let name = match name_os.into_string() {
+            Ok(name) => name,
+            Err(name) => {
+                state.counts.non_utf8 += 1;
+                state.exclude(&path.join(name), "name is not UTF-8");
+                continue;
+            }
         };
         path.push(name.as_str());
         visit_entry(root, state, path, rules, &name, depth);
@@ -1301,6 +1326,7 @@ fn visit_entry(
         Ok(metadata) => metadata,
         Err(error) => {
             state.counts.scan_errors += 1;
+            state.exclude(path, "cannot be read");
             if error.kind() != std::io::ErrorKind::NotFound {
                 let rel = path.to_string_lossy().into_owned();
                 note_unreadable(state, &rel);
@@ -1321,16 +1347,19 @@ fn visit_entry(
         };
         if excluded {
             state.counts.excluded_dirs += 1;
+            state.exclude_by_rule(path, true, None);
         } else {
             visit_dir(root, state, path, rules, depth + 1);
         }
     } else if file_type.is_file() {
         if !is_video_name(name) {
+            state.exclude(path, "not a video file");
             return;
         }
         let size = metadata.len();
         if size < MIN_FILE_SIZE {
             state.counts.too_small += 1;
+            state.exclude(path, "smaller than 1 MiB");
             return;
         }
         let Some(parts) = path_part_refs(path.as_path()) else {
@@ -1339,6 +1368,7 @@ fn visit_entry(
         };
         if is_excluded(&parts, rules.as_slice(), false, Some(size)) {
             state.counts.excluded_files += 1;
+            state.exclude_by_rule(path, false, Some(size));
             return;
         }
         state.files.push(WalkedFile {
@@ -1346,11 +1376,14 @@ fn visit_entry(
             size,
             mtime_ns: mtime_from(&metadata),
         });
+    } else {
+        state.exclude(path, "not a regular file");
     }
 }
 
 fn exclude_deep_dir(state: &mut WalkState<'_>, path: &Path) {
     state.counts.excluded_dirs += 1;
+    state.exclude_dir(path, "too many nested folders");
     if !state.depth_warned {
         warn!(
             "media walk exceeded maximum depth of {MAX_WALK_DEPTH} at {}",
@@ -1369,26 +1402,32 @@ fn handle_symlink(
 ) {
     let Some(resolved_rel) = canonical_relative(root, child_path) else {
         state.counts.symlink_skipped += 1;
+        state.exclude(child_path, "link is broken, absolute or leaves the library");
         return;
     };
     let Some(resolved_parts) = path_part_refs(&resolved_rel) else {
         state.counts.symlink_skipped += 1;
+        state.exclude(child_path, "link to a name that is not UTF-8");
         return;
     };
     let Ok(target_metadata) = root.dir().metadata(&resolved_rel) else {
         state.counts.symlink_skipped += 1;
+        state.exclude(child_path, "cannot be read");
         return;
     };
     if target_metadata.file_type().is_dir() {
         state.counts.symlink_skipped += 1;
+        state.exclude(child_path, "link to a folder");
         return;
     }
     if !is_video_name(name) || !target_metadata.file_type().is_file() {
+        state.exclude(child_path, "not a video file");
         return;
     }
     let size = target_metadata.len();
     if size < MIN_FILE_SIZE {
         state.counts.too_small += 1;
+        state.exclude(child_path, "smaller than 1 MiB");
         return;
     }
     let Some(child_parts) = path_part_refs(child_path) else {
@@ -1397,10 +1436,12 @@ fn handle_symlink(
     };
     if is_excluded(&child_parts, active_rules, false, Some(size)) {
         state.counts.excluded_files += 1;
+        state.exclude_by_rule(child_path, false, Some(size));
         return;
     }
     if target_is_excluded(root, state, &resolved_rel, &resolved_parts, size) {
         state.counts.excluded_files += 1;
+        state.exclude(child_path, "link to an excluded file");
         return;
     }
     state.files.push(WalkedFile {
@@ -1625,9 +1666,41 @@ fn note_unreadable(state: &mut WalkState<'_>, rel: &str) {
     }
 }
 
+impl WalkState<'_> {
+    fn exclude(&mut self, path: &Path, reason: &'static str) {
+        if let Some(on_excluded) = self.on_excluded.as_mut() {
+            on_excluded(path, reason);
+        }
+    }
+
+    fn exclude_dir(&mut self, path: &Path, reason: &'static str) {
+        self.exclude(&path.join(""), reason);
+    }
+
+    fn exclude_by_rule(&mut self, path: &Path, is_dir: bool, size: Option<u64>) {
+        if self.on_excluded.is_none() {
+            return;
+        }
+        let parts = path_part_refs(path).unwrap_or_default();
+        let reason = if is_excluded(&parts, &[], is_dir, size) {
+            "hidden, sample, extras or system name"
+        } else if is_excluded(&parts, self.env_rules, is_dir, size) {
+            "EXCLUDE_DIRS"
+        } else {
+            ".kinoignore"
+        };
+        if is_dir {
+            self.exclude_dir(path, reason);
+        } else {
+            self.exclude(path, reason);
+        }
+    }
+}
+
 fn new_walk_state(env_rules: &[Rule]) -> WalkState<'_> {
     WalkState {
         env_rules,
+        on_excluded: None,
         files: Vec::new(),
         dirs: Vec::new(),
         unreadable_dirs: Vec::new(),

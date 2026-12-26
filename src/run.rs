@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,7 +13,7 @@ use crate::app::App;
 use crate::catalog::ids::{self, merge};
 use crate::catalog::scan::{ScanCtx, ScanSummary, Scanner};
 use crate::catalog::state::StateDir;
-use crate::config::{Config, LandlockMode as ConfigLandlockMode, LogFormat, parse_bool};
+use crate::config::{Config, LandlockMode as ConfigLandlockMode, parse_bool};
 use crate::fsroot::{MediaRoot, Roots};
 use crate::health;
 use crate::heartbeat::{
@@ -31,78 +31,14 @@ use crate::serve;
 use crate::shutdown::install_signal_handlers;
 use crate::types::{Kind, ProbeOutcome, ProviderIds};
 
+pub(crate) const ROOT_REFUSED: &str = "refusing to run as root; set ALLOW_ROOT=1";
 const POOL_STOP_TIMEOUT: Duration = Duration::from_secs(8);
 const FIRST_SCAN_RETRY: Duration = Duration::from_secs(60);
 const IDS_IDLE_LIMIT: Duration = Duration::from_secs(60);
 
-struct RunLogger {
-    inner: logging::Logger,
-    access_log: bool,
-    format: LogFormat,
-}
-
-static RUN_LOGGER: std::sync::OnceLock<RunLogger> = std::sync::OnceLock::new();
-
-impl log::Log for RunLogger {
-    fn enabled(&self, metadata: &log::Metadata) -> bool {
-        (self.access_log && access_record(metadata))
-            || log::Log::enabled(&self.inner, metadata)
-    }
-
-    fn log(&self, record: &log::Record) {
-        if self.access_log && access_record(record.metadata()) {
-            let message = record.args().to_string();
-            if message.starts_with("access ")
-                && !log::Log::enabled(&self.inner, record.metadata())
-            {
-                let line = match self.format {
-                    LogFormat::Text => message,
-                    LogFormat::Json => serde_json::json!({
-                        "timestamp": jiff::Timestamp::now().to_string(),
-                        "level": "INFO",
-                        "target": record.target(),
-                        "message": message,
-                    })
-                    .to_string(),
-                };
-                let mut output = io::stdout().lock();
-                let _ = writeln!(output, "{line}");
-                let _ = output.flush();
-                return;
-            }
-        }
-        log::Log::log(&self.inner, record);
-    }
-
-    fn flush(&self) {
-        log::Log::flush(&self.inner);
-    }
-}
-
-fn access_record(metadata: &log::Metadata) -> bool {
-    metadata.level() == log::Level::Info
-        && (metadata.target() == "kino_donor::serve"
-            || metadata.target().starts_with("kino_donor::serve::"))
-}
-
-fn init_run_logging(config: &Config) {
-    let logger = RUN_LOGGER.get_or_init(|| RunLogger {
-        inner: logging::Logger::new(config),
-        access_log: config.access_log,
-        format: config.log_format,
-    });
-    let _ = log::set_logger(logger);
-    let max_level = if config.access_log && config.log_level < log::LevelFilter::Info {
-        log::LevelFilter::Info
-    } else {
-        config.log_level
-    };
-    log::set_max_level(max_level);
-}
-
 pub fn run() -> ExitCode {
-    if rustix::process::geteuid().as_raw() == 0 && !allow_root(std::env::var_os("ALLOW_ROOT")) {
-        eprintln!("refusing to run as root; set ALLOW_ROOT=1");
+    if refuses_root() {
+        eprintln!("{ROOT_REFUSED}");
         return ExitCode::from(1);
     }
     let (config, warnings) = match Config::from_env() {
@@ -113,7 +49,7 @@ pub fn run() -> ExitCode {
         }
     };
     sandbox::hide_from_children();
-    init_run_logging(&config);
+    logging::init(&config);
     for warning in warnings {
         log::warn!("{warning}");
     }
@@ -140,6 +76,7 @@ pub fn run() -> ExitCode {
         }
     };
     let client = Arc::new(HubClient::new(app.cfg.as_ref(), &tls));
+    let _status_file = StatusFile(&app.cfg.tmpdir);
     subs::sweep_leftovers(&app.cfg.tmpdir);
     if install_signal_handlers(&app.stop).is_err() {
         app.stop.request();
@@ -264,6 +201,10 @@ pub fn healthcheck() -> ExitCode {
             ExitCode::from(1)
         }
     }
+}
+
+pub(crate) fn refuses_root() -> bool {
+    rustix::process::geteuid().is_root() && !allow_root(std::env::var_os("ALLOW_ROOT"))
 }
 
 fn allow_root(value: Option<OsString>) -> bool {
@@ -512,9 +453,7 @@ impl HeartbeatHandlers {
         let app = Arc::clone(&shared.app);
         let usage_blocked: Arc<BlockedHandler> = Arc::new(move || {
             app.usage.tick();
-            app.usage
-                .blocked()
-                .map(|reason| format!("{reason:?}"))
+            app.usage.blocked()
         });
         let app = Arc::clone(&shared.app);
         let media_ids = Arc::clone(&shared.media_ids);
@@ -597,7 +536,7 @@ fn finish_shutdown(app: &App, pool: &PoolHandle) -> bool {
     stopped && flushed.is_ok()
 }
 
-fn enforce(config: &Config) -> io::Result<Enforced> {
+pub(crate) fn enforce(config: &Config) -> io::Result<Enforced> {
     let mode = match config.landlock {
         ConfigLandlockMode::Auto => landlock::LandlockMode::Auto,
         ConfigLandlockMode::Off => landlock::LandlockMode::Off,
@@ -719,6 +658,14 @@ impl ActiveTunnels {
         for closer in closers {
             closer.close();
         }
+    }
+}
+
+struct StatusFile<'a>(&'a Path);
+
+impl Drop for StatusFile<'_> {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(self.0.join(health::STATUS_FILE));
     }
 }
 
