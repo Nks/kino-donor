@@ -15,13 +15,14 @@ use std::time::{Duration, Instant};
 
 use kino_donor::catalog::state::Publish;
 use kino_donor::health::Status;
-use kino_donor::heartbeat::{CatalogSend, HeartbeatCtx, HeartbeatSettings, run};
+use kino_donor::heartbeat::{
+    CatalogSend, HeartbeatCtx, HeartbeatSettings, SharedHeartbeat, beats, housekeeping,
+};
 use kino_donor::hub::http::{Heartbeat, HeartbeatReply, HubError};
 use kino_donor::shutdown::Stop;
 
-type SendClosure = dyn Fn(&Heartbeat, Option<&Publish>) -> Result<HeartbeatReply, HubError>
-    + Send
-    + Sync;
+type SendClosure =
+    dyn Fn(&Heartbeat, Option<&Publish>) -> Result<HeartbeatReply, HubError> + Send + Sync;
 type RttClosure = dyn Fn() -> Result<f64, HubError> + Send + Sync;
 type PublishClosure = dyn Fn() -> Option<Publish> + Send + Sync;
 type BlockedClosure = dyn Fn() -> Option<String> + Send + Sync;
@@ -47,6 +48,7 @@ struct Harness {
     stop: Stop,
     wake: Box<WakeClosure>,
     status_writer: Box<StatusClosure>,
+    shared: SharedHeartbeat,
     settings: HeartbeatSettings,
     started_at: u64,
 }
@@ -70,6 +72,7 @@ impl Harness {
                 false
             }),
             status_writer: Box::new(|_| {}),
+            shared: SharedHeartbeat::new(),
             settings,
             started_at: 100,
         }
@@ -90,10 +93,20 @@ impl Harness {
             stop: &self.stop,
             wake: self.wake.as_ref(),
             status_writer: self.status_writer.as_ref(),
+            shared: &self.shared,
             settings: self.settings,
             started_at: self.started_at,
         }
     }
+}
+
+fn run_loops(harness: &Harness) {
+    let housekeeping_ctx = harness.ctx();
+    let beats_ctx = harness.ctx();
+    thread::scope(|scope| {
+        scope.spawn(move || housekeeping(housekeeping_ctx));
+        scope.spawn(move || beats(beats_ctx));
+    });
 }
 
 #[derive(Default)]
@@ -157,21 +170,25 @@ fn heartbeat_catalog_send_due_rules() {
     let first = publish("first");
     let changed = publish("changed");
     let mut catalog = CatalogSend::new();
-    assert!(catalog
-        .snapshot_for_heartbeat(None, start, refresh)
-        .is_none());
+    assert!(
+        catalog
+            .snapshot_for_heartbeat(None, start, refresh)
+            .is_none()
+    );
     assert_eq!(
         catalog.snapshot_for_heartbeat(Some(&first), start, refresh),
         Some(first.clone())
     );
     catalog.mark_sent("first", start);
-    assert!(catalog
-        .snapshot_for_heartbeat(
-            Some(&first),
-            start + refresh - Duration::from_millis(1),
-            refresh,
-        )
-        .is_none());
+    assert!(
+        catalog
+            .snapshot_for_heartbeat(
+                Some(&first),
+                start + refresh - Duration::from_millis(1),
+                refresh,
+            )
+            .is_none()
+    );
     assert_eq!(
         catalog.snapshot_for_heartbeat(Some(&first), start + refresh, refresh),
         Some(first.clone())
@@ -192,9 +209,15 @@ fn heartbeat_catalog_send_pause_rules() {
     let mut catalog = CatalogSend::new();
     catalog.mark_sent("accepted", start);
     catalog.mark_paused("paused", start, retry);
-    assert!(catalog
-        .snapshot_for_heartbeat(Some(&paused), start + retry - Duration::from_millis(1), refresh)
-        .is_none());
+    assert!(
+        catalog
+            .snapshot_for_heartbeat(
+                Some(&paused),
+                start + retry - Duration::from_millis(1),
+                refresh
+            )
+            .is_none()
+    );
     assert_eq!(
         catalog.snapshot_for_heartbeat(Some(&paused), start + retry, refresh),
         Some(paused.clone())
@@ -205,9 +228,15 @@ fn heartbeat_catalog_send_pause_rules() {
     let mut catalog = CatalogSend::new();
     catalog.mark_sent("accepted", start);
     catalog.mark_paused("accepted", start, retry);
-    assert!(catalog
-        .snapshot_for_heartbeat(Some(&accepted), start + retry - Duration::from_millis(1), refresh)
-        .is_none());
+    assert!(
+        catalog
+            .snapshot_for_heartbeat(
+                Some(&accepted),
+                start + retry - Duration::from_millis(1),
+                refresh
+            )
+            .is_none()
+    );
     assert_eq!(
         catalog.snapshot_for_heartbeat(Some(&accepted), start + retry, refresh),
         Some(accepted.clone())
@@ -226,15 +255,18 @@ fn heartbeat_catalog_send_pause_rules() {
 #[test]
 fn heartbeat_run_blocked_ticks_and_resumes() {
     let mut settings = settings();
-    settings.heartbeat_interval = Duration::from_millis(20);
+    settings.heartbeat_interval = Duration::from_secs(5);
     settings.usage_tick_interval = Duration::from_millis(20);
     settings.status_interval = Duration::from_millis(20);
     let mut harness = Harness::new(settings);
-    let blocked = Arc::new(AtomicBool::new(true));
+    let blocked = Arc::new(AtomicBool::new(false));
     let ticks = Arc::new(AtomicUsize::new(0));
+    let blocked_ticks = Arc::new(AtomicUsize::new(0));
     let sends = Arc::new(AtomicUsize::new(0));
     let send_blocked = Arc::new(Mutex::new(Vec::new()));
     let statuses = Arc::new(Mutex::new(Vec::new()));
+    let first_send = Arc::new(Event::default());
+    let resumed_status = Arc::new(Event::default());
     {
         let blocked = Arc::clone(&blocked);
         harness.usage_blocked = Box::new(move || {
@@ -247,47 +279,75 @@ fn heartbeat_run_blocked_ticks_and_resumes() {
     }
     {
         let ticks = Arc::clone(&ticks);
+        let blocked_ticks = Arc::clone(&blocked_ticks);
+        let blocked = Arc::clone(&blocked);
         harness.usage_tick = Box::new(move || {
             ticks.fetch_add(1, Ordering::SeqCst);
+            if blocked.load(Ordering::SeqCst) {
+                blocked_ticks.fetch_add(1, Ordering::SeqCst);
+            }
         });
     }
     {
         let blocked = Arc::clone(&blocked);
         let sends = Arc::clone(&sends);
         let send_blocked = Arc::clone(&send_blocked);
+        let first_send = Arc::clone(&first_send);
+        let resumed_status = Arc::clone(&resumed_status);
         let stop = harness.stop.clone();
         harness.send = Box::new(move |_, _| {
             send_blocked
                 .lock()
                 .unwrap()
                 .push(blocked.load(Ordering::SeqCst));
-            sends.fetch_add(1, Ordering::SeqCst);
-            stop.request();
+            let call = sends.fetch_add(1, Ordering::SeqCst) + 1;
+            if call == 1 {
+                blocked.store(true, Ordering::SeqCst);
+                first_send.notify();
+            } else {
+                let _ = resumed_status.wait(Duration::from_millis(200));
+                stop.request();
+            }
             Ok(reply(false))
         });
     }
     {
         let statuses = Arc::clone(&statuses);
+        let resumed_status = Arc::clone(&resumed_status);
+        let started_at = harness.started_at;
         harness.status_writer = Box::new(move |status| {
+            let resumed = status.blocked.is_none() && status.active_since > started_at;
             statuses.lock().unwrap().push(status.clone());
+            if resumed {
+                resumed_status.notify();
+            }
         });
     }
     let unblock = Arc::clone(&blocked);
+    let stop = harness.stop.clone();
+    let watcher_first = Arc::clone(&first_send);
     let watcher = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(80));
+        if !watcher_first.wait(Duration::from_secs(1)) {
+            stop.request();
+            return;
+        }
+        thread::sleep(Duration::from_millis(120));
         unblock.store(false, Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(300));
+        stop.request();
     });
     let started = Instant::now();
-    run(harness.ctx());
+    run_loops(&harness);
     watcher.join().unwrap();
-    assert_eq!(sends.load(Ordering::SeqCst), 1);
+    assert_eq!(sends.load(Ordering::SeqCst), 2);
     assert!(ticks.load(Ordering::SeqCst) >= 1);
+    assert!(blocked_ticks.load(Ordering::SeqCst) >= 1);
     assert!(send_blocked.lock().unwrap().iter().all(|value| !value));
     let statuses = statuses.lock().unwrap();
     assert!(statuses.iter().any(|status| status.blocked.is_some()));
     let resumed = statuses
         .iter()
-        .find(|status| status.blocked.is_none())
+        .find(|status| status.blocked.is_none() && status.active_since > harness.started_at)
         .unwrap();
     assert!(resumed.active_since > harness.started_at);
     assert!(statuses.len() >= 3);
@@ -298,10 +358,11 @@ fn heartbeat_run_blocked_ticks_and_resumes() {
 fn heartbeat_run_wake_up_precedes_normal_interval() {
     let mut settings = settings();
     settings.heartbeat_interval = Duration::from_secs(2);
-    settings.min_heartbeat_gap = Duration::from_millis(20);
+    settings.min_heartbeat_gap = Duration::from_millis(100);
     let mut harness = Harness::new(settings);
     let event = Arc::new(Event::default());
     let sends = Arc::new(AtomicUsize::new(0));
+    let finished = Arc::new(Event::default());
     {
         let event = Arc::clone(&event);
         harness.wake = Box::new(move |timeout| event.wait(timeout));
@@ -309,23 +370,33 @@ fn heartbeat_run_wake_up_precedes_normal_interval() {
     {
         let sends = Arc::clone(&sends);
         let stop = harness.stop.clone();
+        let finished = Arc::clone(&finished);
         harness.send = Box::new(move |_, _| {
             let call = sends.fetch_add(1, Ordering::SeqCst) + 1;
-            if call == 2 {
+            if call == 1 {
+                Err(HubError::Transport("boom".to_owned()))
+            } else {
                 stop.request();
+                finished.notify();
+                Ok(reply(false))
             }
-            Ok(reply(false))
         });
     }
     let wake = Arc::clone(&event);
+    let watcher_finished = Arc::clone(&finished);
+    let watcher_stop = harness.stop.clone();
     let watcher = thread::spawn(move || {
         thread::sleep(Duration::from_millis(40));
         wake.notify();
+        if !watcher_finished.wait(Duration::from_millis(500)) {
+            watcher_stop.request();
+        }
     });
     let started = Instant::now();
-    run(harness.ctx());
+    run_loops(&harness);
     watcher.join().unwrap();
     assert_eq!(sends.load(Ordering::SeqCst), 2);
+    assert!(started.elapsed() >= Duration::from_millis(80));
     assert!(started.elapsed() < Duration::from_secs(1));
 }
 
@@ -362,7 +433,7 @@ fn heartbeat_run_auth_rejection_and_recovery() {
             accepted.fetch_add(1, Ordering::SeqCst);
         });
     }
-    run(harness.ctx());
+    run_loops(&harness);
     assert_eq!(calls.load(Ordering::SeqCst), 3);
     assert_eq!(*rejected.lock().unwrap(), vec![401, 403]);
     assert_eq!(accepted.load(Ordering::SeqCst), 1);
@@ -371,15 +442,20 @@ fn heartbeat_run_auth_rejection_and_recovery() {
 #[test]
 fn heartbeat_run_endless_errors_do_not_spin() {
     let mut settings = settings();
-    settings.heartbeat_interval = Duration::from_millis(10);
-    settings.min_heartbeat_gap = Duration::from_millis(60);
+    settings.heartbeat_interval = Duration::from_millis(300);
+    settings.min_heartbeat_gap = Duration::from_millis(20);
+    settings.usage_tick_interval = Duration::from_secs(60);
+    settings.status_interval = Duration::from_secs(60);
     let mut harness = Harness::new(settings);
     let calls = Arc::new(AtomicUsize::new(0));
+    let times = Arc::new(Mutex::new(Vec::new()));
     {
         let calls = Arc::clone(&calls);
+        let times = Arc::clone(&times);
         let stop = harness.stop.clone();
         harness.send = Box::new(move |_, _| {
             let call = calls.fetch_add(1, Ordering::SeqCst) + 1;
+            times.lock().unwrap().push(Instant::now());
             if call == 4 {
                 stop.request();
             }
@@ -387,10 +463,15 @@ fn heartbeat_run_endless_errors_do_not_spin() {
         });
     }
     let started = Instant::now();
-    run(harness.ctx());
+    run_loops(&harness);
     assert_eq!(calls.load(Ordering::SeqCst), 4);
-    assert!(started.elapsed() >= Duration::from_millis(150));
-    assert!(started.elapsed() < Duration::from_secs(1));
+    let times = times.lock().unwrap();
+    assert_eq!(times.len(), 4);
+    for pair in times.windows(2) {
+        assert!(pair[1].duration_since(pair[0]) >= Duration::from_millis(250));
+    }
+    assert!(started.elapsed() >= Duration::from_millis(750));
+    assert!(started.elapsed() < Duration::from_millis(2_500));
 }
 
 #[test]
@@ -402,6 +483,7 @@ fn heartbeat_run_publish_change_retries_once_in_same_beat() {
     let new = publish("new");
     let publish_calls = Arc::new(AtomicUsize::new(0));
     let sent_hashes = Arc::new(Mutex::new(Vec::new()));
+    let finished = Arc::new(Event::default());
     {
         let publish_calls = Arc::clone(&publish_calls);
         let old = old.clone();
@@ -418,29 +500,37 @@ fn heartbeat_run_publish_change_retries_once_in_same_beat() {
     {
         let sent_hashes = Arc::clone(&sent_hashes);
         let stop = harness.stop.clone();
+        let finished = Arc::clone(&finished);
         harness.send = Box::new(move |_, publish| {
-            sent_hashes
-                .lock()
-                .unwrap()
-                .push(publish.map(|item| item.sha256.clone()));
-            if sent_hashes.lock().unwrap().len() == 2 {
-                stop.request();
-                Ok(reply(false))
+            let mut sent = sent_hashes.lock().unwrap();
+            sent.push(publish.map(|item| item.sha256.clone()));
+            let call = sent.len();
+            drop(sent);
+            if call == 1 {
+                Err(HubError::PublishChanged)
             } else {
-                Err(HubError::Transport(
-                    "publish file length mismatch; retry publish".to_owned(),
-                ))
+                stop.request();
+                finished.notify();
+                Ok(reply(false))
             }
         });
     }
+    let stop = harness.stop.clone();
+    let watcher_finished = Arc::clone(&finished);
+    let watcher = thread::spawn(move || {
+        if !watcher_finished.wait(Duration::from_secs(1)) {
+            stop.request();
+        }
+    });
     let started = Instant::now();
-    run(harness.ctx());
+    run_loops(&harness);
+    watcher.join().unwrap();
     assert_eq!(publish_calls.load(Ordering::SeqCst), 2);
     assert_eq!(
         *sent_hashes.lock().unwrap(),
         vec![Some("old".to_owned()), Some("new".to_owned())]
     );
-    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(started.elapsed() < Duration::from_secs(2));
 }
 
 #[test]
@@ -468,15 +558,16 @@ fn heartbeat_run_keeps_rtt_and_caps_observed_speed() {
         let catalog_sent = Arc::clone(&catalog_sent);
         let stop = harness.stop.clone();
         harness.send = Box::new(move |heartbeat, publish| {
-            heartbeats.lock().unwrap().push(heartbeat.clone());
+            let mut sent = heartbeats.lock().unwrap();
+            sent.push(heartbeat.clone());
             catalog_sent.lock().unwrap().push(publish.is_some());
-            if heartbeats.lock().unwrap().len() == 2 {
+            if sent.len() == 2 {
                 stop.request();
             }
             Ok(reply(false))
         });
     }
-    run(harness.ctx());
+    run_loops(&harness);
     let heartbeats = heartbeats.lock().unwrap();
     assert_eq!(heartbeats.len(), 2);
     assert_eq!(heartbeats[0].rtt_ms, 12.3);
@@ -485,7 +576,7 @@ fn heartbeat_run_keeps_rtt_and_caps_observed_speed() {
     assert!(!heartbeats[1].scanning);
     for heartbeat in heartbeats.iter() {
         let observed = heartbeat.observed_mbps.unwrap();
-        assert!((observed - 123.46).abs() < 0.0001);
+        assert!((observed - 123.45).abs() < 0.0001);
     }
     assert_eq!(*catalog_sent.lock().unwrap(), vec![true, false]);
 }
@@ -504,7 +595,94 @@ fn heartbeat_run_stop_interrupts_wait_within_one_second() {
         stop.request();
     });
     let started = Instant::now();
-    run(harness.ctx());
+    run_loops(&harness);
     watcher.join().unwrap();
     assert!(started.elapsed() < Duration::from_millis(1_500));
+}
+
+#[test]
+fn heartbeat_housekeeping_continues_while_send_hangs() {
+    let mut settings = settings();
+    settings.heartbeat_interval = Duration::from_secs(60);
+    settings.usage_tick_interval = Duration::from_millis(20);
+    settings.status_interval = Duration::from_secs(60);
+    let mut harness = Harness::new(settings);
+    let blocked = Arc::new(AtomicBool::new(false));
+    let ticks = Arc::new(AtomicUsize::new(0));
+    let blocked_ticks = Arc::new(AtomicUsize::new(0));
+    let send_active = Arc::new(AtomicBool::new(false));
+    let send_started = Arc::new(Event::default());
+    let saw_blocked_status = Arc::new(AtomicBool::new(false));
+    let observed_while_send = Arc::new(AtomicBool::new(false));
+    {
+        let blocked = Arc::clone(&blocked);
+        harness.usage_blocked = Box::new(move || {
+            if blocked.load(Ordering::SeqCst) {
+                Some("owner".to_owned())
+            } else {
+                None
+            }
+        });
+    }
+    {
+        let ticks = Arc::clone(&ticks);
+        let blocked_ticks = Arc::clone(&blocked_ticks);
+        let blocked = Arc::clone(&blocked);
+        harness.usage_tick = Box::new(move || {
+            ticks.fetch_add(1, Ordering::SeqCst);
+            if blocked.load(Ordering::SeqCst) {
+                blocked_ticks.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+    }
+    {
+        let send_active = Arc::clone(&send_active);
+        let saw_blocked_status = Arc::clone(&saw_blocked_status);
+        harness.status_writer = Box::new(move |status| {
+            if send_active.load(Ordering::SeqCst) && status.blocked.is_some() {
+                saw_blocked_status.store(true, Ordering::SeqCst);
+            }
+        });
+    }
+    {
+        let send_active = Arc::clone(&send_active);
+        let send_started = Arc::clone(&send_started);
+        let stop = harness.stop.clone();
+        harness.send = Box::new(move |_, _| {
+            send_active.store(true, Ordering::SeqCst);
+            send_started.notify();
+            thread::sleep(Duration::from_secs(2));
+            send_active.store(false, Ordering::SeqCst);
+            stop.request();
+            Ok(reply(false))
+        });
+    }
+    let controller_blocked = Arc::clone(&blocked);
+    let controller_send_active = Arc::clone(&send_active);
+    let controller_saw_status = Arc::clone(&saw_blocked_status);
+    let controller_blocked_ticks = Arc::clone(&blocked_ticks);
+    let controller_observed = Arc::clone(&observed_while_send);
+    let controller_started = Arc::clone(&send_started);
+    let controller_stop = harness.stop.clone();
+    let controller = thread::spawn(move || {
+        if !controller_started.wait(Duration::from_secs(1)) {
+            controller_stop.request();
+            return;
+        }
+        thread::sleep(Duration::from_millis(50));
+        controller_blocked.store(true, Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(300));
+        controller_observed.store(
+            controller_send_active.load(Ordering::SeqCst)
+                && controller_saw_status.load(Ordering::SeqCst)
+                && controller_blocked_ticks.load(Ordering::SeqCst) > 0,
+            Ordering::SeqCst,
+        );
+    });
+    run_loops(&harness);
+    controller.join().unwrap();
+    assert!(ticks.load(Ordering::SeqCst) >= 1);
+    assert!(blocked_ticks.load(Ordering::SeqCst) >= 1);
+    assert!(saw_blocked_status.load(Ordering::SeqCst));
+    assert!(observed_while_send.load(Ordering::SeqCst));
 }

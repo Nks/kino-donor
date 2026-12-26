@@ -808,6 +808,33 @@ fn hub_heartbeat_rejects_publish_length_mismatch() {
     let error = client
         .heartbeat(&Heartbeat::default(), Some(&publish))
         .unwrap_err();
+    assert!(matches!(error, HubError::PublishChanged));
+    assert!(captured.lock().unwrap().is_empty());
+}
+
+#[test]
+fn hub_heartbeat_publish_io_error_is_transport() {
+    let cert = make_cert();
+    let (port, captured) = start_http_server(
+        &cert,
+        HttpResponse::Json {
+            paused: false,
+            hub_url: None,
+        },
+    );
+    let cfg = make_config("127.0.0.1", port, Some(cert.ca_file.clone()));
+    let tls = tls_for(&cfg);
+    let client = HubClient::new(&cfg, &tls);
+    let temp = tempfile::tempdir().unwrap();
+    let publish = Publish {
+        path: temp.path().join("missing-publish.json"),
+        len: 0,
+        sha256: "abc".to_owned(),
+        items: 0,
+    };
+    let error = client
+        .heartbeat(&Heartbeat::default(), Some(&publish))
+        .unwrap_err();
     assert!(matches!(error, HubError::Transport(_)));
     assert!(captured.lock().unwrap().is_empty());
 }
