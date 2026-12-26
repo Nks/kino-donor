@@ -25,6 +25,8 @@ rustix = { version = "1.1.7", features = ["fs", "process", "param", "thread", "e
 socket2 = { version = "0.6.7", features = ["all"] }
 jiff = { version = "0.2", default-features = false, features = ["std", "tzdb-bundle-always"] }
 landlock = "0.4.8"
+seccompiler = "0.5"
+libc = "0.2"
 signal-hook = "0.3.18"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"

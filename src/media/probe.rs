@@ -44,7 +44,7 @@ pub fn probe(cfg: &Config, input: File) -> ProbeOutcome {
             ..Default::default()
         },
     };
-    let outcome = match sandbox::run(spec) {
+    let outcome = match sandbox::run_with_landlock(spec, cfg.landlock) {
         Ok(output) if output.status_ok => parse(&output.stdout),
         _ => Err(ProbeError),
     };
@@ -127,11 +127,19 @@ fn as_number(value: &Option<Value>) -> Result<f64, ProbeError> {
         Some(Value::Null) => Ok(0.0),
         Some(Value::Bool(false)) => Ok(0.0),
         Some(Value::Bool(true)) => Ok(1.0),
-        Some(Value::Number(number)) => number.as_f64().ok_or(ProbeError),
+        Some(Value::Number(number)) => number.as_f64().map(finite_or_zero).ok_or(ProbeError),
         Some(Value::String(text)) if text.is_empty() => Ok(0.0),
-        Some(Value::String(text)) => text.trim().parse::<f64>().map_err(|_| ProbeError),
+        Some(Value::String(text)) => text
+            .trim()
+            .parse::<f64>()
+            .map(finite_or_zero)
+            .map_err(|_| ProbeError),
         Some(_) => Err(ProbeError),
     }
+}
+
+fn finite_or_zero(value: f64) -> f64 {
+    if value.is_finite() { value } else { 0.0 }
 }
 
 fn to_int(value: &Value) -> Result<i64, ProbeError> {
@@ -286,7 +294,14 @@ impl<'de> Visitor<'de> for OrderedTagsVisitor {
     {
         let mut entries = Vec::new();
         while let Some((key, value)) = access.next_entry::<String, Value>()? {
-            entries.push((key, value));
+            if let Some(existing) = entries
+                .iter_mut()
+                .find(|(existing_key, _)| *existing_key == key)
+            {
+                existing.1 = value;
+            } else {
+                entries.push((key, value));
+            }
         }
         Ok(OrderedTags(entries))
     }

@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 fn main() -> std::process::ExitCode {
+    kino_donor::media::sandbox::hide_from_children();
     let mut args = std::env::args_os();
     let _ = args.next();
     if args

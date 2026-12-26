@@ -11,9 +11,32 @@ use std::fs::File;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use kino_donor::config::{Config, HubUrl, Secret};
+use std::sync::Once;
+
+use kino_donor::config::{Config, HubUrl, LandlockMode, LogFormat, Secret};
 use kino_donor::media::probe::{parse, probe};
+use kino_donor::media::sandbox::set_test_sandbox_exe;
 use kino_donor::types::ProbeOutcome;
+
+static SANDBOX_EXE_INIT: Once = Once::new();
+
+fn ensure_sandbox_exe() {
+    SANDBOX_EXE_INIT.call_once(|| {
+        let path = std::env::var("CARGO_BIN_EXE_kino-donor")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| {
+                std::env::current_exe()
+                    .ok()
+                    .and_then(|exe| {
+                        exe.parent()
+                            .and_then(|deps| deps.parent())
+                            .map(|dir| dir.join("kino-donor"))
+                    })
+                    .unwrap_or_else(|| PathBuf::from("/proc/self/exe"))
+            });
+        set_test_sandbox_exe(path);
+    });
+}
 
 fn test_config() -> Config {
     Config {
@@ -52,7 +75,7 @@ fn test_config() -> Config {
         log_level: log::LevelFilter::Info,
         state_dir: PathBuf::from("/tmp/state"),
         tmpdir: PathBuf::from("/tmp"),
-        log_format: "text".to_owned(),
+        log_format: LogFormat::Text,
         ffmpeg_path: PathBuf::from("/usr/bin/ffmpeg"),
         ffprobe_path: PathBuf::from("/usr/bin/ffprobe"),
         probe_timeout: Duration::from_secs(10),
@@ -61,9 +84,14 @@ fn test_config() -> Config {
         scan_yield_to_streams: false,
         root_missing_grace: Duration::from_secs(60),
         hub_ca_file: None,
-        landlock: "auto".to_owned(),
+        landlock: LandlockMode::Auto,
         allow_root: false,
         child_memory_limit_mb: 512,
+        daily_limit_gb: 0.0,
+        monthly_limit_gb: 0.0,
+        active_hours: String::new(),
+        tz: "UTC".to_owned(),
+        access_log: false,
     }
 }
 
@@ -121,6 +149,23 @@ fn duration_rounds_half_even() {
 }
 
 #[test]
+fn non_finite_numbers_are_absent() {
+    let meta = parse(br#"{"format": {"duration": "inf", "bit_rate": "nan"}}"#).unwrap();
+    assert_eq!(meta.dur, 0.0);
+    assert_eq!(meta.br, 12.0);
+    let meta = parse(br#"{"format": {"duration": "-inf"}}"#).unwrap();
+    assert_eq!(meta.dur, 0.0);
+}
+
+#[test]
+fn duplicate_tag_key_keeps_first_place_last_value() {
+    let meta =
+        parse(br#"{"format": {"tags": {"artist": "first", "title": "x", "artist": "last"}}}"#)
+            .unwrap();
+    assert_eq!(meta.tags, "artist=last | title=x");
+}
+
+#[test]
 fn na_values_fail() {
     assert!(parse(br#"{"format": {"bit_rate": "N/A", "duration": "12"}}"#).is_err());
     assert!(parse(br#"{"format": {"duration": "N/A"}}"#).is_err());
@@ -130,6 +175,7 @@ fn na_values_fail() {
 
 #[test]
 fn real_ffprobe_reports_generated_file() {
+    ensure_sandbox_exe();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("sample.mp4");
     let status = std::process::Command::new("ffmpeg")
@@ -166,6 +212,7 @@ fn real_ffprobe_reports_generated_file() {
 
 #[test]
 fn garbage_input_fails() {
+    ensure_sandbox_exe();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("garbage.bin");
     std::fs::write(&path, b"not a media file").unwrap();
