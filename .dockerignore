@@ -2,6 +2,7 @@
 !Dockerfile
 !Cargo.toml
 !Cargo.lock
+!rust-toolchain.toml
 !src/
 !src/**/
 src/**
@@ -12,4 +13,4 @@ tests/**
 !tests/image/ffmpeg-corpus.sh
 !LICENSE
 **/.env*
-**/donor_token.txt
+**/donor_token*

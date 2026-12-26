@@ -70,6 +70,7 @@ tar \
     --exclude='.claude-flow' --exclude='./.claude-flow' \
     --exclude='target' --exclude='*/target' \
     --exclude='.env*' --exclude='*/.env*' \
+    --exclude='donor_token*' --exclude='*/donor_token*' \
     --exclude='scripts/check-context.*' --exclude='scripts/kino-donor-*-context.*' \
     -C "$root" -cf - . | docker --context "$context" exec -i "$container" tar -xf - -C /src
 
