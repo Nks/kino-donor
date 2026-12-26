@@ -151,18 +151,18 @@ impl StateDir {
     pub fn load_index(&self) -> Option<Index> {
         let mut shared = lock(&self.shared);
         let generation = shared.reserve_generation();
-        let (index, exists) = match self.scan_catalog(generation) {
-            Ok(value) => value,
+        let (index, catalog) = match self.scan_catalog(generation) {
+            Ok(Some(value)) => value,
+            Ok(None) => {
+                shared.set_catalog(None, generation);
+                shared.publish = None;
+                shared.rebuild_after = None;
+                return None;
+            }
             Err(_) => return None,
         };
-        if !exists {
-            shared.set_catalog(None, generation);
-            shared.publish = None;
-            shared.rebuild_after = None;
-            return None;
-        }
         shared.set_catalog(open_read(self, CATALOG_FILE).ok(), generation);
-        if let Some(publish) = self.valid_publish() {
+        if let Some(publish) = self.valid_publish(&catalog, index.len()) {
             shared.publish = Some(publish);
             shared.rebuild_after = None;
         } else {
@@ -219,15 +219,13 @@ impl StateDir {
         }
     }
 
-    fn scan_catalog(&self, generation: u16) -> io::Result<(Index, bool)> {
+    fn scan_catalog(&self, generation: u16) -> io::Result<Option<(Index, FileSum)>> {
         let file = match open_read(self, CATALOG_FILE) {
             Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Ok((Index::new(), false));
-            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         };
-        let mut reader = BufReader::new(file);
+        let mut reader = BufReader::new(SummedFile::new(file));
         let mut index = Index::new();
         let mut offset = 0_u64;
         loop {
@@ -257,22 +255,18 @@ impl StateDir {
                 index.insert(record.kind, record.path.clone().into_boxed_str(), entry);
             }
         }
-        Ok((index, true))
+        Ok(Some((index, reader.into_inner().sum())))
     }
 
-    fn valid_publish(&self) -> Option<Publish> {
-        let catalog_file = open_read(self, CATALOG_FILE).ok()?;
-        let catalog_modified = catalog_file.metadata().ok()?.modified().ok()?;
-        let meta_file = open_read(self, PUBLISH_META_FILE).ok()?;
-        let meta_modified = meta_file.metadata().ok()?.modified().ok()?;
-        let meta = read_publish_meta_from(meta_file).ok()?;
-        let publish_file = open_read(self, PUBLISH_FILE).ok()?;
-        let publish_metadata = publish_file.metadata().ok()?;
-        if publish_metadata.len() != meta.len {
+    fn valid_publish(&self, catalog: &FileSum, items: usize) -> Option<Publish> {
+        let meta = read_publish_meta_from(open_read(self, PUBLISH_META_FILE).ok()?).ok()?;
+        if meta.catalog != *catalog || meta.items != items {
             return None;
         }
-        let publish_modified = publish_metadata.modified().ok()?;
-        if catalog_modified > publish_modified || catalog_modified > meta_modified {
+        let mut publish_file = SummedFile::new(open_read(self, PUBLISH_FILE).ok()?);
+        io::copy(&mut publish_file, &mut io::sink()).ok()?;
+        let publish = publish_file.sum();
+        if publish.len != meta.len || publish.sha256 != meta.sha256 {
             return None;
         }
         Some(Publish {
@@ -285,7 +279,7 @@ impl StateDir {
 
     fn rebuild_publish(&self, shared: &mut Shared, generation: u16) -> io::Result<()> {
         let file = open_read(self, CATALOG_FILE)?;
-        let mut reader = BufReader::new(file);
+        let mut reader = BufReader::new(SummedFile::new(file));
         let mut output = PublishOutput::create(self)?;
         loop {
             match read_capped_line(&mut reader, MAX_LINE)? {
@@ -300,13 +294,7 @@ impl StateDir {
         }
         let (writer, publish) = output.finish()?;
         writer.finish()?;
-        let meta = PublishMeta {
-            len: publish.len,
-            sha256: publish.sha256.clone(),
-            items: publish.items,
-        };
-        let bytes = serde_json::to_vec(&meta).map_err(json_error)?;
-        write_atomic(self, PUBLISH_META_FILE, &bytes)?;
+        write_publish_meta(self, &publish, reader.into_inner().sum())?;
         let catalog_file = open_read(self, CATALOG_FILE)?;
         shared.set_catalog(Some(catalog_file), generation);
         shared.publish = Some(publish);
@@ -316,6 +304,44 @@ impl StateDir {
     fn sync_dir(&self) -> io::Result<()> {
         let owned = self.dir.as_fd().try_clone_to_owned()?;
         File::from(owned).sync_all()
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct FileSum {
+    len: u64,
+    sha256: String,
+}
+
+struct SummedFile {
+    file: File,
+    hash: Sha256,
+    len: u64,
+}
+
+impl SummedFile {
+    fn new(file: File) -> Self {
+        Self {
+            file,
+            hash: Sha256::new(),
+            len: 0,
+        }
+    }
+
+    fn sum(self) -> FileSum {
+        FileSum {
+            len: self.len,
+            sha256: hex_digest(&self.hash.finalize()),
+        }
+    }
+}
+
+impl Read for SummedFile {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let count = self.file.read(buffer)?;
+        self.hash.update(buffer.get(..count).unwrap_or_default());
+        self.len = self.len.saturating_add(count as u64);
+        Ok(count)
     }
 }
 
@@ -498,6 +524,7 @@ pub struct CatalogWriter {
     catalog: AtomicWriter,
     publish: PublishOutput,
     index: Index,
+    hash: Sha256,
     offset: u64,
     generation: u16,
     failed: bool,
@@ -516,6 +543,7 @@ impl CatalogWriter {
             catalog,
             publish,
             index: Index::new(),
+            hash: Sha256::new(),
             offset: 0,
             generation,
             failed: false,
@@ -546,6 +574,7 @@ impl CatalogWriter {
             .checked_add(line_len)
             .ok_or_else(|| io::Error::other("catalog offset overflow"))?;
         self.catalog.write_all(&catalog_bytes)?;
+        self.hash.update(&catalog_bytes);
         self.publish.push(record)?;
         let entry = Entry {
             size: record.size,
@@ -568,7 +597,8 @@ impl CatalogWriter {
             mut catalog,
             publish,
             index,
-            offset: _,
+            hash,
+            offset,
             generation,
             failed: _,
         } = self;
@@ -579,13 +609,11 @@ impl CatalogWriter {
         shared.rebuild_after = None;
         state.sync_dir()?;
         publish_writer.finish()?;
-        let meta = PublishMeta {
-            len: publish.len,
-            sha256: publish.sha256.clone(),
-            items: publish.items,
+        let catalog_sum = FileSum {
+            len: offset,
+            sha256: hex_digest(&hash.finalize()),
         };
-        let bytes = serde_json::to_vec(&meta).map_err(json_error)?;
-        write_atomic(&state, PUBLISH_META_FILE, &bytes)?;
+        write_publish_meta(&state, &publish, catalog_sum)?;
         let catalog_file = open_read(&state, CATALOG_FILE)?;
         shared.set_catalog(Some(catalog_file), generation);
         shared.publish = Some(publish.clone());
@@ -733,6 +761,7 @@ struct PublishMeta {
     len: u64,
     sha256: String,
     items: usize,
+    catalog: FileSum,
 }
 
 #[derive(Serialize)]
@@ -860,6 +889,17 @@ fn write_atomic(state: &StateDir, final_name: &'static str, bytes: &[u8]) -> io:
     let mut output = AtomicWriter::create(state, final_name)?;
     output.write_all(bytes)?;
     output.finish()
+}
+
+fn write_publish_meta(state: &StateDir, publish: &Publish, catalog: FileSum) -> io::Result<()> {
+    let meta = PublishMeta {
+        len: publish.len,
+        sha256: publish.sha256.clone(),
+        items: publish.items,
+        catalog,
+    };
+    let bytes = serde_json::to_vec(&meta).map_err(json_error)?;
+    write_atomic(state, PUBLISH_META_FILE, &bytes)
 }
 
 fn read_publish_meta_from(file: File) -> io::Result<PublishMeta> {
