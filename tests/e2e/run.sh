@@ -320,7 +320,7 @@ check_stats() {
     else
         set --
     fi
-    deadline=$(($(date +%s) + 45))
+    deadline=$(($(date +%s) + ${STATS_WAIT:-45}))
     while :; do
         if stats_json=$(docker_cmd exec "$target" /kino-donor stats --json 2>"$SCRATCH/stats-error.log"); then
             if stats_result=$(docker_cmd exec "$RUNNER" python3 /scenario.py stats \
@@ -360,6 +360,93 @@ check_stats_connection() {
     check_stats 'rust stats serving again' serving
 }
 
+ffmpeg_runs() {
+    docker_cmd top "$AGENT" -eo pid,comm 2>/dev/null | grep -q ' ffmpeg$'
+}
+
+wait_ffmpeg() {
+    deadline=$(($(date +%s) + $2))
+    while :; do
+        if ffmpeg_runs; then found=yes; else found=no; fi
+        if [ "$found" = "$1" ]; then
+            return 0
+        fi
+        if [ "$(date +%s)" -ge "$deadline" ]; then
+            return 1
+        fi
+        sleep 1
+    done
+}
+
+check_pause() {
+    slow=1
+    docker_cmd exec -d "$RUNNER" sh /detached.sh slow-subs extract \
+        --hub https://hub:8443 --ca /certs/ca.crt || slow=0
+    if [ "$slow" = 0 ] || ! wait_ffmpeg yes 20; then
+        printf 'FAIL rust pause ends ffmpeg: no ffmpeg was running\n'
+        RESULT=1
+        slow=0
+    fi
+    if ! docker_cmd exec "$AGENT" /kino-donor pause >/dev/null 2>&1; then
+        printf 'FAIL rust pause: pause command failed\n'
+        RESULT=1
+        return 0
+    fi
+    if [ "$slow" = 1 ]; then
+        if wait_ffmpeg no 10; then
+            printf 'ok rust pause ends ffmpeg\n'
+        else
+            printf 'FAIL rust pause ends ffmpeg: still running after 10 s\n'
+            RESULT=1
+        fi
+    fi
+    scenario pause --hub https://hub:8443 --ca /certs/ca.crt --manifest /fixtures/manifest.json
+}
+
+check_returning() {
+    restart_hub || die 'active hours: hub did not restart'
+    window=$(docker_cmd exec "$RUNNER" python3 -c '
+import time
+start = (int(time.time()) + 25) // 60 * 60 + 60
+clock = lambda at: time.strftime("%H:%M", time.gmtime(at))
+print(clock(start) + "-" + clock(start + 72000))') || die 'active hours: no window'
+    create_agent 0 1000 "$window" || die 'could not start active-hours agent'
+    check_stats 'rust stats outside hours' outside_hours
+    STATS_WAIT=100
+    check_stats 'rust stats returning' returning
+    STATS_WAIT=45
+    returning_since=$(date +%s)
+    rounds=0
+    problem=
+    while :; do
+        healthy=yes
+        docker_cmd exec "$AGENT" /kino-donor healthcheck >/dev/null 2>&1 || healthy=no
+        seen=$(docker_cmd exec "$RUNNER" python3 /scenario.py unseen \
+            --hub https://hub:8443 --ca /certs/ca.crt) || true
+        if ! docker_cmd exec "$AGENT" /kino-donor stats 2>/dev/null | grep -q 'reason: returning'; then
+            break
+        fi
+        rounds=$((rounds + 1))
+        [ "$healthy" = yes ] || problem='not healthy'
+        case "$seen" in ok*) ;; *) problem=$seen ;; esac
+        if [ $(($(date +%s) - returning_since)) -gt 70 ]; then
+            problem='still returning after 70 s'
+            break
+        fi
+        sleep 1
+    done
+    if [ "$rounds" -gt 0 ] && [ -z "$problem" ]; then
+        printf 'ok rust returning: healthy, no request to the hub, over after %s s\n' \
+            "$(($(date +%s) - returning_since))"
+    else
+        printf 'FAIL rust returning: %s\n' "${problem:-over before it could be checked}"
+        RESULT=1
+    fi
+    check_stats 'rust stats serving in active hours' serving
+    scenario serve --hub https://hub:8443 --ca /certs/ca.crt --manifest /fixtures/manifest.json \
+        --label 'rust active hours: '
+}
+
 check_log_events() {
     if ! docker_cmd logs "$AGENT" 2>&1 | docker_cmd exec -i "$RUNNER" python3 /scenario.py log \
         --manifest /fixtures/manifest.json; then
@@ -371,6 +458,7 @@ check_log_events() {
 create_agent() {
     daily=$1
     rate=${2:-1000}
+    hours=${3:-}
     AGENT_NUMBER=$((AGENT_NUMBER + 1))
     if [ "$MODE" = python ]; then
         docker_cmd create --name "$AGENT" --network "$NET" --network-alias agent \
@@ -414,6 +502,7 @@ create_agent() {
             -e AUTH_REVOKED_RETRY_SEC=5 -e PROBE_CACHE_FLUSH_EVERY=1 \
             -e PLEDGED_MBPS="$rate" -e RATE_LIMIT_ENABLED=1 -e LOG_LEVEL=INFO \
             -e DAILY_LIMIT_GB="$daily" -e MONTHLY_LIMIT_GB=0 -e TZ=UTC \
+            -e ACTIVE_HOURS="$hours" \
             --entrypoint /kino-donor "$IMAGE" run >/dev/null || return 1
     fi
     docker_cmd start "$AGENT" >/dev/null || return 1
@@ -953,12 +1042,9 @@ else
     if [ "$MODE" = rust ]; then
         check_stats 'rust stats running' running
         check_stats_connection
-        if docker_cmd exec "$AGENT" /kino-donor pause >/dev/null 2>&1; then
-            scenario pause --hub https://hub:8443 --ca /certs/ca.crt --manifest /fixtures/manifest.json
-        else
-            printf 'FAIL rust pause: pause command failed\n'
-            RESULT=1
-        fi
+        scenario version --hub https://hub:8443 --ca /certs/ca.crt \
+            --agent-version "$(docker_cmd exec "$AGENT" /kino-donor version 2>/dev/null || true)"
+        check_pause
         check_stats 'rust offline by owner' owner
 
         if ! restart_hub; then
@@ -999,6 +1085,9 @@ else
             RESULT=1
         fi
         check_stats 'rust stats quota' daily_quota
+
+        stop_agent || die 'could not stop agent for active-hours check'
+        check_returning
     else
         printf 'ok rust pause (skipped for Python)\n'
         printf 'ok rust resume (skipped for Python)\n'
