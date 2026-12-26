@@ -45,7 +45,7 @@ Compose passes only these settings on from `.env` or your shell: `PLEDGED_MBPS`,
 The same container without Compose, with the same restrictions:
 
 ```sh
-docker run -d --name kino-donor --restart unless-stopped --user 1000:1000 --read-only --cap-drop ALL --security-opt no-new-privileges:true --tmpfs /tmp:size=96m,noexec,nosuid,nodev --memory 448m --memory-swap 448m --cpus 2 --pids-limit 128 --log-driver json-file --log-opt max-size=10m --log-opt max-file=3 --env DONOR_TOKEN_FILE=/run/secrets/donor_token --env CHILD_MEMORY_LIMIT_MB=320 --env PLEDGED_MBPS=100 --mount type=bind,src="$PWD/donor_token.txt",dst=/run/secrets/donor_token,readonly --mount type=bind,src=/srv/media/movies,dst=/media/movies,readonly --mount type=bind,src=/srv/media/tv,dst=/media/tv,readonly --mount type=volume,src=kino-state,dst=/state ghcr.io/nks/kino-donor:3
+docker run -d --name kino-donor --restart unless-stopped --user 1000:1000 --read-only --cap-drop ALL --security-opt no-new-privileges:true --tmpfs /tmp:size=96m,nr_inodes=1024,noexec,nosuid,nodev --memory 448m --memory-swap 448m --cpus 2 --pids-limit 128 --log-driver json-file --log-opt max-size=10m --log-opt max-file=3 --env DONOR_TOKEN_FILE=/run/secrets/donor_token --env CHILD_MEMORY_LIMIT_MB=320 --env PLEDGED_MBPS=100 --mount type=bind,src="$PWD/donor_token.txt",dst=/run/secrets/donor_token,readonly --mount type=bind,src=/srv/media/movies,dst=/media/movies,readonly --mount type=bind,src=/srv/media/tv,dst=/media/tv,readonly --mount type=volume,src=kino-state,dst=/state ghcr.io/nks/kino-donor:3
 ```
 
 ## Moving from the Python container
@@ -73,7 +73,7 @@ To use a Plex database, mount the folder that holds it and name the file. Add th
         read_only: true
 ```
 
-The database must be in a folder of its own inside the container, such as `/plex`. Directly in `/` it is refused, because the agent gives itself the right to read the whole folder around it.
+Mount the folder, not only the file: the newest entries can be in other files beside the database. A database file directly in `/` works too; Landlock then lets the agent read that one file only.
 
 To pick `user:`, look at who owns the library:
 
@@ -90,7 +90,7 @@ A file that this user cannot open is not published. The hub could ask for it and
 | Control | What it does | Default | Example |
 | --- | --- | --- | --- |
 | Bandwidth | `PLEDGED_MBPS` is told to the hub and is the speed limit for all streams together, in megabits per second. `0`, or `RATE_LIMIT_ENABLED=false`, removes the limit. | `300` | `PLEDGED_MBPS=100` |
-| Streams | `MAX_ACTIVE_TRANSFERS` limits the video transfers at one time, `MAX_SUB_EXTRACTIONS` the subtitle jobs. A request over the limit waits `TRANSFER_SEMAPHORE_TIMEOUT_SEC` and is then refused as busy. | `8`, `2` | `MAX_ACTIVE_TRANSFERS=3` |
+| Streams | `MAX_ACTIVE_TRANSFERS` limits the video transfers at one time, `MAX_SUB_EXTRACTIONS` the subtitle requests. A request over the limit waits `TRANSFER_SEMAPHORE_TIMEOUT_SEC` and is then refused as busy. Only one film at a time is read by `ffmpeg` or `ffprobe`, whatever the numbers are. | `8`, `2` | `MAX_ACTIVE_TRANSFERS=3` |
 | Daily quota | `DAILY_LIMIT_GB`, in GB of 10^9 bytes, for a calendar day in the time zone `TZ`. | `0`, no limit | `DAILY_LIMIT_GB=50` |
 | Monthly quota | `MONTHLY_LIMIT_GB`, the same for a calendar month. | `0`, no limit | `MONTHLY_LIMIT_GB=500` |
 | Active hours | `ACTIVE_HOURS`, one or more windows in the time zone `TZ`. The end is not included. A window may cross midnight. `24:00` is the end of the day. A window that is empty, such as `08:00-08:00`, is refused. | empty, always | `ACTIVE_HOURS=01:00-08:00,22:00-24:00` |
@@ -166,7 +166,7 @@ state: not_confirmed
 the agent has not confirmed yet that it goes on; ask stats in a moment
 ```
 
-When you pause, when a quota is used up or outside the active hours, the agent sends no heartbeat, closes its connections and stops running transfers. It notices this within about a second. The container keeps running and counts as healthy.
+When you pause, when a quota is used up or outside the active hours, the agent sends no heartbeat, closes its connections and stops running transfers and a running `ffmpeg`. It notices this within about a second. The container keeps running and counts as healthy.
 
 The quotas and the speed limit cover what is sent through the tunnels: video data, subtitles and error replies. Heartbeats, the upload of the film list and the overhead of TLS are not counted. The counters are in `STATE_DIR/usage.json` and are saved every minute, after each GB and at a normal stop; if the process is killed, the traffic since the last save is not counted. When a quota is set and the counters cannot be saved, the agent stops serving until they can.
 
@@ -183,12 +183,12 @@ A `.kinoignore` file has one rule per line:
 - `*` stands for any text, `?` for one character. Capital letters do not matter.
 - A line with only `*` hides everything in the folder.
 - An empty file hides its folder. In `MOVIES_DIR` or `TV_DIR` itself an empty file has no effect; use `*` there.
-- A file that cannot be used hides its folder, with a warning in the log. In `MOVIES_DIR` or `TV_DIR` itself it hides all of that library. This happens when the file cannot be read, is larger than 256 KB, has more than 1,000 rules, or has a rule longer than 1,024 characters, or when all rules in use need more than 32 MB of memory.
+- A file that cannot be used hides its folder, with a warning in the log. In `MOVIES_DIR` or `TV_DIR` itself it hides all of that library. This happens when the file cannot be read, is not UTF-8 text but UTF-16, is larger than 256 KB, has more than 1,000 rules, or has a rule longer than 1,024 characters, or when all rules in use need more than 32 MB of memory. `scan` then shows `unusable .kinoignore`. A byte order mark at the start of a UTF-8 file does no harm.
 - Rules that take too long to compare with a path, more than 10,000,000 steps for all rules together, hide that path, with a warning in the log. This also holds for `EXCLUDE_DIRS`. A thousand ordinary rules stay far below that.
 
 The rules are checked again at every request, so a new rule stops playback at once. The list at the hub changes after the next check of the folders (`MTIME_CHECK_INTERVAL_SEC`, one hour) or a restart. A change of `EXCLUDE_DIRS` needs a restart. After a restart the agent sends no list until a new scan has ended, so a name that you have just excluded is not sent again from the old list.
 
-Some things are never published: files other than mkv, mp4, m4v, avi, ts, webm and mov; files below 1 MiB; names that start with a dot; system folders such as `@eaDir`, `#recycle` and `$RECYCLE.BIN`; samples, extras, featurettes and trailers; links to folders and links that leave the library.
+Some things are never published: files other than mkv, mp4, m4v, avi, ts, webm and mov; files below 1 MiB; names that start with a dot; names with a backslash; system folders such as `@eaDir`, `#recycle` and `$RECYCLE.BIN`; samples, extras, featurettes and trailers; links to folders and links that leave the library.
 
 ## What it can and cannot do to your machine
 
@@ -226,7 +226,7 @@ Paths outside the library folders and the names of excluded files are not sent.
 
 `compose.yaml` gives the container:
 
-- a read-only file system, with `/state` and `/tmp` as the only writable places; `/tmp` is limited to 96 MB and no program can be started from it
+- a read-only file system, with `/state` and `/tmp` as the only writable places; `/tmp` is limited to 96 MB and 1,024 files, and no program can be started from it
 - a normal user, no Linux capabilities, and no way to gain new rights
 - at most 448 MB of memory without swap, 2 CPUs and 128 processes and threads
 - at most three log files of 10 MB
@@ -241,7 +241,7 @@ Landlock is a part of the Linux kernel with which a program gives up rights for 
 
 | Kernel | What is limited |
 | --- | --- |
-| 5.13 and later | Files. Reading: the media folders, the folders of `PLEX_DB`, `JELLYFIN_DB` and `PROBE_CACHE`, `HUB_CA_FILE`, `/etc/hosts` and `/etc/resolv.conf`. Writing: `STATE_DIR`, `TMPDIR`, `/dev/null` and existing files in `/proc`. Running: `ffmpeg`, `ffprobe` and itself. |
+| 5.13 and later | Files. Reading: the media folders, the folders of `PLEX_DB`, `JELLYFIN_DB` and `PROBE_CACHE` (only the file when it is directly in `/`), `HUB_CA_FILE`, `/etc/hosts` and `/etc/resolv.conf`. Writing: `STATE_DIR`, `TMPDIR`, `/dev/null` and existing files in `/proc`. Running: `ffmpeg`, `ffprobe` and itself. |
 | 6.7 and later | Also TCP: connections only to the port of the hub, port 53 and, unless `HUB_CA_FILE` is set, port 443; no listening. The limit is on the port, not on the address. |
 | 6.12 and later | Also signals and abstract sockets to processes outside. |
 
@@ -263,12 +263,13 @@ Landlock is a part of the Linux kernel with which a program gives up rights for 
 - **The hub's operator** sees the list and your IP address, can ask for every listed file in full, and can use all the bandwidth and quota that you allow.
 - **Listing the wrong thing.** Whatever is in the two folders and not excluded is published. What was sent once cannot be taken back.
 - **A fault in the kernel or in Docker.** All of the above depends on them.
-- **A fault in the agent itself.** The agent holds the token and can read the whole media folders, also excluded files, and the databases you mount. It could also reach other machines on your network: on the ports in the table above where Landlock limits TCP, on every port where it does not.
+- **A fault in the agent itself.** The agent holds the token and can read the whole media folders, also excluded files, and the databases you mount. It could also reach the services of the Docker host itself and other machines on your network: over TCP on the ports in the table above where Landlock limits them, else on every port; over UDP on every port, because these kernels do not limit UDP.
+- **A full disk.** `/state` has no size limit. The agent needs little space there, but a fault in it could fill the disk that holds the volume. Put the volume where a full disk does no harm, or on a file system with a quota.
 - **Someone with access to Docker on your machine**, who can read the token and change every setting.
 
 ## All variables
 
-An empty value means the default. Times are in seconds. A value that cannot be read stops the start with exit code 2; a number outside its range is moved to the nearest limit, with a warning. No folder or file setting can be `/` itself, and the files in `PLEX_DB`, `JELLYFIN_DB` and `PROBE_CACHE` cannot be directly in `/`; this also stops the start. Switches take `1`/`0`, `true`/`false`, `yes`/`no` and `on`/`off`.
+An empty value means the default. Times are in seconds. A value that cannot be read stops the start with exit code 2; a number outside its range is moved to the nearest limit, with a warning. No folder or file setting can be `/` itself; this also stops the start. Switches take `1`/`0`, `true`/`false`, `yes`/`no` and `on`/`off`.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
@@ -285,7 +286,7 @@ An empty value means the default. Times are in seconds. A value that cannot be r
 | `ACTIVE_HOURS` | empty | Windows `HH:MM-HH:MM`, separated by commas; empty means always. |
 | `TZ` | `UTC` | Time zone for quotas and active hours, such as `Europe/Berlin`. |
 | `MAX_ACTIVE_TRANSFERS` | `8` | Video transfers at one time, at least 1. |
-| `MAX_SUB_EXTRACTIONS` | `2` | Subtitle jobs at one time, at least 1. |
+| `MAX_SUB_EXTRACTIONS` | `2` | Subtitle requests at one time, at least 1. A higher number does not make `ffmpeg` work on more films: `ffmpeg` and `ffprobe` read one film at a time, also for the scan. A request that waits for them longer than `TRANSFER_SEMAPHORE_TIMEOUT_SEC` gets the answer "busy", with the subtitle files beside the film if there are any. |
 | `TRANSFER_SEMAPHORE_TIMEOUT_SEC` | `2` | Wait for a free place before the answer "busy", at least 0.1. |
 | `POOL_SIZE` | `8` | Idle connections kept open to the hub, 2 to 24. |
 | `POOL_BACKOFF_BASE_SEC` | `1` | First wait after a failed connection, at least 0.1. |
@@ -299,16 +300,16 @@ An empty value means the default. Times are in seconds. A value that cannot be r
 | `MTIME_CHECK_INTERVAL_SEC` | `3600` | Time between quick checks for changed folders, at least 30. |
 | `CATALOG_REFRESH_INTERVAL_SEC` | `86400` | Time after which an unchanged list is sent again, at least 300. |
 | `PAUSED_CATALOG_RETRY_SEC` | `600` | Wait before the list is offered again while the hub has the donor paused, at least 60. |
-| `ROOT_MISSING_GRACE_SEC` | `21600` | How long the last list is kept when `MOVIES_DIR` or `TV_DIR` is missing, unreadable or without any video. |
+| `ROOT_MISSING_GRACE_SEC` | `21600` | How long the last list is kept when `MOVIES_DIR` or `TV_DIR` is missing, unreadable or without any video. Only while the agent runs: after a restart nothing of such a folder is sent. |
 | `SCAN_YIELD_TO_STREAMS` | `true` | Slow the scan down while transfers run. |
-| `PLEX_DB` | not set | Plex database, read for film numbers with every scan. Mount it in a folder of its own, such as `/plex`, not directly in `/`. |
-| `JELLYFIN_DB` | not set | Jellyfin database, read for film numbers with every scan. Mount it in a folder of its own, such as `/jellyfin`, not directly in `/`. |
+| `PLEX_DB` | not set | Plex database, read for film numbers with every scan. |
+| `JELLYFIN_DB` | not set | Jellyfin database, read for film numbers with every scan. |
 | `PROBE_TIMEOUT_SEC` | `20` | Time limit for one run of `ffprobe`, at least 1. |
 | `PROBE_FAIL_RETRY_SEC` | `600` | Wait before a film whose details could not be read is tried again, at least 30. |
 | `PROBE_CACHE_FLUSH_EVERY` | `25` | Films read between two saves during a scan, at least 1. |
 | `SUB_MIN_READ_MBYTES_PER_SEC` | `30` | Read speed in MB/s from which the time limit for subtitles is worked out, at least 1. |
 | `SUB_TIMEOUT_MAX_SEC` | `3600` | Longest time limit for subtitles, at least 90. |
-| `SUB_FAIL_RETRY_SEC` | `1800` | Wait before failed subtitles are tried again, at least 60. |
+| `SUB_FAIL_RETRY_SEC` | `1800` | Wait before failed subtitles are tried again, at least 60. If ten times the duration of the failed run is longer, that is the wait. |
 | `CHILD_MEMORY_LIMIT_MB` | `512`; Compose: `320` | Memory limit for one run of `ffmpeg` or `ffprobe`, at least 64. |
 | `FFMPEG_PATH` | `/usr/local/bin/ffmpeg` | Full path of `ffmpeg`. |
 | `FFPROBE_PATH` | `/usr/local/bin/ffprobe` | Full path of `ffprobe`. |
@@ -358,7 +359,7 @@ The exit code is 0 when the agent would start and 1 when it would not; the last 
 
 ### scan
 
-It goes through the library once with the real rules and prints, for the films and then for the series, first what is left out and why, then every path that would be published, with its size in bytes. The totals come last. It writes nothing to `STATE_DIR` and does not need the token. The exit code is 1 when something could not be read, also when a `.kinoignore` cannot be read or is too large, or when a link cannot be examined. A link that is only broken is no error.
+It goes through the library once with the real rules and prints, for the films and then for the series, first what is left out and why, then every path that would be published, with its size in bytes. The totals come last. It writes nothing to `STATE_DIR` and does not need the token. The exit code is 1 when something could not be read, also when a `.kinoignore` is unusable or a link cannot be examined. A link that is only broken is no error.
 
 ```sh
 docker compose exec kino-donor /kino-donor scan
@@ -419,7 +420,7 @@ You then have to change it by hand for every update. The signature says where th
 ## Troubleshooting
 
 - **Is the list sent?** After each scan the log has a line such as `Catalog scan finished: 8 media files in 12.3s`, and after a new list has reached the hub `Published catalog (8 files, RTT 41.2 ms)`. The first scan of a large library takes long, because it reads the details of every film; until it ends there is no list to send. `Hub paused catalog ingest` means that the hub does not take the list now; the agent offers it again later.
-- **The library is empty or films are missing.** Look at the number of files in `Catalog scan finished`, and run `check-config` and `scan`. The log also names what is wrong: `no media root is mounted yet`, `media root movies missing or empty`, `unreadable media path` or `ignoring unusable .kinoignore`. Most often the user in `user:` cannot read the files or enter a folder, or the disk was mounted after the container had started; then restart the container. When a mounted folder disappears, the last list is kept for six hours (`ROOT_MISSING_GRACE_SEC`).
+- **The library is empty or films are missing.** Look at the number of files in `Catalog scan finished`, and run `check-config` and `scan`. The log also names what is wrong: `no media root is mounted yet`, `media root movies missing or empty`, `unreadable media path` or `ignoring unusable .kinoignore`. Most often the user in `user:` cannot read the files or enter a folder, or the disk was mounted after the container had started; then restart the container. When a folder disappears while the agent runs, its last list is kept for six hours (`ROOT_MISSING_GRACE_SEC`). After a restart nothing of a missing folder is sent, so its films leave the hub's list until the folder is back.
 - **The container restarts again and again and the log says that the application state could not be opened.** `STATE_DIR` must be writable for the user in `user:`. This happens when the state volume was used by another user before. Change its owner or use a new volume; a new volume means a new scan and counters at zero.
 - **The state becomes unwritable later**, for example on a full disk. With a quota set the agent goes offline until it can write again; `stats` names the reason.
 - **`stats` says `not_connected`.** The log says why: `Heartbeat failed` and `hub tunnel connect failed` give the error, for example when the hub is down or its name cannot be found. The agent keeps trying; `hub tunnel connected after recovery` shows that it is back. `hub authentication rejected` is the next point.
