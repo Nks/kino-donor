@@ -18,7 +18,7 @@ impl SubsReply {
         let refusal = is_refusal(self.error);
         out.write_all(b"{\"ok\": ")?;
         write!(out, "{}", self.ok)?;
-        if !refusal && (self.partial || !self.ok) {
+        if !refusal && self.partial {
             out.write_all(b", \"partial\": true")?;
         }
         if self.error.is_some() || (!self.ok && !refusal) {
@@ -132,7 +132,7 @@ mod tests {
     #[test]
     fn output_limits_share_temp_budget() {
         assert_eq!(output_limit(1), 6 * 1024 * 1024);
-        assert_eq!(output_limit(5), 5_033_164);
-        assert_eq!(output_limit(12), 2 * 1024 * 1024);
+        assert_eq!(output_limit(5), 3_984_588);
+        assert_eq!(output_limit(12), 1024 * 1024);
     }
 }

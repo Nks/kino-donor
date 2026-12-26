@@ -27,6 +27,7 @@ const MAX_SUB_TRACKS: usize = 32;
 const MAX_LISTED_ENTRIES: usize = 2_000;
 const TEMP_BUDGET_BYTES: usize = 24 * 1024 * 1024;
 const MAX_OUTPUT_BYTES: usize = 6 * 1024 * 1024;
+const FFMPEG_FILE_SIZE_HEADROOM_BYTES: usize = 1024 * 1024;
 const STDERR_TAIL_BYTES: usize = 300;
 const FAILURE_CACHE_MAX: usize = 2_048;
 const TEMP_PREFIX: &str = "vkd_sub_";
@@ -318,9 +319,13 @@ pub fn extract(
                 .trim_matches(|character| matches!(character, '.' | '_' | '-' | ' '))
                 .to_owned();
             let Some(opened) = root.open_file(&resolved.rel).ok() else {
+                warn_refused(&resolved.rel);
                 partial = true;
                 continue;
             };
+            if opened.size == 0 {
+                continue;
+            }
             let Some(raw) = read_capped(opened.file, opened.size, 1, max_track_bytes, total_bytes)
             else {
                 partial = true;
@@ -373,10 +378,13 @@ pub fn extract(
     if ctx.stop.is_set() {
         return Err(SubsError::Stopped);
     }
-    let wanted = match run_ffprobe(ctx, opened.file, &target.rel) {
+    let (mut wanted, embedded_truncated) = match run_ffprobe(ctx, opened.file, &target.rel) {
         Ok(wanted) => wanted,
         Err(error) => return Ok(error_reply(error, tracks)),
     };
+    if embedded_truncated {
+        partial = true;
+    }
     if wanted.is_empty() {
         return Ok(ok_reply(tracks, partial));
     }
@@ -387,7 +395,6 @@ pub fn extract(
         return Err(SubsError::Stopped);
     }
     let slots = MAX_SUB_TRACKS.saturating_sub(tracks.len());
-    let mut wanted = wanted;
     if wanted.len() > slots {
         wanted.truncate(slots);
         partial = true;
@@ -425,7 +432,7 @@ pub fn extract(
     .into_iter()
     .map(OsString::from)
     .collect::<Vec<_>>();
-    let output_limit = output_limit(wanted.len());
+    let output_limit = output_limit(wanted.len()).min(max_track_bytes);
     let output_limit_u64 = u64::try_from(output_limit).unwrap_or(u64::MAX);
     let mut output_tracks = Vec::new();
     for (output_index, wanted) in wanted.into_iter().enumerate() {
@@ -448,7 +455,8 @@ pub fn extract(
         max_stdout: 65_536,
         limits: Limits {
             memory_mb: ctx.config.child_memory_limit_mb,
-            file_size_bytes: output_limit_u64,
+            file_size_bytes: output_limit_u64
+                .saturating_add(FFMPEG_FILE_SIZE_HEADROOM_BYTES as u64),
             ..Default::default()
         },
     };
@@ -484,7 +492,14 @@ pub fn extract(
             partial = true;
             continue;
         };
-        if !metadata.file_type().is_file() || metadata.len() >= output_limit_u64 {
+        if !metadata.file_type().is_file() {
+            partial = true;
+            continue;
+        }
+        if metadata.len() == 0 {
+            continue;
+        }
+        if metadata.len() >= output_limit_u64 {
             partial = true;
             continue;
         }
@@ -534,7 +549,9 @@ fn add_track(
 }
 
 pub(crate) fn output_limit(outputs: usize) -> usize {
-    (TEMP_BUDGET_BYTES / outputs.max(1)).min(MAX_OUTPUT_BYTES)
+    (TEMP_BUDGET_BYTES / outputs.max(1))
+        .saturating_sub(FFMPEG_FILE_SIZE_HEADROOM_BYTES)
+        .min(MAX_OUTPUT_BYTES)
 }
 
 fn ok_reply(tracks: Vec<SubTrack>, partial: bool) -> SubsReply {
@@ -570,7 +587,7 @@ fn run_ffprobe(
     ctx: &SubsCtx<'_>,
     input: File,
     rel: &str,
-) -> Result<Vec<WantedTrack>, &'static str> {
+) -> Result<(Vec<WantedTrack>, bool), &'static str> {
     let args = [
         "-v",
         "error",
@@ -655,9 +672,10 @@ struct ProbeStream {
     disposition: Option<HashMap<String, Value>>,
 }
 
-fn parse_wanted(raw: &[u8]) -> Result<Vec<WantedTrack>, ()> {
+fn parse_wanted(raw: &[u8]) -> Result<(Vec<WantedTrack>, bool), ()> {
     let document: ProbeDocument = serde_json::from_slice(raw).map_err(|_| ())?;
     let mut wanted = Vec::new();
+    let mut truncated = false;
     for stream in document.streams.unwrap_or_default() {
         let ProbeStream {
             index,
@@ -677,6 +695,10 @@ fn parse_wanted(raw: &[u8]) -> Result<Vec<WantedTrack>, ()> {
         let Some(index) = index.as_ref().and_then(stream_index) else {
             continue;
         };
+        if wanted.len() >= MAX_EMBEDDED_TRACKS {
+            truncated = true;
+            break;
+        }
         let mut title = String::new();
         let mut language = String::new();
         if let Some(tags) = tags {
@@ -717,11 +739,8 @@ fn parse_wanted(raw: &[u8]) -> Result<Vec<WantedTrack>, ()> {
             forced: forced_disposition || forced_from_title,
             default: default_disposition,
         });
-        if wanted.len() >= MAX_EMBEDDED_TRACKS {
-            break;
-        }
     }
-    Ok(wanted)
+    Ok((wanted, truncated))
 }
 
 fn stream_index(value: &Value) -> Option<i64> {
@@ -1045,12 +1064,12 @@ fn warn_refused(rel: &str) {
     log::warn!("refused sidecar {}", escape_log(rel));
 }
 
-fn cap_stderr(text: &str) -> &str {
-    let mut end = text.len().min(STDERR_TAIL_BYTES);
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
+pub fn cap_stderr(text: &str) -> &str {
+    let mut start = text.len().saturating_sub(STDERR_TAIL_BYTES);
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
     }
-    text.get(..end).unwrap_or("")
+    text.get(start..).unwrap_or("")
 }
 
 fn escape_log(text: &str) -> String {
