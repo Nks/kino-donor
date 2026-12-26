@@ -60,5 +60,11 @@
 {"in":{"env_patterns":[],"is_dir":false,"path":"a/foo","setup":{"files":[{"data_b64":"Zm9vLwo=","path":".kinoignore"}]}},"out":false},
 {"in":{"env_patterns":["foo/"],"is_dir":false,"path":"a/foo","setup":{"files":[]}},"out":false},
 {"in":{"env_patterns":[],"is_dir":false,"path":"foo/bar","setup":{"files":[{"data_b64":"Zm9vL2Jhci8K","path":".kinoignore"}]}},"out":false},
-{"in":{"env_patterns":["foo/bar/"],"is_dir":false,"path":"foo/bar","setup":{"files":[]}},"out":false}
+{"in":{"env_patterns":["foo/bar/"],"is_dir":false,"path":"foo/bar","setup":{"files":[]}},"out":false},
+{"in":{"env_patterns":[],"is_dir":false,"path":"a/b/file","setup":{"files":[{"data_b64":"L2EqZmlsZQo=","path":".kinoignore"}]}},"out":true},
+{"in":{"env_patterns":["/a*file"],"is_dir":false,"path":"a/b/file","setup":{"files":[]}},"out":true},
+{"in":{"env_patterns":[],"is_dir":false,"path":"a/b/x.mkv","setup":{"files":[{"data_b64":"YS8qLm1rdgo=","path":".kinoignore"}]}},"out":true},
+{"in":{"env_patterns":["a/*.mkv"],"is_dir":false,"path":"a/b/x.mkv","setup":{"files":[]}},"out":true},
+{"in":{"env_patterns":[],"is_dir":false,"path":"a/b/file","setup":{"files":[{"data_b64":"YS8qLm1rdgo=","path":".kinoignore"}]}},"out":false},
+{"in":{"env_patterns":["a/*.mkv"],"is_dir":false,"path":"a/b/file","setup":{"files":[]}},"out":false}
 ]
