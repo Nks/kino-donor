@@ -129,6 +129,29 @@ fn assert_denied(output: &ChildOutput) {
     );
 }
 
+fn python_attempt(body: &str) -> String {
+    format!(
+        "try:\n{body}\nexcept PermissionError as error:\n    print(\"EPERM\" if error.errno == 1 else \"BLOCKED\")\nexcept Exception:\n    print(\"BLOCKED\")\n"
+    )
+}
+
+fn assert_epperm(output: &ChildOutput) {
+    assert!(
+        output.status_ok,
+        "expected caged run to complete: {output:?}"
+    );
+    let text = stdout_text(output);
+    assert!(text.contains("EPERM"), "expected EPERM, got: {text}");
+    assert!(
+        !text.contains("ALLOWED"),
+        "expected no ALLOWED, got: {text}"
+    );
+}
+
+fn path_literal(path: &Path) -> String {
+    format!("{:?}", path.display().to_string())
+}
+
 fn proc_cmdlines() -> Vec<Vec<String>> {
     let mut out = Vec::new();
     let Ok(entries) = std::fs::read_dir("/proc") else {
@@ -235,9 +258,9 @@ except Exception:
     print("BLOCKED")
 "#;
 
-const SETSID: &str = r#"import os
+const SETPGID: &str = r#"import os
 try:
-    os.setsid()
+    os.setpgid(0, 0)
     print("ALLOWED")
 except Exception:
     print("BLOCKED")
@@ -594,13 +617,13 @@ fn kill_parent_allowed_without_cage() {
 }
 
 #[test]
-fn setsid_denied_inside_cage() {
-    assert_denied(&run_python(SETSID, LandlockMode::Auto));
+fn setpgid_denied_inside_cage() {
+    assert_denied(&run_python(SETPGID, LandlockMode::Auto));
 }
 
 #[test]
-fn setsid_allowed_without_cage() {
-    assert_direct_allowed(SETSID);
+fn setpgid_allowed_without_cage() {
+    assert_direct_allowed(SETPGID);
 }
 
 #[test]
@@ -652,6 +675,378 @@ fn hide_from_children_blocks_parent_environ_for_children() {
     let output = run_python(READ_PARENT_ENVIRON, LandlockMode::Off);
     assert!(output.status_ok);
     assert_denied(&output);
+}
+
+fn generate_video(dir: &Path, name: &str, codec: &str) -> PathBuf {
+    let path = dir.join(name);
+    let output = std::process::Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=1:size=32x32:rate=1",
+            "-frames:v",
+            "1",
+            "-c:v",
+            codec,
+        ])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "ffmpeg generate {name}: {output:?}"
+    );
+    path
+}
+
+fn generate_subtitle(
+    dir: &Path,
+    input_name: &str,
+    content: &str,
+    output_name: &str,
+    codec: &str,
+) -> PathBuf {
+    let input = dir.join(input_name);
+    let output_path = dir.join(output_name);
+    std::fs::write(&input, content).unwrap();
+    let output = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-i"])
+        .arg(&input)
+        .args(["-c:s", codec])
+        .arg(&output_path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "ffmpeg subtitle generate {output_name}: {output:?}"
+    );
+    output_path
+}
+
+fn run_ffprobe(path: &Path) -> ChildOutput {
+    let input = File::open(path).unwrap();
+    run_mode(
+        Path::new("/usr/bin/ffprobe"),
+        &[
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            "fd",
+            "-fd",
+            "0",
+            "-i",
+            "fd:",
+            "-show_format",
+            "-show_streams",
+            "-of",
+            "json",
+        ],
+        input,
+        LandlockMode::Off,
+    )
+    .expect("ffprobe run")
+}
+
+fn run_ffmpeg(input_path: &Path, args: &[&str], output_path: &Path) -> ChildOutput {
+    let input = File::open(input_path).unwrap();
+    let mut owned_args = args.iter().map(OsString::from).collect::<Vec<_>>();
+    owned_args.push(output_path.as_os_str().to_owned());
+    let out_dir = output_path.parent().unwrap();
+    ensure_sandbox_exe();
+    run_with_landlock(
+        ChildSpec {
+            program: Path::new("/usr/bin/ffmpeg"),
+            args: owned_args,
+            input,
+            out_dir: Some(out_dir),
+            timeout: Duration::from_secs(20),
+            max_stdout: 65_536,
+            limits: Limits::default(),
+        },
+        LandlockMode::Off,
+    )
+    .expect("ffmpeg run")
+}
+
+#[test]
+fn chmod_is_refused_inside_cage() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("chmod");
+    std::fs::write(&path, b"x").unwrap();
+    let literal = path_literal(&path);
+    let direct = python_attempt(&format!(
+        "    import os\n    os.chmod({literal}, 0o644)\n    print(\"ALLOWED\")"
+    ));
+    assert_direct_allowed(&direct);
+    let caged = python_attempt(&format!(
+        "    import os\n    os.chmod({literal}, 0o600)\n    print(\"ALLOWED\")"
+    ));
+    assert_epperm(&run_python(&caged, LandlockMode::Off));
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o644
+    );
+}
+
+#[test]
+fn utime_is_refused_inside_cage() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("utime");
+    std::fs::write(&path, b"x").unwrap();
+    let literal = path_literal(&path);
+    let direct = python_attempt(&format!(
+        "    import os\n    os.utime({literal}, (1600000000, 1600000000))\n    print(\"ALLOWED\")"
+    ));
+    assert_direct_allowed(&direct);
+    let caged = python_attempt(&format!(
+        "    import os\n    os.utime({literal}, (1600000001, 1600000001))\n    print(\"ALLOWED\")"
+    ));
+    assert_epperm(&run_python(&caged, LandlockMode::Off));
+    use std::os::unix::fs::MetadataExt;
+    assert_eq!(std::fs::metadata(&path).unwrap().mtime(), 1_600_000_000);
+}
+
+#[test]
+fn setxattr_is_refused_inside_cage() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("setxattr");
+    std::fs::write(&path, b"x").unwrap();
+    let literal = path_literal(&path);
+    let direct = python_attempt(&format!(
+        "    import os\n    os.setxattr({literal}, \"user.kd_cage\", b\"before\")\n    print(\"ALLOWED\")"
+    ));
+    assert_direct_allowed(&direct);
+    let caged = python_attempt(&format!(
+        "    import os\n    os.setxattr({literal}, \"user.kd_cage\", b\"after\")\n    print(\"ALLOWED\")"
+    ));
+    assert_epperm(&run_python(&caged, LandlockMode::Off));
+    let verify = python_attempt(&format!(
+        "    import os\n    value = os.getxattr({literal}, \"user.kd_cage\")\n    print(\"ALLOWED\" if value == b\"before\" else \"BLOCKED\")"
+    ));
+    assert_direct_allowed(&verify);
+}
+
+#[test]
+fn rt_sigqueueinfo_to_parent_is_refused_inside_cage() {
+    let script = r#"import ctypes, os, signal
+libc = ctypes.CDLL(None, use_errno=True)
+libc.sigqueue.restype = ctypes.c_int
+result = libc.sigqueue(ctypes.c_int(os.getppid()), ctypes.c_int(signal.SIGWINCH), ctypes.c_void_p(0))
+if result == 0:
+    print("ALLOWED")
+elif result == -1 and ctypes.get_errno() == 1:
+    print("EPERM")
+else:
+    print("BLOCKED", result, ctypes.get_errno())
+"#;
+    assert_direct_allowed(script);
+    assert_epperm(&run_python(script, LandlockMode::Off));
+}
+
+#[test]
+fn fcntl_setown_is_refused_inside_cage() {
+    let script = python_attempt(
+        "    import fcntl, os\n    read_fd, write_fd = os.pipe()\n    fcntl.fcntl(read_fd, fcntl.F_SETOWN, os.getppid())\n    os.close(read_fd)\n    os.close(write_fd)\n    print(\"ALLOWED\")",
+    );
+    assert_direct_allowed(&script);
+    assert_epperm(&run_python(&script, LandlockMode::Off));
+}
+
+#[test]
+fn setpriority_on_parent_is_refused_inside_cage() {
+    let direct = python_attempt(
+        "    import os\n    parent = os.getppid()\n    current = os.getpriority(os.PRIO_PROCESS, parent)\n    os.setpriority(os.PRIO_PROCESS, parent, current)\n    print(\"ALLOWED\")",
+    );
+    assert_direct_allowed(&direct);
+    let caged = python_attempt(
+        "    import os\n    os.setpriority(os.PRIO_PROCESS, os.getppid(), 19)\n    print(\"ALLOWED\")",
+    );
+    assert_epperm(&run_python(&caged, LandlockMode::Off));
+}
+
+#[test]
+fn prlimit_on_parent_is_refused_inside_cage() {
+    let script = python_attempt(
+        "    import os, resource\n    resource.prlimit(os.getppid(), resource.RLIMIT_NOFILE)\n    print(\"ALLOWED\")",
+    );
+    assert_direct_allowed(&script);
+    assert_epperm(&run_python(&script, LandlockMode::Off));
+}
+
+#[test]
+fn prlimit_on_self_works_inside_cage() {
+    let script = python_attempt(
+        "    import os, resource\n    resource.prlimit(0, resource.RLIMIT_NOFILE)\n    resource.prlimit(os.getpid(), resource.RLIMIT_NOFILE)\n    print(\"ALLOWED\")",
+    );
+    assert_direct_allowed(&script);
+    let output = run_python(&script, LandlockMode::Off);
+    assert!(output.status_ok, "expected caged run: {output:?}");
+    let text = stdout_text(&output);
+    assert!(text.contains("ALLOWED"), "expected ALLOWED, got: {text}");
+    assert!(!text.contains("EPERM"), "unexpected EPERM: {text}");
+    assert!(!text.contains("BLOCKED"), "unexpected BLOCKED: {text}");
+}
+
+#[test]
+fn threads_work_inside_cage() {
+    let script = python_attempt(
+        "    import threading\n    result = []\n    def worker():\n        result.append(1)\n    thread = threading.Thread(target=worker)\n    thread.start()\n    thread.join()\n    print(\"ALLOWED\" if result == [1] else \"BLOCKED\")",
+    );
+    assert_direct_allowed(&script);
+    let output = run_python(&script, LandlockMode::Off);
+    assert!(output.status_ok, "expected caged run: {output:?}");
+    let text = stdout_text(&output);
+    assert!(text.contains("ALLOWED"), "expected ALLOWED, got: {text}");
+    assert!(!text.contains("BLOCKED"), "unexpected BLOCKED: {text}");
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn x32_syscall_is_refused_inside_cage() {
+    let number = 0x4000_0000_i64 + libc::SYS_getpid;
+    let script = format!(
+        r#"import ctypes
+libc = ctypes.CDLL(None, use_errno=True)
+libc.syscall.restype = ctypes.c_long
+result = libc.syscall(ctypes.c_long({number}))
+error = ctypes.get_errno()
+if result >= 0:
+    print("ALLOWED")
+elif error == 1:
+    print("EPERM")
+elif error == 38:
+    print("ENOSYS")
+else:
+    print("BLOCKED")
+"#,
+        number = number
+    );
+    let direct = run_direct(&script);
+    assert!(direct.status.success(), "direct run failed: {direct:?}");
+    let text = String::from_utf8_lossy(&direct.stdout);
+    assert!(
+        text.contains("ALLOWED") || text.contains("ENOSYS"),
+        "unexpected direct result: {text}"
+    );
+    assert!(!text.contains("EPERM"), "direct EPERM: {text}");
+    assert_epperm(&run_python(&script, LandlockMode::Off));
+}
+
+#[test]
+fn ffprobe_reads_supported_formats_inside_cage() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, codec) in [
+        ("sample.mkv", "mpeg4"),
+        ("sample.mp4", "mpeg4"),
+        ("sample.avi", "mpeg4"),
+        ("sample.ts", "mpeg2video"),
+    ] {
+        let path = generate_video(dir.path(), name, codec);
+        let output = run_ffprobe(&path);
+        assert!(output.status_ok, "ffprobe {name}: {output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("\"streams\""),
+            "ffprobe {name} returned no streams"
+        );
+    }
+    let broken = dir.path().join("broken.bin");
+    std::fs::write(&broken, b"not a media file").unwrap();
+    let output = run_ffprobe(&broken);
+    assert!(!output.status_ok, "broken input unexpectedly probed");
+    assert!(
+        output.stderr_tail.contains("Invalid data"),
+        "unexpected broken-input error: {output:?}"
+    );
+}
+
+#[test]
+fn ffmpeg_writes_subtitle_formats_inside_cage() {
+    let dir = tempfile::tempdir().unwrap();
+    let srt = "1\n00:00:00,000 --> 00:00:01,000\nKD-CAGE\n";
+    let ass = "[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,KD-CAGE\n";
+    let webvtt = "WEBVTT\n\n00:00.000 --> 00:01.000\nKD-CAGE\n";
+    let cases = [
+        (
+            generate_subtitle(dir.path(), "in-srt.srt", srt, "srt.mkv", "copy"),
+            "srt",
+            "srt",
+        ),
+        (
+            generate_subtitle(dir.path(), "in-ass.ass", ass, "ass.mkv", "copy"),
+            "copy",
+            "ass",
+        ),
+        (
+            generate_subtitle(dir.path(), "in-vtt.vtt", webvtt, "vtt.mkv", "copy"),
+            "copy",
+            "vtt",
+        ),
+        (
+            generate_subtitle(dir.path(), "in-mp4.srt", srt, "mp4.mp4", "mov_text"),
+            "srt",
+            "srt",
+        ),
+    ];
+    for (index, (input, codec, extension)) in cases.into_iter().enumerate() {
+        let output_path = dir.path().join(format!("out-{index}.{extension}"));
+        let output = run_ffmpeg(
+            &input,
+            &[
+                "-y",
+                "-nostdin",
+                "-hide_banner",
+                "-v",
+                "error",
+                "-protocol_whitelist",
+                "fd,file",
+                "-fd",
+                "0",
+                "-i",
+                "fd:",
+                "-map",
+                "0:s:0",
+                "-c:s",
+                codec,
+            ],
+            &output_path,
+        );
+        assert!(output.status_ok, "ffmpeg {input:?}: {output:?}");
+        assert!(std::fs::metadata(&output_path).unwrap().len() > 0);
+    }
+    let broken = dir.path().join("broken.bin");
+    std::fs::write(&broken, b"not a media file").unwrap();
+    let output_path = dir.path().join("broken.srt");
+    let output = run_ffmpeg(
+        &broken,
+        &[
+            "-y",
+            "-nostdin",
+            "-hide_banner",
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            "fd,file",
+            "-fd",
+            "0",
+            "-i",
+            "fd:",
+            "-map",
+            "0:s:0",
+            "-c:s",
+            "srt",
+        ],
+        &output_path,
+    );
+    assert!(!output.status_ok, "broken input unexpectedly converted");
+    assert!(
+        output.stderr_tail.contains("Invalid data"),
+        "unexpected broken-input error: {output:?}"
+    );
 }
 
 #[test]

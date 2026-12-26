@@ -12,6 +12,7 @@ const BASE64_RAW_CHUNK_BYTES: usize = BASE64_CHUNK_BYTES / 4 * 3;
 pub mod probe;
 pub mod sandbox;
 pub mod subs;
+pub mod syscalls;
 
 impl SubsReply {
     pub fn write_json(&self, out: &mut impl Write) -> io::Result<()> {
