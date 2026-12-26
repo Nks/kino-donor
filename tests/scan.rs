@@ -1679,12 +1679,36 @@ fn rule_added_while_probing_hides_its_films_before_the_list_is_written() {
     }
 }
 
+#[test]
+fn rule_added_while_the_disk_vanishes_hides_only_its_own_films() {
+    let (_temp, movies, tv, state_path) = fixture();
+    write_sparse(&movies.join("disk/Old/x.mkv"), BIG);
+    write_sparse(&movies.join("disk/a.mkv"), BIG);
+    write_sparse(&tv.join("old.mkv"), BIG);
+    let (scanner, counters, _stop) = build_scanner(&movies, &tv, &state_path, ProbeMode::Slow, "");
+    assert!(scanner.scan_once().published);
+    write_sparse(&tv.join("new.mkv"), BIG);
+    let probes = counters.probe_calls.load(Ordering::SeqCst);
+    let handle = std::thread::spawn(move || scanner.scan_once());
+    assert!(wait_until(
+        || counters.probe_calls.load(Ordering::SeqCst) > probes
+    ));
+    write_text(&movies.join(".kinoignore"), "Old\n");
+    std::fs::remove_dir_all(movies.join("disk")).unwrap();
+    assert!(handle.join().unwrap().published);
+    assert_eq!(
+        published_paths(&state_path),
+        vec!["disk/a.mkv", "new.mkv", "old.mkv"]
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn unreadable_library_and_a_changing_one_take_a_single_pass() {
     for (locked, before_the_pass) in [("", true), ("Films", true), ("", false), ("Films", false)] {
         let (_temp, movies, tv, state_path) = fixture();
-        write_sparse(&movies.join("Films/a.mkv"), BIG);
+        write_sparse(&movies.join("Films/2020/a.mkv"), BIG);
+        write_sparse(&movies.join("Films/b.mkv"), BIG);
         write_sparse(&tv.join("old.mkv"), BIG);
         let (scanner, counters, _stop) =
             build_scanner(&movies, &tv, &state_path, ProbeMode::Slow, "");
@@ -1704,11 +1728,11 @@ fn unreadable_library_and_a_changing_one_take_a_single_pass() {
         let summary = handle.join().unwrap();
         set_mode(&locked, 0o700);
         assert!(summary.completed && summary.published);
-        assert_eq!(summary.preserved, usize::from(before_the_pass));
+        assert_eq!(summary.preserved, 2 * usize::from(before_the_pass));
         assert_eq!(counters.begin_calls.load(Ordering::SeqCst), 2);
         assert_eq!(
             published_paths(&state_path),
-            vec!["Films/a.mkv", "new.mkv", "old.mkv"]
+            vec!["Films/2020/a.mkv", "Films/b.mkv", "new.mkv", "old.mkv"]
         );
     }
 }
