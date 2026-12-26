@@ -133,15 +133,27 @@ pub fn escape_text(value: &str) -> String {
             '\n' => output.push_str("\\n"),
             '\r' => output.push_str("\\r"),
             '\t' => output.push_str("\\t"),
-            '\u{2028}' => output.push_str("\\u2028"),
-            '\u{2029}' => output.push_str("\\u2029"),
-            ch if ch.is_control() => {
+            ch if is_invisible(ch) => {
                 output.push_str(&format!("\\u{:04x}", ch as u32));
             }
             _ => output.push(ch),
         }
     }
     output
+}
+
+fn is_invisible(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{ad}'
+                | '\u{61c}'
+                | '\u{180e}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{feff}'
+        )
 }
 
 fn json_string(value: &str) -> String {
@@ -156,9 +168,7 @@ fn json_string(value: &str) -> String {
             '\t' => output.push_str("\\t"),
             '\u{08}' => output.push_str("\\b"),
             '\u{0c}' => output.push_str("\\f"),
-            '\u{2028}' => output.push_str("\\u2028"),
-            '\u{2029}' => output.push_str("\\u2029"),
-            ch if ch.is_control() => {
+            ch if is_invisible(ch) => {
                 output.push_str(&format!("\\u{:04x}", ch as u32));
             }
             _ => output.push(ch),
@@ -225,7 +235,7 @@ mod tests {
     #[test]
     fn text_escapes_control_characters() {
         let line = format_record(
-            "bad\n\r\t\u{0001}\u{2028}",
+            "bad\n\r\t\u{0001}\u{2028}\u{202e}\u{2066}\u{200b}\u{feff}",
             "INFO",
             "kino_donor::test",
             LogFormat::Text,
@@ -233,7 +243,7 @@ mod tests {
         );
         assert_eq!(
             line,
-            "2024-02-29T00:00:00Z [donor] INFO bad\\n\\r\\t\\u0001\\u2028"
+            "2024-02-29T00:00:00Z [donor] INFO bad\\n\\r\\t\\u0001\\u2028\\u202e\\u2066\\u200b\\ufeff"
         );
     }
 

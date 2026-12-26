@@ -8,12 +8,15 @@
 )]
 
 use std::fs;
+use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use kino_donor::config::Config;
+use kino_donor::usage::{PauseReason, Usage};
 use serde_json::Value;
 use tempfile::TempDir;
 
@@ -96,12 +99,12 @@ impl Fixture {
         panic!("the agent neither started nor stopped");
     }
 
-    fn write_status(&self, written_at: u64, blocked: Option<&str>) {
+    fn write_status(&self, written_at: u64, blocked: &[&str]) {
         let status = serde_json::json!({
             "written_at": written_at,
             "started_at": written_at,
             "active_since": written_at,
-            "last_heartbeat_ok": written_at,
+            "last_heartbeat_ok": unix_now(),
             "interval_sec": 60,
             "blocked": blocked,
             "active_streams": 2,
@@ -350,8 +353,8 @@ fn every_command_reads_active_hours_as_run_does() {
     let checked = fixture.output(&["check-config"], &extra);
     assert_eq!(checked.status.code(), Some(0), "{checked:?}");
     let _agent = fixture.run(&extra).unwrap();
-    assert_eq!(fixture.state_line("resume", &extra), "state: serving");
-    assert_eq!(fixture.state_line("stats", &extra), "state: serving");
+    assert_eq!(fixture.state_line("resume", &extra), "state: starting");
+    assert_eq!(fixture.state_line("stats", &extra), "state: starting");
 }
 
 #[test]
@@ -370,41 +373,151 @@ fn pause_and_resume_can_be_repeated_and_say_that_no_agent_runs() {
 }
 
 #[test]
-fn resume_names_what_still_blocks() {
+fn resume_names_everything_that_still_blocks() {
     let fixture = Fixture::new();
     fs::write(fixture.state.join("usage.json"), used_today(2_000_000_000)).unwrap();
     let closed = closed_hours();
-    for (extra, agent_reason, expected) in [
-        (vec![], None, "state: serving"),
+    for (extra, agent_reasons, expected) in [
+        (vec![], &[][..], "state: serving"),
         (
             vec![("DAILY_LIMIT_GB", "2")],
-            None,
+            &[],
             "state: offline, reason: daily_quota",
         ),
         (
             vec![("MONTHLY_LIMIT_GB", "2")],
-            None,
+            &[],
             "state: offline, reason: monthly_quota",
         ),
-        (vec![("DAILY_LIMIT_GB", "2.1")], None, "state: serving"),
+        (vec![("DAILY_LIMIT_GB", "2.1")], &[], "state: serving"),
         (
             vec![("ACTIVE_HOURS", closed.as_str())],
-            None,
+            &[],
             "state: offline, reason: outside_hours",
         ),
         (
             vec![("DAILY_LIMIT_GB", "3")],
-            Some("state_unwritable"),
+            &["state_unwritable"],
             "state: offline, reason: state_unwritable",
         ),
-        (vec![], Some("owner"), "state: serving"),
+        (
+            vec![("MONTHLY_LIMIT_GB", "2")],
+            &["state_unwritable", "daily_quota"],
+            "state: offline, reasons: state_unwritable, daily_quota, monthly_quota",
+        ),
     ] {
-        fixture.write_status(unix_now(), agent_reason);
-        assert_eq!(
-            fixture.state_line("pause", &extra),
-            "state: offline, reason: owner"
-        );
+        fixture.write_status(unix_now() + 5, agent_reasons);
+        let paused = fixture.state_line("pause", &extra);
+        assert!(paused.starts_with("state: offline, reason"), "{paused}");
+        assert!(paused.contains(": owner"), "{paused}");
         assert_eq!(fixture.state_line("resume", &extra), expected);
+    }
+}
+
+#[test]
+fn resume_waits_for_the_agent_and_never_guesses() {
+    let fixture = Fixture::new();
+    for (written_at, reasons, expected) in [
+        (
+            unix_now(),
+            &["owner", "state_unwritable"][..],
+            "state: not_confirmed, reason: state_unwritable",
+        ),
+        (unix_now() - 60, &[], "state: not_confirmed"),
+    ] {
+        fixture.write_status(written_at, reasons);
+        fs::write(fixture.state.join("paused"), "").unwrap();
+        let output = fixture.output(&["resume"], &[]);
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let stdout = text(&output.stdout);
+        assert_eq!(stdout.lines().next().unwrap(), expected);
+        assert!(stdout.contains("the agent has not confirmed"), "{stdout}");
+    }
+
+    fixture.write_status(unix_now(), &["owner"]);
+    fs::write(fixture.state.join("paused"), "").unwrap();
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            while fixture.state.join("paused").exists() {
+                thread::sleep(Duration::from_millis(10));
+            }
+            thread::sleep(Duration::from_millis(1_000));
+            fixture.write_status(unix_now(), &["daily_quota"]);
+        });
+        assert_eq!(
+            fixture.state_line("resume", &[]),
+            "state: offline, reason: daily_quota"
+        );
+    });
+}
+
+#[test]
+fn a_paused_agent_reports_the_quota_behind_the_pause() {
+    let fixture = Fixture::new();
+    fs::write(fixture.state.join("usage.json"), used_today(2_000_000_000)).unwrap();
+    fs::write(fixture.state.join("paused"), "").unwrap();
+    let limit = [("DAILY_LIMIT_GB", "2")];
+    let _agent = fixture.run(&limit).unwrap();
+    let status = fs::read(fixture.tmp.join("status.json")).unwrap();
+    let status: Value = serde_json::from_slice(&status).unwrap();
+    assert_eq!(
+        status["blocked"],
+        serde_json::json!(["owner", "daily_quota"])
+    );
+    assert_eq!(
+        fixture.stats(&limit)["reasons"],
+        serde_json::json!(["owner", "daily_quota"])
+    );
+    assert_eq!(
+        fixture.state_line("resume", &limit),
+        "state: offline, reason: daily_quota"
+    );
+}
+
+#[test]
+fn an_unwritable_state_folder_is_reported_next_to_the_pause() {
+    let fixture = Fixture::new();
+    let state = fixture.state.clone().into_os_string();
+    let (config, _) = Config::from_lookup(&|name| match name {
+        "DONOR_TOKEN" => Some("state-token".into()),
+        "STATE_DIR" => Some(state.clone()),
+        "DAILY_LIMIT_GB" => Some("1".into()),
+        _ => None,
+    })
+    .unwrap();
+    let usage = Usage::open(&config).unwrap();
+    fs::write(fixture.state.join("paused"), "").unwrap();
+    set_mode(&fixture.state, 0o500);
+    let flushed = usage.flush();
+    set_mode(&fixture.state, 0o700);
+    assert!(flushed.is_err());
+    assert_eq!(
+        usage.reasons(),
+        [PauseReason::Owner, PauseReason::StateUnwritable]
+    );
+}
+
+#[test]
+fn stats_say_for_how_long_the_hub_has_not_heard_the_agent() {
+    let fixture = Fixture::new();
+    for (last_heartbeat_ok, least) in [(Some(unix_now() - 400), 400), (None, 1_000)] {
+        fixture.write_status(unix_now(), &[]);
+        let path = fixture.tmp.join("status.json");
+        let mut status: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        status["active_since"] = (unix_now() - 1_000).into();
+        status["last_heartbeat_ok"] = last_heartbeat_ok.into();
+        fs::write(&path, status.to_string()).unwrap();
+        let line = fixture.state_line("stats", &[]);
+        let seconds = line
+            .strip_prefix("state: not_connected, for ")
+            .and_then(|rest| rest.strip_suffix(" s"))
+            .unwrap_or_else(|| panic!("{line}"))
+            .parse::<u64>()
+            .unwrap();
+        assert!((least..least + 30).contains(&seconds), "{line}");
+        let stats = fixture.stats(&[]);
+        assert_eq!(stats["state"], "not_connected");
+        assert!(stats["reason"].is_null());
     }
 }
 
@@ -434,7 +547,7 @@ fn stats_without_an_agent_show_the_counters_only() {
     fs::write(fixture.state.join("usage.json"), used_today(123)).unwrap();
     for stale in [false, true] {
         if stale {
-            fixture.write_status(unix_now() - 121, None);
+            fixture.write_status(unix_now() - 121, &[]);
         }
         let stats = fixture.stats(&[("DAILY_LIMIT_GB", "1.5")]);
         assert_eq!(
@@ -442,6 +555,7 @@ fn stats_without_an_agent_show_the_counters_only() {
             serde_json::json!({
                 "state": "not_running",
                 "reason": null,
+                "reasons": [],
                 "usage": {
                     "day_bytes": 123,
                     "day_limit_bytes": 1_500_000_000u64,
@@ -457,7 +571,7 @@ fn stats_without_an_agent_show_the_counters_only() {
 fn stats_show_the_status_file_as_text_and_json() {
     let fixture = Fixture::new();
     fs::write(fixture.state.join("usage.json"), used_today(1_250_000_000)).unwrap();
-    fixture.write_status(unix_now(), None);
+    fixture.write_status(unix_now(), &[]);
     let limit = [("DAILY_LIMIT_GB", "50")];
     let output = text(&fixture.output(&["stats"], &limit).stdout);
     let (fixed, heartbeat) = output.split_once("last heartbeat: ").unwrap();
@@ -494,7 +608,7 @@ fn commands_follow_a_running_agent() {
     let fixture = Fixture::new();
     let agent = fixture.run(&[]).unwrap();
     let stats = fixture.stats(&[]);
-    assert_eq!(stats["state"], "serving");
+    assert_eq!(stats["state"], "starting");
     assert!(stats["reason"].is_null());
     assert!(stats["observed_mbps"].is_number());
     assert_eq!(
@@ -510,7 +624,7 @@ fn commands_follow_a_running_agent() {
         );
         thread::sleep(Duration::from_millis(20));
     }
-    assert_eq!(fixture.state_line("resume", &[]), "state: serving");
+    assert_eq!(fixture.state_line("resume", &[]), "state: starting");
     agent.stop();
     assert_eq!(fixture.state_line("stats", &[]), "state: not_running");
 }
@@ -542,5 +656,85 @@ fn scan_survives_a_closed_pipe_and_reports_a_missing_folder() {
     assert!(
         stdout.contains("total\texclude\t2000\tnot a video file\n"),
         "{stdout}"
+    );
+}
+
+#[test]
+fn an_agent_removes_only_its_own_status_file() {
+    let fixture = Fixture::new();
+    let agent = fixture.run(&[]).unwrap();
+    fixture.write_status(unix_now() + 60, &[]);
+    agent.stop();
+    assert!(fixture.tmp.join("status.json").exists());
+}
+
+#[test]
+fn output_that_cannot_be_written_ends_with_exit_one() {
+    let fixture = Fixture::new();
+    for args in [
+        &["scan"][..],
+        &["stats"],
+        &["stats", "--json"],
+        &["pause"],
+        &["resume"],
+        &["check-config"],
+    ] {
+        let full = fs::File::options().write(true).open("/dev/full").unwrap();
+        let output = fixture
+            .command(args, &[("DONOR_TOKEN", "check-token")])
+            .stdout(full)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+        assert!(
+            text(&output.stderr).contains("cannot write the output"),
+            "{args:?}: {output:?}"
+        );
+    }
+}
+
+#[test]
+fn scan_shows_invisible_characters_in_names() {
+    let fixture = Fixture::new();
+    fs::write(fixture.movies.join("a\u{202e}b\u{2069}c\u{200b}.txt"), "").unwrap();
+    let stdout = text(&fixture.output(&["scan"], &[]).stdout);
+    assert!(
+        stdout.contains("exclude\tmovies\tnot a video file\ta\\u202eb\\u2069c\\u200b.txt\n"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn scan_prints_while_it_walks() {
+    let fixture = Fixture::new();
+    let long = "x".repeat(200);
+    for index in 0..2_000 {
+        fs::write(fixture.movies.join(format!("{index}{long}.txt")), "").unwrap();
+    }
+    fs::File::create(fixture.movies.join("film.mkv"))
+        .unwrap()
+        .set_len(1_048_576)
+        .unwrap();
+    let mut child = fixture
+        .command(&["scan"], &[])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let mut printed = vec![0];
+    stdout.read_exact(&mut printed).unwrap();
+    fs::write(fixture.temp.path().join("tv/late.txt"), "").unwrap();
+    stdout.read_to_end(&mut printed).unwrap();
+    assert!(child.wait().unwrap().success());
+    let printed = text(&printed);
+    let last = printed.lines().skip(2_000).collect::<Vec<_>>();
+    assert_eq!(
+        last,
+        [
+            "publish\tmovies\t1048576\tfilm.mkv",
+            "exclude\ttv\tnot a video file\tlate.txt",
+            "total\tpublish\t1\t1048576 bytes",
+            "total\texclude\t2001\tnot a video file",
+        ]
     );
 }

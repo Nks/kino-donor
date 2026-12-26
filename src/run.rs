@@ -74,7 +74,11 @@ pub fn run() -> ExitCode {
         }
     };
     let client = Arc::new(HubClient::new(app.cfg.as_ref(), &tls));
-    let _status_file = StatusFile(&app.cfg.tmpdir);
+    let started_at = unix_now();
+    let _status_file = StatusFile {
+        dir: &app.cfg.tmpdir,
+        started_at,
+    };
     subs::sweep_leftovers(&app.cfg.tmpdir);
     if install_signal_handlers(&app.stop).is_err() {
         app.stop.request();
@@ -148,7 +152,7 @@ pub fn run() -> ExitCode {
         wake: Arc::clone(&wake_signal),
         tmpdir: app.cfg.tmpdir.clone(),
         settings: heartbeat_settings(app.cfg.as_ref()),
-        started_at: unix_now(),
+        started_at,
     };
     let beat_shared = heartbeat_shared.clone();
     let beat_handlers = HeartbeatHandlers::new(&beat_shared);
@@ -397,7 +401,7 @@ impl HeartbeatHandlers {
         let app = Arc::clone(&shared.app);
         let usage_blocked: Arc<BlockedHandler> = Arc::new(move || {
             app.usage.tick();
-            app.usage.blocked()
+            app.usage.reasons()
         });
         let app = Arc::clone(&shared.app);
         let usage_tick: Arc<TickHandler> = Arc::new(move || app.usage.tick());
@@ -606,11 +610,16 @@ impl ActiveTunnels {
     }
 }
 
-struct StatusFile<'a>(&'a Path);
+struct StatusFile<'a> {
+    dir: &'a Path,
+    started_at: u64,
+}
 
 impl Drop for StatusFile<'_> {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(self.0.join(health::STATUS_FILE));
+        if health::read(self.dir).is_ok_and(|status| status.started_at == self.started_at) {
+            let _ = std::fs::remove_file(self.dir.join(health::STATUS_FILE));
+        }
     }
 }
 
