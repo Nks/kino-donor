@@ -1300,6 +1300,99 @@ fn log_shows_the_scan_and_the_published_list_without_names() {
 }
 
 #[test]
+fn restart_never_sends_names_hidden_by_a_new_kinoignore() {
+    for (ignore, contents) in [("tv/.kinoignore", "*\n"), ("tv/Show/.kinoignore", "")] {
+        let cert = make_cert();
+        let dirs = AgentDirs::new();
+        std::fs::create_dir(dirs.tv.join("Show")).unwrap();
+        std::fs::write(dirs.tv.join("Show/secret.mkv"), vec![b'z'; FILE_SIZE]).unwrap();
+        save_first_catalog(&dirs, &cert);
+        let saved = std::fs::read_to_string(dirs.state.join("publish.v1.json")).unwrap();
+        assert!(saved.contains("secret.mkv"));
+
+        std::fs::write(dirs.tv.parent().unwrap().join(ignore), contents).unwrap();
+        let hub = AgentHub::start(&cert);
+        let mut agent = spawn_agent(&dirs, &hub, &cert, &[]);
+        let sent = wait_until(
+            || {
+                hub.heartbeats()
+                    .iter()
+                    .any(|(_, body)| item_paths(body).is_some())
+            },
+            Duration::from_secs(15),
+        );
+        let (status, _, _) = stop_agent(&mut agent);
+        assert!(status.success(), "agent exit status was {status}");
+        assert!(sent, "the other films were not sent");
+        for (_, body) in hub.heartbeats() {
+            assert!(!body.to_string().contains("secret.mkv"), "{ignore}");
+        }
+    }
+}
+
+#[test]
+fn start_without_media_folders_sends_nothing_and_stays_scanning() {
+    for with_saved_state in [false, true] {
+        let cert = make_cert();
+        let dirs = AgentDirs::new();
+        if with_saved_state {
+            save_first_catalog(&dirs, &cert);
+        }
+        std::fs::remove_dir_all(&dirs.movies).unwrap();
+        std::fs::remove_dir_all(&dirs.tv).unwrap();
+        let hub = AgentHub::start(&cert);
+        let mut agent = spawn_agent(&dirs, &hub, &cert, &[("LOG_LEVEL", "warn")]);
+        let beats = wait_until(|| hub.heartbeats().len() >= 2, Duration::from_secs(20));
+        let (status, stdout, stderr) = stop_agent(&mut agent);
+        assert!(status.success(), "agent exit status was {status}");
+        assert!(beats, "the agent sent no second heartbeat");
+        for (_, body) in hub.heartbeats() {
+            assert!(is_scanning(&body), "saved state: {with_saved_state}");
+            assert!(item_paths(&body).is_none());
+        }
+        assert!(format!("{stdout}{stderr}").contains("no media root is mounted yet"));
+    }
+}
+
+#[test]
+fn unwritable_state_holds_the_old_list_back_and_names_the_cause() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let cert = make_cert();
+    let dirs = AgentDirs::new();
+    save_first_catalog(&dirs, &cert);
+    std::fs::write(dirs.movies.join("slow.mkv"), vec![b'y'; FILE_SIZE]).unwrap();
+    let probe = GatedProbe::new(&dirs);
+    let hub = AgentHub::start(&cert);
+    let mut agent = spawn_agent(
+        &dirs,
+        &hub,
+        &cert,
+        &[
+            ("FFPROBE_PATH", probe.script.to_str().unwrap()),
+            ("PROBE_TIMEOUT_SEC", "60"),
+            ("LOG_LEVEL", "warn"),
+        ],
+    );
+    assert!(probe.wait_started(1), "first scan did not start");
+    std::fs::set_permissions(&dirs.state, std::fs::Permissions::from_mode(0o500)).unwrap();
+    probe.release(1);
+    let beats = wait_until(|| hub.heartbeats().len() >= 2, Duration::from_secs(20));
+    std::fs::set_permissions(&dirs.state, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let (_, stdout, stderr) = stop_agent(&mut agent);
+    assert!(beats, "the agent sent no second heartbeat");
+    for (_, body) in hub.heartbeats() {
+        assert!(is_scanning(&body));
+        assert!(item_paths(&body).is_none());
+    }
+    let log = format!("{stdout}{stderr}");
+    let causes = log
+        .lines()
+        .filter(|line| line.contains("cannot save the") && line.contains("Permission denied"));
+    assert_eq!(causes.count(), 1, "{log}");
+}
+
+#[test]
 fn failing_hub_gets_one_early_heartbeat_per_scan() {
     let cert = make_cert();
     let dirs = AgentDirs::new();

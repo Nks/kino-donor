@@ -14,7 +14,7 @@ use crate::catalog::ignore::{KinoIgnore, Rule, is_excluded, parse_env, parse_kin
 use crate::catalog::index::{Entry, Index, SharedIndex};
 use crate::catalog::state::{CatalogWriter, Journal, JournalMap, Record, StateDir};
 use crate::config::Config;
-use crate::fsroot::{MediaRoot, Roots};
+use crate::fsroot::{FsError, MediaRoot, Roots};
 use crate::shutdown::Stop;
 use crate::types::{Kind, ProbeOutcome, ProviderIds};
 
@@ -152,14 +152,14 @@ struct Pass {
 
 enum Checked {
     Aborted,
-    Unopened,
+    Unopened(String),
     Record(Record),
 }
 
 struct CatalogPlan<'a> {
     state: &'a StateDir,
     unwritten: Vec<u64>,
-    writer: Option<CatalogWriter>,
+    writer: std::io::Result<CatalogWriter>,
     changed: bool,
     items: usize,
 }
@@ -169,7 +169,7 @@ impl<'a> CatalogPlan<'a> {
         Self {
             state,
             unwritten: Vec::new(),
-            writer: None,
+            writer: Err(std::io::Error::other("nothing written")),
             changed: false,
             items: 0,
         }
@@ -195,7 +195,7 @@ impl<'a> CatalogPlan<'a> {
             return;
         }
         self.changed = true;
-        self.writer = self.state.writer().ok();
+        self.writer = self.state.writer();
         for offset in std::mem::take(&mut self.unwritten) {
             self.copy(offset);
         }
@@ -209,10 +209,10 @@ impl<'a> CatalogPlan<'a> {
     }
 
     fn write(&mut self, record: &Record) {
-        if let Some(writer) = self.writer.as_mut()
-            && writer.push(record).is_err()
+        if let Ok(writer) = self.writer.as_mut()
+            && let Err(error) = writer.push(record)
         {
-            self.writer = None;
+            self.writer = Err(error);
         }
     }
 
@@ -221,10 +221,7 @@ impl<'a> CatalogPlan<'a> {
             return Ok(None);
         }
         self.start_writing();
-        let writer = self
-            .writer
-            .ok_or_else(|| std::io::Error::other("catalog writer failed"))?;
-        let (index, _) = writer.finish()?;
+        let (index, _) = self.writer?.finish()?;
         Ok(Some(index))
     }
 }
@@ -465,31 +462,38 @@ impl Scanner {
                 let entry = previous_index.get(kind, &file.rel);
                 let old = entry.and_then(|entry| self.previous_record(entry));
                 let key = (kind, file.rel, file.size, file.mtime_ns);
-                let record = match old.as_ref() {
+                let checked = match old.as_ref() {
                     Some(old)
                         if old.size == file.size
                             && old.mtime_ns == file.mtime_ns
                             && !pass.journal_map.contains_key(&key) =>
                     {
-                        pass.summary.reused += 1;
-                        let record = Record {
-                            ids: (self.ctx.provider_ids)(root, &key.1, file.size),
-                            ..old.clone()
-                        };
-                        self.carry_failed(&mut pass.failed, &record);
-                        record
+                        if let Err(FsError::NotFound | FsError::NotAllowed) = root.open_file(&key.1)
+                        {
+                            Checked::Unopened(key.1)
+                        } else {
+                            pass.summary.reused += 1;
+                            let record = Record {
+                                ids: (self.ctx.provider_ids)(root, &key.1, file.size),
+                                ..old.clone()
+                            };
+                            self.carry_failed(&mut pass.failed, &record);
+                            Checked::Record(record)
+                        }
                     }
-                    _ => match self.check_file(&mut pass, root, kind, key.1, old.as_ref()) {
-                        Checked::Aborted => {
-                            pass.summary.aborted = true;
-                            return pass.summary;
-                        }
-                        Checked::Unopened => {
-                            pass.summary.scan_errors += 1;
-                            continue;
-                        }
-                        Checked::Record(record) => record,
-                    },
+                    _ => self.check_file(&mut pass, root, kind, key.1, old.as_ref()),
+                };
+                let record = match checked {
+                    Checked::Aborted => {
+                        pass.summary.aborted = true;
+                        return pass.summary;
+                    }
+                    Checked::Unopened(rel) => {
+                        pass.summary.scan_errors += 1;
+                        dirs.insert(encode_dir_key(kind, &rel), UNREADABLE_MTIME);
+                        continue;
+                    }
+                    Checked::Record(record) => record,
                 };
                 if record.ids != ProviderIds::default() {
                     pass.summary.ids_matched += 1;
@@ -512,7 +516,8 @@ impl Scanner {
         }
         pass.summary.changed_meanwhile = !completed && self.dirs_changed(&dirs);
         let unsaved = lock(&self.state).saved_dirs != dirs;
-        if unsaved && self.ctx.state.save_dirs(&dirs).is_err() {
+        if unsaved && let Err(error) = self.ctx.state.save_dirs(&dirs) {
+            warn!("cannot save the scanned folders: {error}");
             pass.summary.scan_errors += 1;
             self.write_failed.store(true, Ordering::Release);
             return pass.summary;
@@ -586,7 +591,7 @@ impl Scanner {
                     pass.summary.aborted = true;
                     return pass.summary;
                 }
-                Checked::Unopened => {
+                Checked::Unopened(_) => {
                     pass.summary.preserved += 1;
                     note_attempt(&mut pass.failed, key);
                     plan.keep(entry.offset);
@@ -652,7 +657,7 @@ impl Scanner {
         old: Option<&Record>,
     ) -> Checked {
         let Ok(opened) = root.open_file(&rel) else {
-            return Checked::Unopened;
+            return Checked::Unopened(rel);
         };
         let key = (kind, rel, opened.size, opened.mtime_ns);
         let journaled = pass.journal_map.get(&key).cloned();
@@ -1115,7 +1120,12 @@ fn handle_symlink(
 ) {
     let Some(resolved_rel) = canonical_relative(root, child_path) else {
         state.counts.symlink_skipped += 1;
-        state.exclude(child_path, "link is broken, absolute or leaves the library");
+        if target_unreadable(root, child_path) {
+            state.counts.scan_errors += 1;
+            state.exclude(child_path, "cannot be read");
+        } else {
+            state.exclude(child_path, "link is broken, absolute or leaves the library");
+        }
         return;
     };
     let Some(resolved_parts) = path_part_refs(&resolved_rel) else {
@@ -1125,6 +1135,7 @@ fn handle_symlink(
     };
     let Ok(target_metadata) = root.dir().metadata(&resolved_rel) else {
         state.counts.symlink_skipped += 1;
+        state.counts.scan_errors += 1;
         state.exclude(child_path, "cannot be read");
         return;
     };
@@ -1162,6 +1173,21 @@ fn handle_symlink(
         size,
         mtime_ns: mtime_from(&target_metadata),
     });
+}
+
+fn target_unreadable(root: &MediaRoot, link: &Path) -> bool {
+    let Err(error) = root.dir().canonicalize(link) else {
+        return false;
+    };
+    error.raw_os_error().is_some_and(|raw| {
+        !matches!(
+            rustix::io::Errno::from_raw_os_error(raw),
+            rustix::io::Errno::NOENT
+                | rustix::io::Errno::NOTDIR
+                | rustix::io::Errno::LOOP
+                | rustix::io::Errno::XDEV
+        )
+    })
 }
 
 fn canonical_relative(root: &MediaRoot, rel: &Path) -> Option<PathBuf> {
@@ -1230,6 +1256,9 @@ fn load_ignore(root: &MediaRoot, state: &mut WalkState<'_>, path: &Path) -> Igno
         return cached.clone();
     }
     let (loaded, scanned) = read_ignore(root, path);
+    if loaded.unreadable {
+        state.counts.scan_errors += 1;
+    }
     if let Some(scanned) = scanned {
         state.dirs.push(scanned);
         state.ignore_cache.insert(rel, loaded.clone());

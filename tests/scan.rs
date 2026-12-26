@@ -1212,7 +1212,7 @@ fn grace_of_an_empty_mount_point_ends() {
         &state_path,
         ProbeMode::Ok,
         "",
-        Duration::from_millis(500),
+        Duration::from_secs(2),
     );
     assert!(scanner.scan_once().published);
     std::fs::remove_file(movies.join("ep1.mkv")).unwrap();
@@ -1221,7 +1221,7 @@ fn grace_of_an_empty_mount_point_ends() {
     assert_eq!(scanner.scan_once().roots_failed, vec![Kind::Movies]);
     assert_eq!(published_paths(&state_path), vec!["ep1.mkv"]);
     assert!(!scanner.scan_once().published);
-    std::thread::sleep(Duration::from_millis(600));
+    std::thread::sleep(Duration::from_millis(2_100));
     let summary = scanner.scan_once();
     assert!(summary.roots_failed.is_empty());
     assert!(published_paths(&state_path).is_empty());
@@ -1356,6 +1356,82 @@ fn mtime_check_notices_a_folder_that_can_be_read_again() {
 
 #[cfg(unix)]
 #[test]
+fn file_that_cannot_be_opened_leaves_and_comes_back() {
+    let (_temp, movies, tv, state_path) = fixture();
+    let locked = movies.join("locked.mkv");
+    write_sparse(&movies.join("keep.mkv"), BIG);
+    write_sparse(&locked, BIG);
+    let (scanner, counters, _stop) = build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
+    assert!(scanner.scan_once().published);
+    set_mode(&locked, 0o000);
+    let summary = scanner.scan_once();
+    let still_locked = scanner.mtime_changed();
+    set_mode(&locked, 0o600);
+    assert!(summary.published);
+    assert_eq!((summary.items, summary.scan_errors), (1, 1));
+    assert_eq!(published_paths(&state_path), vec!["keep.mkv"]);
+    assert!(!still_locked);
+    assert!(scanner.mtime_changed());
+    assert!(scanner.scan_once().published);
+    assert_eq!(published_paths(&state_path), vec!["keep.mkv", "locked.mkv"]);
+    assert_eq!(counters.probe_calls.load(Ordering::SeqCst), 3);
+}
+
+#[cfg(unix)]
+#[test]
+fn journaled_file_that_cannot_be_opened_is_left_out() {
+    let (_temp, movies, tv, state_path) = fixture();
+    for name in ["a.mkv", "b.mkv", "c.mkv", "d.mkv"] {
+        write_sparse(&movies.join(name), BIG);
+    }
+    let (scanner, _counters, _stop) =
+        build_scanner(&movies, &tv, &state_path, ProbeMode::StopAfterThird, "");
+    assert!(scanner.scan_once().aborted);
+    drop(scanner);
+    set_mode(&movies.join("a.mkv"), 0o000);
+    let (resumed, _counters, _stop) = build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
+    let summary = resumed.scan_once();
+    assert_eq!((summary.reused_from_journal, summary.scan_errors), (2, 1));
+    assert_eq!(
+        published_paths(&state_path),
+        vec!["b.mkv", "c.mkv", "d.mkv"]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn walk_counts_what_it_could_not_examine() {
+    use std::os::unix::fs::symlink;
+
+    let (temp, movies, _tv, _state) = fixture();
+    let errors = || {
+        let root = MediaRoot::open(Kind::Movies, &movies).unwrap();
+        walk(&root, &[]).counts.scan_errors
+    };
+    write_sparse(&movies.join("Store/deep/film.mkv"), BIG);
+    write_sparse(&temp.path().join("outside.mkv"), BIG);
+    symlink("gone.mkv", movies.join("broken.mkv")).unwrap();
+    symlink("loop.mkv", movies.join("loop.mkv")).unwrap();
+    symlink("../outside.mkv", movies.join("escape.mkv")).unwrap();
+    symlink(movies.join("Store"), movies.join("absolute.mkv")).unwrap();
+    symlink("Store/deep/film.mkv", movies.join("link.mkv")).unwrap();
+    assert_eq!(errors(), 0);
+    write_text(&movies.join("Store/.kinoignore"), "nothing\n");
+    assert_eq!(errors(), 0);
+    set_mode(&movies.join("Store/.kinoignore"), 0o000);
+    assert_eq!(errors(), 1);
+    std::fs::remove_file(movies.join("Store/.kinoignore")).unwrap();
+    std::fs::create_dir(movies.join("Store/.kinoignore")).unwrap();
+    assert_eq!(errors(), 1);
+    std::fs::remove_dir(movies.join("Store/.kinoignore")).unwrap();
+    set_mode(&movies.join("Store/deep"), 0o000);
+    let locked = errors();
+    set_mode(&movies.join("Store/deep"), 0o700);
+    assert_eq!(locked, 2);
+}
+
+#[cfg(unix)]
+#[test]
 fn file_dropped_by_a_retry_comes_back_with_its_folder() {
     let (_temp, movies, tv, state_path) = fixture();
     let locked = movies.join("Locked");
@@ -1385,8 +1461,14 @@ fn file_dropped_by_a_retry_comes_back_with_its_folder() {
 fn every_pass_tells_whether_it_completed() {
     let (_temp, movies, tv, state_path) = fixture();
     write_sparse(&movies.join("a.mkv"), BROKEN);
-    let (scanner, counters, stop) =
-        build_scanner(&movies, &tv, &state_path, ProbeMode::FailBroken, "");
+    let (scanner, counters, stop) = build_scanner_with_retry_timing(
+        &movies,
+        &tv,
+        &state_path,
+        ProbeMode::FailBroken,
+        "",
+        Duration::from_secs(2),
+    );
     let ended = || std::mem::take(&mut *counters.ended.lock().unwrap());
     set_mode(&state_path, 0o500);
     scanner.scan_once();
@@ -1398,12 +1480,29 @@ fn every_pass_tells_whether_it_completed() {
     assert_eq!(ended(), vec![true]);
     assert_eq!(scanner.retry_failed_probes().found, 0);
     assert!(ended().is_empty());
-    std::thread::sleep(Duration::from_millis(80));
+    std::thread::sleep(Duration::from_millis(2_100));
     assert_eq!(scanner.retry_failed_probes().found, 1);
     assert_eq!(ended(), vec![true]);
     stop.request();
     assert!(scanner.scan_once().aborted);
     assert!(ended().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn unopenable_videos_do_not_keep_a_saved_empty_catalog_unconfirmed() {
+    let (_temp, movies, tv, state_path) = fixture();
+    let (scanner, _counters, _stop) = build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
+    assert!(scanner.scan_once().published);
+    drop(scanner);
+    let locked = movies.join("locked.mkv");
+    write_sparse(&locked, BIG);
+    set_mode(&locked, 0o000);
+    let (restarted, counters, _stop) = build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
+    let summary = restarted.scan_once();
+    set_mode(&locked, 0o600);
+    assert_eq!((summary.found, summary.items), (1, 0));
+    assert_eq!(*counters.ended.lock().unwrap(), vec![true]);
 }
 
 #[test]
