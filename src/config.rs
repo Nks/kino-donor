@@ -9,7 +9,10 @@ use std::time::Duration;
 use log::LevelFilter;
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::usage::parse_active_hours;
+
 pub const BUILT_IN_HUB_URL: &str = "https://kino.vas3k.cloud";
+const DEFAULT_MBPS: f64 = 300.0;
 const MAX_DURATION_SECONDS: f64 = 366.0 * 24.0 * 60.0 * 60.0;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -270,9 +273,8 @@ impl Config {
         let monthly_limit_gb = parser.nonnegative_float("MONTHLY_LIMIT_GB", 0.0)?;
         let active_hours = parser.string("ACTIVE_HOURS")?.unwrap_or_default();
         let active_hours = active_hours.trim().to_owned();
-        if !valid_active_hours(&active_hours) {
-            return Err(config_error("ACTIVE_HOURS", "invalid active hours"));
-        }
+        parse_active_hours(&active_hours)
+            .map_err(|message| config_error("ACTIVE_HOURS", &message))?;
         let tz = parser.string("TZ")?.unwrap_or_else(|| "UTC".to_owned());
         let tz = tz.trim().to_owned();
         if !valid_tz(&tz) {
@@ -706,16 +708,21 @@ impl<'a> Parser<'a> {
         Ok(Secret::from(token.as_str()))
     }
 
-    fn pledged_mbps(&self) -> Result<f64, ConfigError> {
+    fn pledged_mbps(&mut self) -> Result<f64, ConfigError> {
         for name in ["PLEDGED_MBPS", "RATE_LIMIT_MBPS", "MAX_MBPS"] {
             if let Some(raw) = self.string(name)? {
                 if raw.trim_start().starts_with('-') {
                     return Err(config_error(name, "must not be negative"));
                 }
-                return Ok(parse_pledged_mbps(Some(raw.as_str()), 300.0));
+                return Ok(leading_mbps(&raw).unwrap_or_else(|| {
+                    self.warnings.push(format!(
+                        "{name} does not start with a number, using {DEFAULT_MBPS} Mbps"
+                    ));
+                    DEFAULT_MBPS
+                }));
             }
         }
-        Ok(300.0)
+        Ok(DEFAULT_MBPS)
     }
 }
 
@@ -739,9 +746,10 @@ pub fn parse_bool(raw: &str) -> Option<bool> {
 }
 
 pub fn parse_pledged_mbps(raw: Option<&str>, default: f64) -> f64 {
-    let Some(raw) = raw else {
-        return default;
-    };
+    raw.and_then(leading_mbps).unwrap_or(default)
+}
+
+fn leading_mbps(raw: &str) -> Option<f64> {
     let mut chars = raw.trim_start().chars().peekable();
     let mut number = String::new();
     while chars.peek().is_some_and(|ch| ch.is_ascii_digit()) {
@@ -750,7 +758,7 @@ pub fn parse_pledged_mbps(raw: Option<&str>, default: f64) -> f64 {
         }
     }
     if number.is_empty() {
-        return default;
+        return None;
     }
     if chars.peek().is_some_and(|ch| *ch == '.' || *ch == ',') {
         let _ = chars.next();
@@ -763,10 +771,7 @@ pub fn parse_pledged_mbps(raw: Option<&str>, default: f64) -> f64 {
             }
         }
     }
-    match number.parse::<f64>() {
-        Ok(value) if value >= 0.0 => value,
-        _ => default,
-    }
+    number.parse::<f64>().ok()
 }
 
 fn parse_hub_url(raw: &str, allow_http: bool) -> Result<HubUrl, ConfigError> {
@@ -905,43 +910,6 @@ fn valid_tz(value: &str) -> bool {
         return false;
     }
     jiff::tz::TimeZone::get(value).is_ok()
-}
-
-fn valid_active_hours(value: &str) -> bool {
-    if value.is_empty() {
-        return true;
-    }
-    value.split(',').all(|entry| {
-        let entry = entry.trim();
-        let Some((start, end)) = entry.split_once('-') else {
-            return false;
-        };
-        if end.contains('-') {
-            return false;
-        }
-        valid_clock(start.trim()) && valid_clock(end.trim())
-    })
-}
-
-fn valid_clock(value: &str) -> bool {
-    let mut parts = value.split(':');
-    let (Some(hour), Some(minute), None) = (parts.next(), parts.next(), parts.next()) else {
-        return false;
-    };
-    if hour.len() != 2
-        || minute.len() != 2
-        || !hour.bytes().all(|byte| byte.is_ascii_digit())
-        || !minute.bytes().all(|byte| byte.is_ascii_digit())
-    {
-        return false;
-    }
-    let Ok(hour) = hour.parse::<u32>() else {
-        return false;
-    };
-    let Ok(minute) = minute.parse::<u32>() else {
-        return false;
-    };
-    hour < 24 && minute < 60
 }
 
 fn render_bool(value: bool) -> &'static str {

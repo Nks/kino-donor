@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
 use std::path::Path;
+use std::process::Command;
 use std::sync::{Mutex, Once};
 use std::time::Duration;
 
@@ -396,12 +397,89 @@ fn dispatch_published_link_cannot_change_video_extension() {
 fn dispatch_kinoignore_is_rechecked_for_range_and_subs() {
     let temp = tempfile::tempdir().unwrap();
     let app = single_file_app(&temp, "movie.mkv", b"abcdef".to_vec(), false, None);
-    fs::write(
-        temp.path().join("movies/.kinoignore"),
-        b"movie.mkv\n",
-    )
-    .unwrap();
+    fs::write(temp.path().join("movies/.kinoignore"), b"movie.mkv\n").unwrap();
     for command in [range_command("movie.mkv", 0, 2), subs_command("movie.mkv")] {
+        let mut output = Vec::new();
+        handle_line(&app, &mut output, &command).unwrap();
+        assert_eq!(output, b"{\"ok\": false, \"error\": \"not_allowed\"}\n");
+    }
+}
+
+fn peak_kib() -> u64 {
+    fs::read_to_string("/proc/self/status")
+        .unwrap()
+        .lines()
+        .find_map(|line| line.strip_prefix("VmHWM:"))
+        .and_then(|value| value.split_whitespace().next())
+        .and_then(|value| value.parse().ok())
+        .unwrap()
+}
+
+#[test]
+#[ignore = "started by dispatch_parallel_requests_share_the_ignore_memory_limit"]
+fn dispatch_ignore_memory_child() {
+    const REQUESTS: usize = 24;
+    let temp = tempfile::tempdir().unwrap();
+    let film = format!("{}movie.mkv", "d/".repeat(30));
+    let app = single_file_app(&temp, &film, b"abcdef".to_vec(), false, None);
+    let mut folder = temp.path().join("movies");
+    for depth in 0..=30 {
+        let mut text = String::new();
+        for index in 0..1_000 {
+            text.push_str(&format!("{:x<260}\n", format!("{depth}-{index}-")));
+        }
+        fs::write(folder.join(".kinoignore"), text).unwrap();
+        folder.push("d");
+    }
+    let before = peak_kib();
+    std::thread::scope(|scope| {
+        for _ in 0..REQUESTS {
+            scope.spawn(|| {
+                let mut output = Vec::new();
+                handle_line(&app, &mut output, &range_command(&film, 9, 10)).unwrap();
+                assert_eq!(
+                    output,
+                    b"{\"ok\": false, \"error\": \"range_out_of_bounds\"}\n"
+                );
+            });
+        }
+    });
+    let used = peak_kib() - before;
+    println!("{REQUESTS} requests used {used} KiB");
+    assert!(used < 48 * 1024, "{used} KiB");
+}
+
+#[test]
+fn dispatch_parallel_requests_share_the_ignore_memory_limit() {
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "dispatch_ignore_memory_child",
+            "--nocapture",
+            "--ignored",
+        ])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    println!("{stdout}");
+    assert!(
+        output.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn dispatch_oversized_rule_list_refuses_the_film() {
+    let temp = tempfile::tempdir().unwrap();
+    let app = single_file_app(&temp, "movie.mkv", b"abcdef".to_vec(), false, None);
+    let rules = temp.path().join("movies/.kinoignore");
+    fs::write(&rules, "a\n".repeat(1_000)).unwrap();
+    let mut output = Vec::new();
+    handle_line(&app, &mut output, &range_command("movie.mkv", 0, 5)).unwrap();
+    assert!(output.ends_with(b"abcdef"));
+    fs::write(&rules, "a\n".repeat(1_001)).unwrap();
+    for command in [range_command("movie.mkv", 0, 5), subs_command("movie.mkv")] {
         let mut output = Vec::new();
         handle_line(&app, &mut output, &command).unwrap();
         assert_eq!(output, b"{\"ok\": false, \"error\": \"not_allowed\"}\n");

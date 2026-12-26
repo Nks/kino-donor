@@ -6,6 +6,7 @@ use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use cap_std::fs::{Dir, OpenOptions, OpenOptionsExt};
 use rustix::fs::OFlags;
@@ -23,6 +24,7 @@ pub const JOURNAL_FILE: &str = "journal.v1.jsonl";
 
 const MAX_LINE: usize = 64 * 1024;
 const MAX_META: u64 = 4 * 1024;
+const PUBLISH_REBUILD_RETRY: Duration = Duration::from_secs(60);
 const OFFSET_MASK: u64 = (1_u64 << 48) - 1;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -64,6 +66,7 @@ impl fmt::Debug for StateDir {
 struct Shared {
     catalog: Option<File>,
     publish: Option<Publish>,
+    rebuild_after: Option<Instant>,
     generation: u16,
     current_generation: u16,
 }
@@ -92,6 +95,7 @@ impl StateDir {
             shared: Arc::new(Mutex::new(Shared {
                 catalog: None,
                 publish: None,
+                rebuild_after: None,
                 generation: 0,
                 current_generation: 0,
             })),
@@ -154,27 +158,42 @@ impl StateDir {
         if !exists {
             shared.set_catalog(None, generation);
             shared.publish = None;
+            shared.rebuild_after = None;
             return None;
         }
+        shared.set_catalog(open_read(self, CATALOG_FILE).ok(), generation);
         if let Some(publish) = self.valid_publish() {
             shared.publish = Some(publish);
-            shared.set_catalog(open_read(self, CATALOG_FILE).ok(), generation);
-            return Some(index);
+            shared.rebuild_after = None;
+        } else {
+            self.try_rebuild(&mut shared, generation, Instant::now());
         }
-        match self.rebuild_publish(&mut shared, generation) {
-            Ok(_) => Some(index),
-            Err(_) => {
-                shared.publish = None;
-                shared.set_catalog(open_read(self, CATALOG_FILE).ok(), generation);
-                Some(index)
-            }
-        }
+        Some(index)
     }
 
     pub fn publish(&self) -> Option<Publish> {
-        let shared = lock(&self.shared);
+        self.publish_at(Instant::now())
+    }
+
+    pub fn publish_at(&self, now: Instant) -> Option<Publish> {
+        let mut shared = lock(&self.shared);
         shared.catalog.as_ref()?;
+        if shared.rebuild_after.is_some_and(|after| now >= after) {
+            let generation = shared.current_generation;
+            self.try_rebuild(&mut shared, generation, now);
+        }
         shared.publish.clone()
+    }
+
+    fn try_rebuild(&self, shared: &mut Shared, generation: u16, now: Instant) {
+        match self.rebuild_publish(shared, generation) {
+            Ok(()) => shared.rebuild_after = None,
+            Err(error) => {
+                log::warn!("could not rebuild the film list, trying again later: {error}");
+                shared.publish = None;
+                shared.rebuild_after = now.checked_add(PUBLISH_REBUILD_RETRY);
+            }
+        }
     }
 
     pub fn read_record(&self, offset: u64) -> io::Result<Record> {
@@ -264,7 +283,7 @@ impl StateDir {
         })
     }
 
-    fn rebuild_publish(&self, shared: &mut Shared, generation: u16) -> io::Result<Publish> {
+    fn rebuild_publish(&self, shared: &mut Shared, generation: u16) -> io::Result<()> {
         let file = open_read(self, CATALOG_FILE)?;
         let mut reader = BufReader::new(file);
         let mut output = PublishOutput::create(self)?;
@@ -290,8 +309,8 @@ impl StateDir {
         write_atomic(self, PUBLISH_META_FILE, &bytes)?;
         let catalog_file = open_read(self, CATALOG_FILE)?;
         shared.set_catalog(Some(catalog_file), generation);
-        shared.publish = Some(publish.clone());
-        Ok(publish)
+        shared.publish = Some(publish);
+        Ok(())
     }
 
     fn sync_dir(&self) -> io::Result<()> {
@@ -393,12 +412,17 @@ impl AtomicWriter {
         self.file.write_all(bytes)
     }
 
-    fn finish(mut self) -> io::Result<()> {
+    fn rename(&mut self) -> io::Result<()> {
         self.file.flush()?;
         self.file.get_ref().sync_all()?;
         let dir = self.state.dir.as_ref();
         dir.rename(&self.temp_name, dir, self.final_name)?;
         self.committed = true;
+        Ok(())
+    }
+
+    fn finish(mut self) -> io::Result<()> {
+        self.rename()?;
         self.state.sync_dir()
     }
 }
@@ -541,7 +565,7 @@ impl CatalogWriter {
         }
         let CatalogWriter {
             state,
-            catalog,
+            mut catalog,
             publish,
             index,
             offset: _,
@@ -550,8 +574,10 @@ impl CatalogWriter {
         } = self;
         let (publish_writer, publish) = publish.finish()?;
         let mut shared = lock(&state.shared);
+        catalog.rename()?;
         shared.publish = None;
-        catalog.finish()?;
+        shared.rebuild_after = None;
+        state.sync_dir()?;
         publish_writer.finish()?;
         let meta = PublishMeta {
             len: publish.len,

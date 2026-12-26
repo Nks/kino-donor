@@ -7,10 +7,10 @@ use std::time::Instant;
 use crate::app::App;
 use crate::catalog::ignore::is_excluded as excluded_by_rules;
 use crate::catalog::scan::read_ignore;
-use crate::fsroot::{FsError, MediaRoot, OpenFile, normalize_rel};
+use crate::fsroot::{FileId, FsError, MediaRoot, OpenFile, normalize_rel};
 use crate::media::subs::{self, SubsCtx, SubsError, SubsReply};
 use crate::serve::command::{Command, WireError};
-use crate::serve::range::{RangeCtx, serve_file};
+use crate::serve::range::{RangeCtx, RangeOutcome, serve_file};
 use crate::types::Kind;
 
 pub mod command;
@@ -77,13 +77,26 @@ struct Prepared {
 
 fn prepare(app: &App, kind: Kind, path: &str) -> Result<Prepared, WireError> {
     let root = app.roots.get(kind).ok_or(WireError::NotFound)?;
-    let resolved = authorize_path(app, root.as_ref(), kind, path, PathMode::Video, false, true)?;
-    let opened = root.open_file(&resolved).map_err(fs_error)?;
+    let checked = authorize_path(app, root.as_ref(), kind, path, PathMode::Video, false, true)?;
+    let opened = open_checked(root.as_ref(), &checked)?;
     Ok(Prepared {
         root,
-        path: resolved,
+        path: checked.path,
         opened,
     })
+}
+
+struct Checked {
+    path: String,
+    id: FileId,
+}
+
+fn open_checked(root: &MediaRoot, checked: &Checked) -> Result<OpenFile, WireError> {
+    let opened = root.open_file(&checked.path).map_err(fs_error)?;
+    if opened.id != checked.id {
+        return Err(WireError::NotAllowed);
+    }
+    Ok(opened)
 }
 
 fn fs_error(error: FsError) -> WireError {
@@ -130,13 +143,14 @@ fn handle_range(
         return write_runtime_error(app, out, &mut access, WireError::Busy);
     };
     if inactive(app) {
-        access.result = "stopped".to_owned();
+        access.result = AccessResult::Stopped;
         return Ok(());
     }
     let written = Cell::new(0_u64);
+    let refused = Cell::new(false);
     let _ = app.limiter.consume(header.len(), &app.stop);
     if inactive(app) {
-        access.result = "stopped".to_owned();
+        access.result = AccessResult::Stopped;
         return Ok(());
     }
     let is_blocked = || app.usage.is_blocked();
@@ -152,6 +166,7 @@ fn handle_range(
         app,
         out,
         written: &written,
+        refused: &refused,
     };
     let result = serve_file(
         &prepared.opened.file,
@@ -161,20 +176,31 @@ fn handle_range(
         &ctx,
     );
     access.bytes = written.get();
+    finish_range(&mut access, refused.get(), result)
+}
+
+fn finish_range(
+    access: &mut AccessLog<'_>,
+    refused: bool,
+    result: io::Result<RangeOutcome>,
+) -> io::Result<()> {
+    if refused {
+        access.result = AccessResult::Stopped;
+        return Ok(());
+    }
     match result {
         Ok(outcome) => {
-            let result = if outcome.complete {
-                "ok"
-            } else if inactive(app) {
-                "stopped"
+            access.result = if outcome.complete {
+                AccessResult::Ok
+            } else if inactive(access.app) {
+                AccessResult::Stopped
             } else {
-                "incomplete"
+                AccessResult::Incomplete
             };
-            access.result = result.to_owned();
             Ok(())
         }
         Err(error) => {
-            access.result = "io_error".to_owned();
+            access.result = AccessResult::IoError;
             Err(error)
         }
     }
@@ -206,6 +232,7 @@ struct RangeWriter<'a, 'b, 'c> {
     app: &'a App,
     out: &'b mut dyn Write,
     written: &'c Cell<u64>,
+    refused: &'c Cell<bool>,
 }
 
 impl Write for RangeWriter<'_, '_, '_> {
@@ -216,7 +243,8 @@ impl Write for RangeWriter<'_, '_, '_> {
 
     fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
         if inactive(self.app) {
-            return Ok(());
+            self.refused.set(true);
+            return Err(io::Error::other("the agent is stopped or paused"));
         }
         let count = u64::try_from(buf.len()).map_err(io::Error::other)?;
         self.app.usage.add(count);
@@ -258,7 +286,7 @@ fn handle_subs(
         return write_runtime_error(app, out, &mut access, WireError::Busy);
     };
     if inactive(app) {
-        access.result = "stopped".to_owned();
+        access.result = AccessResult::Stopped;
         return Ok(());
     }
     let Prepared { root, path, opened } = prepared;
@@ -283,17 +311,13 @@ fn handle_subs(
     };
     match subs::extract(&ctx, root.as_ref(), &path, max_bytes) {
         Err(SubsError::Stopped) => {
-            access.result = "stopped".to_owned();
+            access.result = AccessResult::Stopped;
             Ok(())
         }
         Ok(reply) => {
-            if reply.error == Some("stopped") {
-                access.result = "stopped".to_owned();
-                return Ok(());
-            }
             access.result = match reply.error {
-                Some(error) => error.to_owned(),
-                None => "ok".to_owned(),
+                Some(error) => AccessResult::Subtitles(error),
+                None => AccessResult::Ok,
             };
             write_subs_reply(app, out, &mut access, &reply)
         }
@@ -392,7 +416,7 @@ fn write_runtime_error(
     access: &mut AccessLog<'_>,
     error: WireError,
 ) -> io::Result<()> {
-    access.result = error.as_str().to_owned();
+    access.result = AccessResult::Refused(error);
     let line = error_line(error);
     write_counted_reply(app, out, line.as_bytes(), access)
 }
@@ -424,14 +448,37 @@ fn finish_counted(
     result: io::Result<()>,
 ) -> io::Result<()> {
     if !complete {
-        access.result = "stopped".to_owned();
+        access.result = AccessResult::Stopped;
         return Ok(());
     }
     match result {
         Ok(()) => Ok(()),
         Err(error) => {
-            access.result = "io_error".to_owned();
+            access.result = AccessResult::IoError;
             Err(error)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AccessResult {
+    Ok,
+    Stopped,
+    Incomplete,
+    IoError,
+    Refused(WireError),
+    Subtitles(&'static str),
+}
+
+impl AccessResult {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Stopped => "stopped",
+            Self::Incomplete => "incomplete",
+            Self::IoError => "io_error",
+            Self::Refused(error) => error.as_str(),
+            Self::Subtitles(error) => error,
         }
     }
 }
@@ -443,7 +490,7 @@ struct AccessLog<'a> {
     start: u64,
     bytes: u64,
     started: Instant,
-    result: String,
+    result: AccessResult,
 }
 
 impl<'a> AccessLog<'a> {
@@ -455,7 +502,7 @@ impl<'a> AccessLog<'a> {
             start,
             bytes: 0,
             started: Instant::now(),
-            result: "ok".to_owned(),
+            result: AccessResult::Ok,
         }
     }
 }
@@ -480,7 +527,7 @@ impl Drop for AccessLog<'_> {
             self.bytes,
             seconds * 1000.0,
             speed,
-            escape_log(&self.result),
+            self.result.as_str(),
         );
     }
 }
@@ -490,24 +537,6 @@ fn json_string(value: &str) -> String {
         Ok(encoded) => encoded,
         Err(_) => "\"\"".to_owned(),
     }
-}
-
-fn escape_log(value: &str) -> String {
-    let mut escaped = String::with_capacity(value.len());
-    for character in value.chars() {
-        match character {
-            '\n' => escaped.push_str("\\n"),
-            '\r' => escaped.push_str("\\r"),
-            '\t' => escaped.push_str("\\t"),
-            '\u{2028}' => escaped.push_str("\\u2028"),
-            '\u{2029}' => escaped.push_str("\\u2029"),
-            character if character.is_control() => {
-                escaped.push_str(&format!("\\u{:04x}", character as u32));
-            }
-            _ => escaped.push(character),
-        }
-    }
-    escaped
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -525,7 +554,7 @@ fn authorize_path(
     mode: PathMode,
     is_dir: bool,
     require_index: bool,
-) -> Result<String, WireError> {
+) -> Result<Checked, WireError> {
     let normalized = if requested.is_empty() || requested == "." {
         if is_dir && mode == PathMode::Any {
             String::new()
@@ -572,7 +601,10 @@ fn authorize_path(
     {
         return Err(WireError::NotAllowed);
     }
-    Ok(resolved)
+    Ok(Checked {
+        id: FileId::of(&resolved_metadata),
+        path: resolved,
+    })
 }
 
 fn canonical_relative(root: &MediaRoot, rel: &str) -> Result<String, WireError> {
@@ -653,18 +685,15 @@ fn path_excluded(app: &App, root: &MediaRoot, path: &str, is_dir: bool, size: u6
     let Some(parts) = path_parts(path) else {
         return true;
     };
-    let mut rules = app.rules.clone();
-    for folder in ignore_folders(path, is_dir) {
-        let (mut loaded, _) = read_ignore(root, Path::new(&folder));
-        if loaded.unreadable {
-            return true;
-        }
-        if !folder.is_empty() && loaded.ignore.skip_all {
-            return true;
-        }
-        rules.append(&mut loaded.ignore.rules);
+    if excluded_by_rules(&parts, &app.rules, is_dir, Some(size)) {
+        return true;
     }
-    excluded_by_rules(&parts, &rules, is_dir, Some(size))
+    ignore_folders(path, is_dir).iter().any(|folder| {
+        let (loaded, _) = read_ignore(root, Path::new(folder));
+        loaded.unreadable
+            || (!folder.is_empty() && loaded.ignore.skip_all)
+            || excluded_by_rules(&parts, &loaded.ignore.rules, is_dir, Some(size))
+    })
 }
 
 fn has_extension(path: &str, mode: PathMode) -> bool {
@@ -686,5 +715,82 @@ fn resolve_error(error: io::Error) -> WireError {
         WireError::NotFound
     } else {
         WireError::NotAllowed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use std::ffi::OsString;
+    use std::fs::File;
+
+    use crate::config::Config;
+    use crate::shutdown::Stop;
+
+    fn app(temp: &Path) -> App {
+        let path = |name: &str| temp.join(name).into_os_string();
+        let (config, _) = Config::from_lookup(&|name| match name {
+            "DONOR_TOKEN" => Some(OsString::from("test-token")),
+            "RATE_LIMIT_ENABLED" => Some(OsString::from("0")),
+            "STATE_DIR" => Some(path("state")),
+            "MOVIES_DIR" => Some(path("movies")),
+            "TV_DIR" => Some(path("tv")),
+            _ => None,
+        })
+        .unwrap();
+        App::new(config).unwrap()
+    }
+
+    #[test]
+    fn bytes_refused_by_a_pause_are_not_counted_as_sent() {
+        let temp = tempfile::tempdir().unwrap();
+        let app = app(temp.path());
+        app.stop.request();
+        let film = temp.path().join("film.mkv");
+        std::fs::write(&film, b"abcdef").unwrap();
+        let mut out = Vec::new();
+        let written = Cell::new(0_u64);
+        let refused = Cell::new(false);
+        let mut writer = RangeWriter {
+            app: &app,
+            out: &mut out,
+            written: &written,
+            refused: &refused,
+        };
+        let ctx = RangeCtx {
+            limiter: &app.limiter,
+            throughput: &app.throughput,
+            stop: &Stop::new(),
+            is_blocked: &|| false,
+            on_bytes: &|_| {},
+        };
+        let result = serve_file(&File::open(&film).unwrap(), 6, (0, 5), &mut writer, &ctx);
+        assert!(result.is_err());
+        let mut access = AccessLog::new(&app, Kind::Movies, "film.mkv", 0);
+        finish_range(&mut access, refused.get(), result).unwrap();
+        assert_eq!(access.result, AccessResult::Stopped);
+        assert_eq!(written.get(), 0);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn a_file_swapped_after_the_check_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("film.mkv"), b"film").unwrap();
+        std::fs::write(temp.path().join("hidden.mkv"), b"hidden").unwrap();
+        let root = MediaRoot::open(Kind::Movies, temp.path()).unwrap();
+        let checked = Checked {
+            path: "film.mkv".to_owned(),
+            id: FileId::of(&root.dir().metadata("film.mkv").unwrap()),
+        };
+        assert_eq!(open_checked(&root, &checked).unwrap().size, 4);
+        std::fs::remove_file(temp.path().join("film.mkv")).unwrap();
+        std::os::unix::fs::symlink("hidden.mkv", temp.path().join("film.mkv")).unwrap();
+        assert_eq!(
+            open_checked(&root, &checked).err(),
+            Some(WireError::NotAllowed)
+        );
     }
 }
