@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use log::LevelFilter;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
+
+const MAX_DURATION_SECONDS: f64 = 366.0 * 24.0 * 60.0 * 60.0;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HubUrl {
@@ -44,6 +46,38 @@ impl fmt::Debug for Secret {
 impl Drop for Secret {
     fn drop(&mut self) {
         self.0.zeroize();
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogFormat {
+    Text,
+    Json,
+}
+
+impl LogFormat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Json => "json",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LandlockMode {
+    Auto,
+    Off,
+    Require,
+}
+
+impl LandlockMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Off => "off",
+            Self::Require => "require",
+        }
     }
 }
 
@@ -99,7 +133,7 @@ pub struct Config {
     pub log_level: LevelFilter,
     pub state_dir: PathBuf,
     pub tmpdir: PathBuf,
-    pub log_format: String,
+    pub log_format: LogFormat,
     pub ffmpeg_path: PathBuf,
     pub ffprobe_path: PathBuf,
     pub probe_timeout: Duration,
@@ -108,7 +142,7 @@ pub struct Config {
     pub scan_yield_to_streams: bool,
     pub root_missing_grace: Duration,
     pub hub_ca_file: Option<PathBuf>,
-    pub landlock: String,
+    pub landlock: LandlockMode,
     pub allow_root: bool,
     pub child_memory_limit_mb: u64,
     pub daily_limit_gb: f64,
@@ -174,7 +208,7 @@ impl Config {
             },
         };
         let tmpdir = parser.path_or("TMPDIR", "/tmp")?;
-        let log_format = parser.enumerated("LOG_FORMAT", "text", &["text", "json"])?;
+        let log_format = parser.log_format()?;
         let ffmpeg_path = parser.path_or("FFMPEG_PATH", "/usr/local/bin/ffmpeg")?;
         if !ffmpeg_path.is_absolute() {
             return Err(config_error("FFMPEG_PATH", "must be an absolute path"));
@@ -183,17 +217,17 @@ impl Config {
         if !ffprobe_path.is_absolute() {
             return Err(config_error("FFPROBE_PATH", "must be an absolute path"));
         }
-        let probe_timeout = parser.duration("PROBE_TIMEOUT_SEC", 20.0, 0.0)?;
-        let sub_min_read_mbytes_per_sec = parser.float("SUB_MIN_READ_MBYTES_PER_SEC", 30.0, 0.0)?;
-        let sub_timeout_max = parser.duration("SUB_TIMEOUT_MAX_SEC", 3_600.0, 0.0)?;
+        let probe_timeout = parser.duration("PROBE_TIMEOUT_SEC", 20.0, 1.0)?;
+        let sub_min_read_mbytes_per_sec = parser.float("SUB_MIN_READ_MBYTES_PER_SEC", 30.0, 1.0)?;
+        let sub_timeout_max = parser.duration("SUB_TIMEOUT_MAX_SEC", 3_600.0, 90.0)?;
         let scan_yield_to_streams = parser.bool("SCAN_YIELD_TO_STREAMS", true)?;
         let root_missing_grace = parser.duration("ROOT_MISSING_GRACE_SEC", 21_600.0, 0.0)?;
         let hub_ca_file = parser.optional_path("HUB_CA_FILE")?;
-        let landlock = parser.enumerated("LANDLOCK", "auto", &["auto", "off", "require"])?;
+        let landlock = parser.landlock_mode()?;
         let allow_root = parser.bool("ALLOW_ROOT", false)?;
-        let child_memory_limit_mb = parser.u64("CHILD_MEMORY_LIMIT_MB", 512, 0, None)?;
-        let daily_limit_gb = parser.float("DAILY_LIMIT_GB", 0.0, 0.0)?;
-        let monthly_limit_gb = parser.float("MONTHLY_LIMIT_GB", 0.0, 0.0)?;
+        let child_memory_limit_mb = parser.u64("CHILD_MEMORY_LIMIT_MB", 512, 64, None)?;
+        let daily_limit_gb = parser.nonnegative_float("DAILY_LIMIT_GB", 0.0)?;
+        let monthly_limit_gb = parser.nonnegative_float("MONTHLY_LIMIT_GB", 0.0)?;
         let active_hours = parser.string("ACTIVE_HOURS")?.unwrap_or_default();
         let active_hours = active_hours.trim().to_owned();
         if !valid_active_hours(&active_hours) {
@@ -347,7 +381,7 @@ impl Config {
         lines.push(format!("LOG_LEVEL={}", self.log_level.as_str()));
         lines.push(format!("STATE_DIR={}", render_path(&self.state_dir)));
         lines.push(format!("TMPDIR={}", render_path(&self.tmpdir)));
-        lines.push(format!("LOG_FORMAT={}", self.log_format));
+        lines.push(format!("LOG_FORMAT={}", self.log_format.as_str()));
         lines.push(format!("FFMPEG_PATH={}", render_path(&self.ffmpeg_path)));
         lines.push(format!("FFPROBE_PATH={}", render_path(&self.ffprobe_path)));
         lines.push(format!(
@@ -374,7 +408,7 @@ impl Config {
             "HUB_CA_FILE={}",
             render_optional_path(&self.hub_ca_file)
         ));
-        lines.push(format!("LANDLOCK={}", self.landlock));
+        lines.push(format!("LANDLOCK={}", self.landlock.as_str()));
         lines.push(format!("ALLOW_ROOT={}", render_bool(self.allow_root)));
         lines.push(format!(
             "CHILD_MEMORY_LIMIT_MB={}",
@@ -405,10 +439,11 @@ impl<'a> Parser<'a> {
     fn string(&self, name: &str) -> Result<Option<String>, ConfigError> {
         match (self.lookup)(name) {
             None => Ok(None),
-            Some(value) => value
-                .into_string()
-                .map(Some)
-                .map_err(|_| config_error(name, "value must be valid UTF-8")),
+            Some(value) => match value.into_string() {
+                Ok(value) if value.trim().is_empty() => Ok(None),
+                Ok(value) => Ok(Some(value)),
+                Err(_) => Err(config_error(name, "value must be valid UTF-8")),
+            },
         }
     }
 
@@ -515,22 +550,34 @@ impl<'a> Parser<'a> {
         u64::try_from(value).map_err(|_| config_error(name, "value is out of range"))
     }
 
-    fn float(&mut self, name: &str, default: f64, minimum: f64) -> Result<f64, ConfigError> {
+    fn float_value(&self, name: &str, default: f64) -> Result<f64, ConfigError> {
         let raw = self.string(name)?;
         let Some(raw) = raw else {
             return Ok(default);
         };
-        let trimmed = raw.trim();
-        let parsed = trimmed
+        let parsed = raw
+            .trim()
             .parse::<f64>()
             .map_err(|_| config_error(name, "expected a number"))?;
         if !parsed.is_finite() {
             return Err(config_error(name, "number must be finite"));
         }
-        let mut value = parsed;
-        if value < minimum {
+        Ok(parsed)
+    }
+
+    fn float(&mut self, name: &str, default: f64, minimum: f64) -> Result<f64, ConfigError> {
+        let mut value = self.float_value(name, default)?;
+        if value < minimum || (value == 0.0 && value.is_sign_negative()) {
             value = minimum;
             self.warnings.push(format!("{name} clamped to {value}"));
+        }
+        Ok(value)
+    }
+
+    fn nonnegative_float(&self, name: &str, default: f64) -> Result<f64, ConfigError> {
+        let value = self.float_value(name, default)?;
+        if value.is_sign_negative() {
+            return Err(config_error(name, "must not be negative"));
         }
         Ok(value)
     }
@@ -541,26 +588,33 @@ impl<'a> Parser<'a> {
         default_seconds: f64,
         minimum_seconds: f64,
     ) -> Result<Duration, ConfigError> {
-        let seconds = self.float(name, default_seconds, minimum_seconds)?;
+        let mut seconds = self.float(name, default_seconds, minimum_seconds)?;
+        if seconds > MAX_DURATION_SECONDS {
+            seconds = MAX_DURATION_SECONDS;
+            self.warnings.push(format!("{name} clamped to {seconds}"));
+        }
         Duration::try_from_secs_f64(seconds)
             .map_err(|_| config_error(name, "duration is out of range"))
     }
 
-    fn enumerated(
-        &self,
-        name: &str,
-        default: &str,
-        allowed: &[&str],
-    ) -> Result<String, ConfigError> {
-        let raw = self.string(name)?;
-        let value = match raw {
-            None => default.to_owned(),
-            Some(raw) => raw.trim().to_ascii_lowercase(),
-        };
-        if allowed.contains(&value.as_str()) {
-            Ok(value)
-        } else {
-            Err(config_error(name, "invalid value"))
+    fn log_format(&self) -> Result<LogFormat, ConfigError> {
+        let raw = self.string("LOG_FORMAT")?;
+        let value = raw.unwrap_or_else(|| "text".to_owned());
+        match value.trim().to_ascii_lowercase().as_str() {
+            "text" => Ok(LogFormat::Text),
+            "json" => Ok(LogFormat::Json),
+            _ => Err(config_error("LOG_FORMAT", "invalid value")),
+        }
+    }
+
+    fn landlock_mode(&self) -> Result<LandlockMode, ConfigError> {
+        let raw = self.string("LANDLOCK")?;
+        let value = raw.unwrap_or_else(|| "auto".to_owned());
+        match value.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(LandlockMode::Auto),
+            "off" => Ok(LandlockMode::Off),
+            "require" => Ok(LandlockMode::Require),
+            _ => Err(config_error("LANDLOCK", "invalid value")),
         }
     }
 
@@ -570,11 +624,11 @@ impl<'a> Parser<'a> {
             None => LevelFilter::Info,
             Some(raw) => match raw.trim().to_ascii_uppercase().as_str() {
                 "OFF" => LevelFilter::Off,
-                "ERROR" => LevelFilter::Error,
+                "ERROR" | "CRITICAL" | "FATAL" => LevelFilter::Error,
                 "WARN" | "WARNING" => LevelFilter::Warn,
                 "INFO" => LevelFilter::Info,
                 "DEBUG" => LevelFilter::Debug,
-                "TRACE" => LevelFilter::Trace,
+                "TRACE" | "NOTSET" => LevelFilter::Trace,
                 _ => return Err(config_error("LOG_LEVEL", "unknown log level")),
             },
         };
@@ -585,8 +639,10 @@ impl<'a> Parser<'a> {
         let file = self.path("DONOR_TOKEN_FILE")?;
         let token = match file {
             Some(path) if !path.as_os_str().is_empty() => {
-                let contents = fs::read_to_string(&path)
-                    .map_err(|_| config_error("DONOR_TOKEN_FILE", "could not be read"))?;
+                let contents = Zeroizing::new(
+                    fs::read_to_string(&path)
+                        .map_err(|_| config_error("DONOR_TOKEN_FILE", "could not be read"))?,
+                );
                 #[cfg(unix)]
                 if let Ok(metadata) = fs::metadata(&path) {
                     use std::os::unix::fs::PermissionsExt;
@@ -595,11 +651,11 @@ impl<'a> Parser<'a> {
                             .push("DONOR_TOKEN_FILE is readable by group or others".to_owned());
                     }
                 }
-                contents.trim().to_owned()
+                Zeroizing::new(contents.trim().to_owned())
             }
             _ => {
-                let direct = self.string("DONOR_TOKEN")?.unwrap_or_default();
-                direct.trim().to_owned()
+                let direct = Zeroizing::new(self.string("DONOR_TOKEN")?.unwrap_or_default());
+                Zeroizing::new(direct.trim().to_owned())
             }
         };
         if token.is_empty() {
@@ -611,22 +667,15 @@ impl<'a> Parser<'a> {
                 "contains disallowed characters",
             ));
         }
-        Ok(Secret::from(token))
+        Ok(Secret::from(token.as_str()))
     }
 
     fn pledged_mbps(&self) -> Result<f64, ConfigError> {
         for name in ["PLEDGED_MBPS", "RATE_LIMIT_MBPS", "MAX_MBPS"] {
-            if let Some(raw) = (self.lookup)(name) {
-                let empty = match raw.to_str() {
-                    Some(value) => value.is_empty(),
-                    None => false,
-                };
-                if empty {
-                    continue;
+            if let Some(raw) = self.string(name)? {
+                if raw.trim_start().starts_with('-') {
+                    return Err(config_error(name, "must not be negative"));
                 }
-                let raw = raw
-                    .into_string()
-                    .map_err(|_| config_error(name, "value must be valid UTF-8"))?;
                 return Ok(parse_pledged_mbps(Some(raw.as_str()), 300.0));
             }
         }
@@ -805,9 +854,13 @@ fn valid_tz(value: &str) -> bool {
     {
         return false;
     }
-    value
+    if !value
         .chars()
         .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '+' | '/' | '.'))
+    {
+        return false;
+    }
+    jiff::tz::TimeZone::get(value).is_ok()
 }
 
 fn valid_active_hours(value: &str) -> bool {
