@@ -10,11 +10,11 @@ use serde::Serialize;
 
 use crate::catalog::ignore::parse_env;
 use crate::catalog::scan::walk_explained;
-use crate::config::{Config, ConfigError, LandlockMode as ConfigLandlockMode};
+use crate::config::{Config, ConfigError, LandlockMode};
 use crate::fsroot::MediaRoot;
 use crate::health::{self, Status};
 use crate::hub::tunnel::TlsSetup;
-use crate::landlock::{self, LandlockMode, Policy};
+use crate::landlock::{self, Policy};
 use crate::logging::escape_text;
 use crate::run;
 use crate::types::Kind;
@@ -52,7 +52,7 @@ pub fn check_config() -> ExitCode {
     if let Err(error) = TlsSetup::new(&config) {
         blockers.push(format!("hub TLS: {error}"));
     }
-    let confined = config.landlock != ConfigLandlockMode::Off;
+    let confined = config.landlock != LandlockMode::Off;
     if confined {
         match run::enforce(&config) {
             Ok(enforced) => lines.push(enforced.to_string()),

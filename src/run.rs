@@ -13,7 +13,7 @@ use crate::app::App;
 use crate::catalog::ids::{self, merge};
 use crate::catalog::scan::{ScanCtx, ScanSummary, Scanner};
 use crate::catalog::state::StateDir;
-use crate::config::{Config, LandlockMode as ConfigLandlockMode, parse_bool};
+use crate::config::{Config, LandlockMode, parse_bool};
 use crate::fsroot::{MediaRoot, Roots};
 use crate::health;
 use crate::heartbeat::{
@@ -537,12 +537,7 @@ fn finish_shutdown(app: &App, pool: &PoolHandle) -> bool {
 }
 
 pub(crate) fn enforce(config: &Config) -> io::Result<Enforced> {
-    let mode = match config.landlock {
-        ConfigLandlockMode::Auto => landlock::LandlockMode::Auto,
-        ConfigLandlockMode::Off => landlock::LandlockMode::Off,
-        ConfigLandlockMode::Require => landlock::LandlockMode::Require,
-    };
-    landlock::enforce(&policy(config), mode)
+    landlock::enforce(&policy(config), config.landlock)
 }
 
 fn policy(config: &Config) -> Policy {
@@ -553,7 +548,7 @@ fn policy(config: &Config) -> Policy {
     ] {
         match media_path(path) {
             Some(path) => push_path(&mut read, path),
-            None if config.landlock == ConfigLandlockMode::Off => {}
+            None if config.landlock == LandlockMode::Off => {}
             None => log::warn!(
                 "{name} {} must exist when the agent starts; it stays closed until a restart",
                 path.display()

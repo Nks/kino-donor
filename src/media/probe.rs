@@ -1,6 +1,8 @@
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs::File;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 use serde::Deserializer;
@@ -13,6 +15,36 @@ use crate::types::{ProbeMeta, ProbeOutcome};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProbeError;
+
+static SANDBOX_WARNING: Mutex<Option<Instant>> = Mutex::new(None);
+const SANDBOX_WARNING_INTERVAL: Duration = Duration::from_secs(60);
+
+fn warn_sandbox(stderr: &str) {
+    let message = stderr
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("unknown sandbox error");
+    let mut last = match SANDBOX_WARNING.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let now = Instant::now();
+    if last
+        .as_ref()
+        .is_some_and(|previous| now.duration_since(*previous) < SANDBOX_WARNING_INTERVAL)
+    {
+        return;
+    }
+    *last = Some(now);
+    log::warn!("media sandbox setup failed: {message}");
+}
+
+fn has_sandbox_error(stderr: &str) -> bool {
+    stderr
+        .lines()
+        .any(|line| line.trim_start().starts_with("sandbox-exec:"))
+}
 
 pub fn probe(cfg: &Config, input: File) -> ProbeOutcome {
     let args = [
@@ -46,7 +78,17 @@ pub fn probe(cfg: &Config, input: File) -> ProbeOutcome {
     };
     let outcome = match sandbox::run_with_landlock(spec, cfg.landlock) {
         Ok(output) if output.status_ok => parse(&output.stdout),
-        _ => Err(ProbeError),
+        Ok(output) => {
+            if has_sandbox_error(&output.stderr_tail) {
+                warn_sandbox(&output.stderr_tail);
+            }
+            Err(ProbeError)
+        }
+        Err(sandbox::ChildError::Spawn) => {
+            warn_sandbox("sandbox-exec: could not start sandbox");
+            Err(ProbeError)
+        }
+        Err(_) => Err(ProbeError),
     };
     match outcome {
         Ok(meta) => ProbeOutcome::Ok(meta),
@@ -293,13 +335,14 @@ impl<'de> Visitor<'de> for OrderedTagsVisitor {
         A: MapAccess<'de>,
     {
         let mut entries = Vec::new();
+        let mut positions = HashMap::new();
         while let Some((key, value)) = access.next_entry::<String, Value>()? {
-            if let Some(existing) = entries
-                .iter_mut()
-                .find(|(existing_key, _)| *existing_key == key)
-            {
-                existing.1 = value;
+            if let Some(position) = positions.get(&key).copied() {
+                if let Some((_, existing_value)) = entries.get_mut(position) {
+                    *existing_value = value;
+                }
             } else {
+                positions.insert(key.clone(), entries.len());
                 entries.push((key, value));
             }
         }
