@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use common::{TestCert, make_cert, server_config};
+use common::{TestCert, landlock, make_cert, server_config};
 
 const TOKEN: &str = "agent-proof-token";
 const FILE_SIZE: usize = 1_048_576 + 16;
@@ -358,14 +358,19 @@ fn drain_counted(stream: &mut impl Read, shared: &AgentShared) {
         match stream.read(&mut buffer) {
             Ok(0) | Err(_) => break,
             Ok(count) => {
-                shared.transfer_bytes.fetch_add(count as u64, Ordering::AcqRel);
+                shared
+                    .transfer_bytes
+                    .fetch_add(count as u64, Ordering::AcqRel);
             }
         }
     }
 }
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-    !needle.is_empty() && haystack.windows(needle.len()).any(|window| window == needle)
+    !needle.is_empty()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -472,7 +477,6 @@ fn spawn_agent(
         .env("STATE_DIR", &dirs.state)
         .env("TMPDIR", &dirs.scratch)
         .env("ALLOW_ROOT", "1")
-        .env("LANDLOCK", "off")
         .env("POOL_SIZE", "1")
         .env("HEARTBEAT_INTERVAL_SEC", "10")
         .env("PROBE_TIMEOUT_SEC", "1")
@@ -482,6 +486,9 @@ fn spawn_agent(
         .env("RATE_LIMIT_ENABLED", "0")
         .env("ACCESS_LOG", "0")
         .env("LOG_LEVEL", "off");
+    if !extra.iter().any(|(name, _)| *name == "LANDLOCK") {
+        command.env("LANDLOCK", landlock::mode());
+    }
     for &(name, value) in extra {
         command.env(name, value);
     }
@@ -549,7 +556,7 @@ fn real_agent_serves_catalog_ranges_and_stops_cleanly() {
         .env("STATE_DIR", &state)
         .env("TMPDIR", &scratch)
         .env("ALLOW_ROOT", "1")
-        .env("LANDLOCK", "off")
+        .env("LANDLOCK", landlock::mode())
         .env("POOL_SIZE", "1")
         .env("HEARTBEAT_INTERVAL_SEC", "10")
         .env("PROBE_TIMEOUT_SEC", "1")
@@ -564,7 +571,10 @@ fn real_agent_serves_catalog_ranges_and_stops_cleanly() {
     let mut child = ChildGuard::new(command.spawn().unwrap());
 
     assert!(
-        wait_until(|| scratch.join("status.json").exists(), Duration::from_secs(10)),
+        wait_until(
+            || scratch.join("status.json").exists(),
+            Duration::from_secs(10)
+        ),
         "health status was not written"
     );
     let health = Command::new(binary)
@@ -599,8 +609,14 @@ fn real_agent_serves_catalog_ranges_and_stops_cleanly() {
     let response = hub.range_response().unwrap();
     let newline = response.iter().position(|byte| *byte == b'\n').unwrap();
     let header: serde_json::Value = serde_json::from_slice(&response[..newline]).unwrap();
-    assert_eq!(header.get("ok").and_then(serde_json::Value::as_bool), Some(true));
-    assert_eq!(header.get("length").and_then(serde_json::Value::as_u64), Some(4));
+    assert_eq!(
+        header.get("ok").and_then(serde_json::Value::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        header.get("length").and_then(serde_json::Value::as_u64),
+        Some(4)
+    );
     assert_eq!(
         header.get("total").and_then(serde_json::Value::as_u64),
         Some(FILE_SIZE as u64)
@@ -844,7 +860,12 @@ fn unwritable_state_with_a_limit_exits_with_the_reason() {
     let dirs = AgentDirs::new();
     std::fs::remove_dir(&dirs.state).unwrap();
     std::fs::write(&dirs.state, b"not a directory").unwrap();
-    let mut child = spawn_agent(&dirs, &hub, &cert, &[("DAILY_LIMIT_GB", "1")]);
+    let mut child = spawn_agent(
+        &dirs,
+        &hub,
+        &cert,
+        &[("DAILY_LIMIT_GB", "1"), ("HUB_CA_FILE", "")],
+    );
     let status = wait_for_child(&mut child.child, Duration::from_secs(10));
     let (_, stderr) = child_output(&mut child);
     assert!(!status.success(), "agent unexpectedly started");
@@ -852,7 +873,10 @@ fn unwritable_state_with_a_limit_exits_with_the_reason() {
         stderr.contains(dirs.state.to_string_lossy().as_ref()),
         "startup error did not name the state directory: {stderr}"
     );
-    assert!(stderr.contains("usage"), "startup error lacked the cause: {stderr}");
+    assert!(
+        stderr.contains("usage"),
+        "startup error lacked the cause: {stderr}"
+    );
 }
 
 #[test]
@@ -879,7 +903,10 @@ fn access_log_is_independent_and_controls_path_output() {
         .lines()
         .filter(|line| line.contains("access ") && line.contains("path="))
         .collect::<Vec<_>>();
-    assert!(!access.is_empty(), "access log was empty: {stdout} {stderr}");
+    assert!(
+        !access.is_empty(),
+        "access log was empty: {stdout} {stderr}"
+    );
     assert!(
         access.iter().any(|line| {
             line.contains("movie.mkv") && line.contains("bytes=") && line.contains("result=ok")
@@ -902,16 +929,21 @@ fn access_log_is_independent_and_controls_path_output() {
     );
     assert!(
         wait_until(
-            || quiet_hub.range_response().is_some()
-                && quiet_hub.error_responses().len() >= 2,
+            || quiet_hub.range_response().is_some() && quiet_hub.error_responses().len() >= 2,
             Duration::from_secs(20)
         ),
         "quiet range responses did not arrive"
     );
     let (status, stdout, stderr) = stop_agent(&mut quiet_child);
     assert!(status.success(), "quiet agent exit status was {status}");
-    assert!(!stdout.contains("path="), "path logged without access log: {stdout}");
-    assert!(!stderr.contains("path="), "path logged without access log: {stderr}");
+    assert!(
+        !stdout.contains("path="),
+        "path logged without access log: {stdout}"
+    );
+    assert!(
+        !stderr.contains("path="),
+        "path logged without access log: {stderr}"
+    );
 }
 
 #[test]
@@ -945,15 +977,17 @@ fn paused_file_closes_tunnels_and_removal_resumes() {
     let paused_heartbeats = hub.heartbeat_count();
     assert!(
         !wait_until(
-            || hub.tunnel_count() > paused_tunnels
-                || hub.heartbeat_count() > paused_heartbeats,
+            || hub.tunnel_count() > paused_tunnels || hub.heartbeat_count() > paused_heartbeats,
             Duration::from_secs(11)
         ),
         "paused agent contacted the hub"
     );
     std::fs::remove_file(dirs.state.join("paused")).unwrap();
     assert!(
-        wait_until(|| hub.tunnel_count() > paused_tunnels, Duration::from_secs(10)),
+        wait_until(
+            || hub.tunnel_count() > paused_tunnels,
+            Duration::from_secs(10)
+        ),
         "tunnel did not resume"
     );
     assert!(
@@ -1048,16 +1082,18 @@ fn saved_index_serves_while_the_first_rescan_is_blocked() {
         &cert,
         &[
             ("FFPROBE_PATH", probe.script.to_str().unwrap()),
+            // The probe is a shell script; the policy lets the probe run, but not its interpreter.
+            ("LANDLOCK", "off"),
             ("PROBE_TIMEOUT_SEC", "60"),
         ],
     );
     assert!(probe.wait_started(1), "rescan did not invoke the probe");
-    let served = wait_until(|| second_hub.range_response().is_some(), Duration::from_secs(10));
-    assert!(served, "saved index was not served during the rescan");
-    assert!(
-        probe.is_blocked(1),
-        "rescan ended before the range arrived"
+    let served = wait_until(
+        || second_hub.range_response().is_some(),
+        Duration::from_secs(10),
     );
+    assert!(served, "saved index was not served during the rescan");
+    assert!(probe.is_blocked(1), "rescan ended before the range arrived");
     probe.release(1);
     let (status, _, _) = stop_agent(&mut second);
     assert!(status.success(), "restarted agent exit status was {status}");
@@ -1165,6 +1201,8 @@ fn restart_keeps_the_old_catalog_private_until_the_first_scan_ends() {
         &[
             ("EXCLUDE_DIRS", "Private"),
             ("FFPROBE_PATH", probe.script.to_str().unwrap()),
+            // The probe is a shell script; the policy lets the probe run, but not its interpreter.
+            ("LANDLOCK", "off"),
             ("PROBE_TIMEOUT_SEC", "60"),
         ],
     );
@@ -1370,6 +1408,8 @@ fn unwritable_state_holds_the_old_list_back_and_names_the_cause() {
         &cert,
         &[
             ("FFPROBE_PATH", probe.script.to_str().unwrap()),
+            // The probe is a shell script; the policy lets the probe run, but not its interpreter.
+            ("LANDLOCK", "off"),
             ("PROBE_TIMEOUT_SEC", "60"),
             ("LOG_LEVEL", "warn"),
         ],
@@ -1405,6 +1445,8 @@ fn failing_hub_gets_one_early_heartbeat_per_scan() {
         &cert,
         &[
             ("FFPROBE_PATH", probe.script.to_str().unwrap()),
+            // The probe is a shell script; the policy lets the probe run, but not its interpreter.
+            ("LANDLOCK", "off"),
             ("PROBE_TIMEOUT_SEC", "60"),
         ],
     );
@@ -1503,7 +1545,7 @@ fn configuration_errors_name_the_variable_and_the_reason() {
             "Configuration error: HUB_URL: invalid authority or userinfo",
         ),
     ] {
-        let mut agent = spawn_agent(&dirs, &hub, &cert, &[(name, value)]);
+        let mut agent = spawn_agent(&dirs, &hub, &cert, &[(name, value), ("HUB_CA_FILE", "")]);
         let status = wait_for_child(&mut agent.child, Duration::from_secs(10));
         let (stdout, stderr) = child_output(&mut agent);
         assert_eq!(status.code(), Some(2));
@@ -1534,12 +1576,7 @@ fn database_in_the_root_folder_is_read_under_landlock() {
     let database = "/kino-root.db";
     std::fs::copy(&built, database).expect("scripts/check.Dockerfile creates /kino-root.db");
     let hub = AgentHub::start(&cert);
-    let mut agent = spawn_agent(
-        &dirs,
-        &hub,
-        &cert,
-        &[("JELLYFIN_DB", database), ("LANDLOCK", "require")],
-    );
+    let mut agent = spawn_agent(&dirs, &hub, &cert, &[("JELLYFIN_DB", database)]);
     let read = wait_until(
         || {
             hub.heartbeats()
@@ -1572,6 +1609,8 @@ fn every_scan_reads_the_media_server_ids_again() {
         &[
             ("JELLYFIN_DB", database.to_str().unwrap()),
             ("FFPROBE_PATH", probe.script.to_str().unwrap()),
+            // The probe is a shell script; the policy lets the probe run, but not its interpreter.
+            ("LANDLOCK", "off"),
             ("PROBE_TIMEOUT_SEC", "60"),
         ],
     );
@@ -1600,6 +1639,9 @@ fn every_scan_reads_the_media_server_ids_again() {
 
 #[test]
 fn missing_media_folder_below_the_file_system_root_is_named() {
+    if landlock::skip_requested() {
+        return;
+    }
     let cert = make_cert();
     let dirs = AgentDirs::new();
     let hub = AgentHub::start(&cert);
@@ -1607,11 +1649,7 @@ fn missing_media_folder_below_the_file_system_root_is_named() {
         &dirs,
         &hub,
         &cert,
-        &[
-            ("TV_DIR", "/kino-missing-tv"),
-            ("LANDLOCK", "auto"),
-            ("LOG_LEVEL", "warn"),
-        ],
+        &[("TV_DIR", "/kino-missing-tv"), ("LOG_LEVEL", "warn")],
     );
     assert!(
         wait_until(|| hub.catalog_seen(), Duration::from_secs(25)),
