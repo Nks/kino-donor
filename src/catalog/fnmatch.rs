@@ -136,10 +136,7 @@ fn split_chunks(chars: &[char], start: usize, end: usize) -> Vec<Vec<char>> {
     } else {
         start.saturating_add(1)
     };
-    loop {
-        let Some(hyphen) = find_hyphen(chars, k, end) else {
-            break;
-        };
+    while let Some(hyphen) = find_hyphen(chars, k, end) {
         chunks.push(slice_chars(chars, i, hyphen));
         i = hyphen.saturating_add(1);
         k = hyphen.saturating_add(3);

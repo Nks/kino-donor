@@ -12,7 +12,6 @@ use crate::usage::PauseReason;
 const DEFAULT_RTT_MS: f64 = 20.0;
 const FAILURE_SPREAD: f64 = 0.2;
 const WAIT_SLICE: Duration = Duration::from_secs(1);
-const BLOCKED_WAIT_SLICE: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Clone, Copy)]
 pub struct HeartbeatSettings {
@@ -329,7 +328,7 @@ pub fn beats(ctx: HeartbeatCtx<'_>) {
         }
         let now = Instant::now();
         let wait = if state.blocked {
-            BLOCKED_WAIT_SLICE
+            WAIT_SLICE
         } else {
             WAIT_SLICE.min(
                 state

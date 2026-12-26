@@ -166,10 +166,10 @@ fn decode_utf8_ignore(bytes: &[u8]) -> String {
             }
             Err(error) => {
                 let valid_up_to = error.valid_up_to();
-                if let Some(valid_bytes) = remaining.get(..valid_up_to) {
-                    if let Ok(valid) = std::str::from_utf8(valid_bytes) {
-                        output.push_str(valid);
-                    }
+                if let Some(valid_bytes) = remaining.get(..valid_up_to)
+                    && let Ok(valid) = std::str::from_utf8(valid_bytes)
+                {
+                    output.push_str(valid);
                 }
                 let skip = match error.error_len() {
                     Some(length) => length,

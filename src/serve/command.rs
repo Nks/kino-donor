@@ -4,11 +4,10 @@ use std::path::Path;
 use serde_json::{Map, Value};
 
 use crate::fsroot::normalize_rel;
-use crate::types::Kind;
+use crate::types::{Kind, VIDEO_EXTENSIONS};
 
 const MAX_LINE_BYTES: usize = 8 * 1024;
 const DEFAULT_MAX_BYTES: usize = 5 * 1024 * 1024;
-const VIDEO_EXTENSIONS: [&str; 7] = ["mkv", "mp4", "m4v", "avi", "ts", "webm", "mov"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {

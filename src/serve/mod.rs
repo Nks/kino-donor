@@ -13,7 +13,7 @@ use crate::fsroot::{FileId, FsError, MediaRoot, OpenFile, normalize_rel};
 use crate::media::subs::{self, SubsCtx, SubsError, SubsReply};
 use crate::serve::command::{Command, WireError};
 use crate::serve::range::{RangeCtx, RangeOutcome, serve_file};
-use crate::types::Kind;
+use crate::types::{Kind, VIDEO_EXTENSIONS};
 
 pub mod command;
 pub mod permits;
@@ -21,7 +21,6 @@ pub mod range;
 pub mod ratelimit;
 
 const REPLY_BUFFER_BYTES: usize = 16 * 1024;
-const VIDEO_EXTENSIONS: [&str; 7] = ["mkv", "mp4", "m4v", "avi", "ts", "webm", "mov"];
 const SUBTITLE_EXTENSIONS: [&str; 4] = ["srt", "ass", "ssa", "vtt"];
 
 pub fn handle_line(app: &App, out: &mut dyn Write, line: &[u8]) -> io::Result<()> {
