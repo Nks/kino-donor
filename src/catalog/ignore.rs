@@ -98,6 +98,7 @@ impl fmt::Display for Limit {
 pub struct KinoIgnore {
     /// The caller applies the rule that an empty root `.kinoignore` does not hide the root.
     pub skip_all: bool,
+    pub unusable: bool,
     pub rules: Vec<Rule>,
 }
 
@@ -105,6 +106,7 @@ impl KinoIgnore {
     pub fn unreadable() -> Self {
         Self {
             skip_all: true,
+            unusable: true,
             rules: Vec::new(),
         }
     }
@@ -112,6 +114,7 @@ impl KinoIgnore {
     fn hidden(scope: &[String]) -> Self {
         Self {
             skip_all: true,
+            unusable: true,
             rules: vec![Rule {
                 scope: new_scope(scope, Source::File, &LOADED_BYTES),
                 pattern: Arc::from("*"),
@@ -262,7 +265,7 @@ fn parse_within_limits(
     if bytes.is_empty() {
         return Ok(KinoIgnore {
             skip_all: true,
-            rules: Vec::new(),
+            ..KinoIgnore::default()
         });
     }
     let text = decode_utf8_ignore(bytes);

@@ -1307,9 +1307,10 @@ pub(crate) fn read_ignore(root: &MediaRoot, path: &Path) -> (IgnoreLoad, Option<
     let Some(scope) = path_scope(path) else {
         return (unreadable_ignore(&ignore_path), scanned);
     };
+    let ignore = parse_kinoignore(&bytes, &scope);
     let loaded = IgnoreLoad {
-        ignore: parse_kinoignore(&bytes, &scope),
-        unreadable: false,
+        unreadable: ignore.unusable,
+        ignore,
     };
     (loaded, scanned)
 }
