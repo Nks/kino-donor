@@ -7,6 +7,7 @@ use std::time::Duration;
 use log::LevelFilter;
 use zeroize::{Zeroize, Zeroizing};
 
+const DEFAULT_MBPS: f64 = 300.0;
 const MAX_DURATION_SECONDS: f64 = 366.0 * 24.0 * 60.0 * 60.0;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -670,16 +671,21 @@ impl<'a> Parser<'a> {
         Ok(Secret::from(token.as_str()))
     }
 
-    fn pledged_mbps(&self) -> Result<f64, ConfigError> {
+    fn pledged_mbps(&mut self) -> Result<f64, ConfigError> {
         for name in ["PLEDGED_MBPS", "RATE_LIMIT_MBPS", "MAX_MBPS"] {
             if let Some(raw) = self.string(name)? {
                 if raw.trim_start().starts_with('-') {
                     return Err(config_error(name, "must not be negative"));
                 }
-                return Ok(parse_pledged_mbps(Some(raw.as_str()), 300.0));
+                return Ok(leading_mbps(&raw).unwrap_or_else(|| {
+                    self.warnings.push(format!(
+                        "{name} does not start with a number, using {DEFAULT_MBPS} Mbps"
+                    ));
+                    DEFAULT_MBPS
+                }));
             }
         }
-        Ok(300.0)
+        Ok(DEFAULT_MBPS)
     }
 }
 
@@ -695,9 +701,10 @@ fn valid_token_byte(byte: u8) -> bool {
 }
 
 pub fn parse_pledged_mbps(raw: Option<&str>, default: f64) -> f64 {
-    let Some(raw) = raw else {
-        return default;
-    };
+    raw.and_then(leading_mbps).unwrap_or(default)
+}
+
+fn leading_mbps(raw: &str) -> Option<f64> {
     let mut chars = raw.trim_start().chars().peekable();
     let mut number = String::new();
     while chars.peek().is_some_and(|ch| ch.is_ascii_digit()) {
@@ -706,7 +713,7 @@ pub fn parse_pledged_mbps(raw: Option<&str>, default: f64) -> f64 {
         }
     }
     if number.is_empty() {
-        return default;
+        return None;
     }
     if chars.peek().is_some_and(|ch| *ch == '.' || *ch == ',') {
         let _ = chars.next();
@@ -719,10 +726,7 @@ pub fn parse_pledged_mbps(raw: Option<&str>, default: f64) -> f64 {
             }
         }
     }
-    match number.parse::<f64>() {
-        Ok(value) if value >= 0.0 => value,
-        _ => default,
-    }
+    number.parse::<f64>().ok()
 }
 
 fn parse_hub_url(raw: &str, allow_http: bool) -> Result<HubUrl, ConfigError> {

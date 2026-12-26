@@ -252,6 +252,22 @@ fn pledged_aliases_and_precedence_match_python() {
 }
 
 #[test]
+fn unusable_speed_limits_warn_about_the_default() {
+    for name in ["PLEDGED_MBPS", "RATE_LIMIT_MBPS", "MAX_MBPS"] {
+        for raw in [".5", "~50", "fast"] {
+            let (config, warnings) = parse_with_token(&[(name, raw)]).unwrap();
+            assert_eq!(config.pledged_mbps, 300.0);
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert!(warnings[0].contains(name) && warnings[0].contains("300"));
+        }
+    }
+    for raw in ["", "0", "50 mbps"] {
+        let (_, warnings) = parse_with_token(&[("PLEDGED_MBPS", raw)]).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+}
+
+#[test]
 fn all_pledged_vector_cases_pass() {
     let vectors: Vec<Value> = serde_json::from_str(include_str!("vectors/mbps.json")).unwrap();
     for vector in vectors {
