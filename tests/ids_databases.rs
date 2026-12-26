@@ -186,21 +186,96 @@ fn lookup_in_root_requires_full_path_and_matching_size() {
     );
 }
 
+fn overwrite_parts_page(path: &Path, table: &str, insert_rows: &str) {
+    let connection = Connection::open(path).unwrap();
+    connection
+        .execute_batch("PRAGMA page_size = 512; VACUUM;")
+        .unwrap();
+    connection.execute_batch(insert_rows).unwrap();
+    let page_size: i64 = connection
+        .query_row("PRAGMA page_size", [], |row| row.get(0))
+        .unwrap();
+    let root_page: i64 = connection
+        .query_row(
+            "SELECT rootpage FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            [table],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let page_count: i64 = connection
+        .query_row("PRAGMA page_count", [], |row| row.get(0))
+        .unwrap();
+    let page = connection
+        .query_row(
+            "SELECT pageno FROM dbstat
+             WHERE name = ?1
+               AND pageno > (SELECT rootpage FROM sqlite_master WHERE name = ?1)
+             ORDER BY pageno DESC
+             LIMIT 1",
+            [table],
+            |row| row.get(0),
+        )
+        .unwrap_or(page_count);
+    if page <= root_page {
+        panic!("parts table has no later page");
+    }
+    drop(connection);
+
+    let page_size = usize::try_from(page_size).unwrap();
+    let page = usize::try_from(page).unwrap();
+    let start = (page - 1) * page_size;
+    let mut bytes = fs::read(path).unwrap();
+    bytes
+        .get_mut(start..start + page_size)
+        .unwrap()
+        .fill(0xff);
+    fs::write(path, bytes).unwrap();
+
+    let connection = Connection::open(path).unwrap();
+    let mut statement = connection
+        .prepare(&format!("SELECT * FROM {table}"))
+        .unwrap();
+    let mut rows = statement.query([]).unwrap();
+    loop {
+        match rows.next() {
+            Ok(Some(_)) => {}
+            Ok(None) => panic!("parts table did not fail while reading"),
+            Err(_) => break,
+        }
+    }
+}
+
 #[test]
 fn truncated_databases_return_none() {
     let temp = tempfile::tempdir().unwrap();
     let plex_path = temp.path().join("plex.db");
     plex_database(&plex_path, true, false);
-    let mut bytes = fs::read(&plex_path).unwrap();
-    bytes.truncate(100);
-    fs::write(&plex_path, bytes).unwrap();
+    overwrite_parts_page(
+        &plex_path,
+        "media_parts",
+        "WITH RECURSIVE cnt(x) AS (
+             SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 200
+         )
+         INSERT INTO media_parts (file, media_item_id, size)
+         SELECT printf('/media/%d.mkv', x), 10, 100 FROM cnt;",
+    );
     assert!(plex::load(&plex_path).is_none());
 
     let jellyfin_path = temp.path().join("jellyfin.db");
     jellyfin_database(&jellyfin_path, true, false);
-    let mut bytes = fs::read(&jellyfin_path).unwrap();
-    bytes.truncate(100);
-    fs::write(&jellyfin_path, bytes).unwrap();
+    overwrite_parts_page(
+        &jellyfin_path,
+        "BaseItems",
+        "WITH RECURSIVE cnt(x) AS (
+             SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 200
+         )
+         INSERT INTO BaseItems (Id, Type, Path, SeriesId, Size, IsVirtualItem)
+         SELECT printf('extra-%d', x),
+                'MediaBrowser.Controller.Entities.Movies.Movie',
+                printf('/media/extra/%d.mkv', x),
+                NULL, 100, 0
+         FROM cnt;",
+    );
     assert!(jellyfin::load(&jellyfin_path).is_none());
 }
 
