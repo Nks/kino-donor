@@ -513,7 +513,7 @@ fn collect(
     if (ctx.is_stopped)() {
         return Err(SubsError::Stopped);
     }
-    let beside = tracks.len();
+    let mut delivered = false;
     for (path, wanted) in output_tracks {
         let Ok(metadata) = std::fs::symlink_metadata(&path) else {
             *left_out += 1;
@@ -526,7 +526,7 @@ fn collect(
         if metadata.len() == 0 {
             continue;
         }
-        if metadata.len() <= 8 || metadata.len() > max_track_bytes as u64 {
+        if metadata.len() <= 8 {
             *left_out += 1;
             continue;
         }
@@ -534,10 +534,19 @@ fn collect(
             *left_out += 1;
             continue;
         };
+        let fits = usize::try_from(metadata.len()).is_ok_and(|size| {
+            size <= max_track_bytes && total_bytes.saturating_add(size) <= MAX_SUB_TOTAL_BYTES
+        });
+        if !fits {
+            delivered = true;
+            *left_out += 1;
+            continue;
+        }
         let Some(raw) = read_capped(file, metadata.len(), 9, max_track_bytes, total_bytes) else {
             *left_out += 1;
             continue;
         };
+        delivered = true;
         let track = SubTrack {
             ext: wanted.ext,
             lang: wanted.lang,
@@ -551,7 +560,7 @@ fn collect(
             *left_out += 1;
         }
     }
-    if tracks.len() == beside {
+    if !delivered {
         ctx.failures.remember(key, None, cost);
     }
     Ok(ok_reply(tracks))
