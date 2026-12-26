@@ -1141,7 +1141,6 @@ fn a_film_swapped_between_the_two_tools_is_refused() {
                 };
                 extract(&ctx, &root, "movie.mp4", MAX_SUB_TRACK_BYTES).unwrap()
             });
-            let deadline = std::time::Instant::now() + Duration::from_secs(8);
             let mut opened = loop {
                 let opened = std::os::unix::fs::OpenOptionsExt::custom_flags(
                     std::fs::OpenOptions::new().write(true),
@@ -1151,10 +1150,7 @@ fn a_film_swapped_between_the_two_tools_is_refused() {
                 if let Ok(opened) = opened {
                     break opened;
                 }
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "ffprobe did not start"
-                );
+                assert!(!extraction.is_finished(), "ffprobe did not start");
                 std::thread::sleep(Duration::from_millis(5));
             };
             if swap {
