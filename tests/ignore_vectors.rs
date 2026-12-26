@@ -279,10 +279,10 @@ proptest! {
 }
 
 #[test]
-fn star_heavy_patterns_finish_in_linear_time() {
+fn separated_stars_finish_in_linear_time() {
     let name = "a".repeat(8192);
-    let pattern = "*".repeat(8192);
+    let pattern = "*a".repeat(30) + "*b";
     let started = Instant::now();
-    assert!(fnmatchcase(&name, &pattern));
+    assert!(!fnmatchcase(&name, &pattern));
     assert!(started.elapsed() < Duration::from_secs(5));
 }

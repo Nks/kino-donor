@@ -1,4 +1,4 @@
-use crate::catalog::fnmatch::fnmatchcase;
+use crate::catalog::fnmatch::Pattern;
 use crate::catalog::junk::is_junk;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -7,6 +7,8 @@ pub struct Rule {
     pub pattern: String,
     pub anchored: bool,
     pub dir_only: bool,
+    compiled: Pattern,
+    descendants: Pattern,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -114,11 +116,15 @@ fn parse_pattern_to_rule(raw_pattern: &str, scope: &[String]) -> Option<Rule> {
         return None;
     }
     let anchored = leading_slash || cleaned.contains('/');
+    let compiled = Pattern::new(&cleaned);
+    let descendants = Pattern::new(&format!("{cleaned}/*"));
     Some(Rule {
         scope: scope.to_vec(),
         pattern: cleaned,
         anchored,
         dir_only,
+        compiled,
+        descendants,
     })
 }
 
@@ -212,8 +218,7 @@ fn match_rule(parts: &[String], rule: &Rule, is_dir: bool) -> bool {
         };
         if !rule.dir_only {
             let joined = sub.join("/");
-            let descendants = format!("{}/*", rule.pattern);
-            if fnmatchcase(&joined, &rule.pattern) || fnmatchcase(&joined, &descendants) {
+            if rule.compiled.matches(&joined) || rule.descendants.matches(&joined) {
                 return true;
             }
         }
@@ -228,7 +233,7 @@ fn match_rule(parts: &[String], rule: &Rule, is_dir: bool) -> bool {
             if rule.dir_only && index >= max_dir_index {
                 break;
             }
-            if fnmatchcase(&accumulated, &rule.pattern) {
+            if rule.compiled.matches(&accumulated) {
                 return true;
             }
         }
@@ -241,7 +246,7 @@ fn match_rule(parts: &[String], rule: &Rule, is_dir: bool) -> bool {
     };
     sub.iter()
         .take(count)
-        .any(|part| fnmatchcase(part, &rule.pattern))
+        .any(|part| rule.compiled.matches(part))
 }
 
 pub fn is_excluded(parts: &[&str], rules: &[Rule], is_dir: bool, size: Option<u64>) -> bool {

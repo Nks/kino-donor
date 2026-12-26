@@ -42,26 +42,12 @@ pub fn serve_file(
         return Ok(no_transfer());
     }
     let end = end.min(size - 1);
-    let Some(length) = end
-        .checked_sub(start)
-        .and_then(|value| value.checked_add(1))
-    else {
-        write_error(out, "invalid_range")?;
-        return Ok(no_transfer());
-    };
-    writeln!(
-        out,
-        "{{\"ok\": true, \"length\": {length}, \"total\": {size}}}"
-    )?;
+    let length = end - start + 1;
+    let header = format!("{{\"ok\": true, \"length\": {length}, \"total\": {size}}}\n");
+    out.write_all(header.as_bytes())?;
 
     let started = Instant::now();
     let chunk_size = ctx.limiter.chunk_size();
-    if chunk_size == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "empty rate limit chunk",
-        ));
-    }
     let mut buffer = vec![0_u8; chunk_size];
     let mut sent = 0_u64;
     let mut remaining = length;
@@ -84,15 +70,19 @@ pub fn serve_file(
         }
         let count = read as u64;
         let _ = ctx.limiter.consume(read, ctx.stop);
+        if ctx.stop.is_set() || (ctx.is_blocked)() {
+            break;
+        }
         let written = chunk
             .get(..read)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid positioned read"))?;
-        out.write_all(written)?;
         (ctx.on_bytes)(count);
+        out.write_all(written)?;
         sent += count;
         remaining -= count;
         offset += count;
     }
+    out.flush()?;
     let complete = remaining == 0;
     let ended = Instant::now();
     let elapsed = ended.saturating_duration_since(started);
@@ -107,7 +97,9 @@ pub fn serve_file(
 }
 
 fn write_error(out: &mut impl Write, error: &str) -> io::Result<()> {
-    writeln!(out, "{{\"ok\": false, \"error\": \"{error}\"}}")
+    let line = format!("{{\"ok\": false, \"error\": \"{error}\"}}\n");
+    out.write_all(line.as_bytes())?;
+    out.flush()
 }
 
 fn no_transfer() -> RangeOutcome {

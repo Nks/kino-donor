@@ -45,5 +45,8 @@
 {"in":{"is_dir":false,"parts":["x","coo","file"],"raw":"[ab]oo"},"out":{"excluded":false,"patterns":["[ab]oo"]}},
 {"in":{"is_dir":false,"parts":["foo"],"raw":"foo/"},"out":{"excluded":false,"patterns":["foo/"]}},
 {"in":{"is_dir":false,"parts":["a","foo"],"raw":"foo/"},"out":{"excluded":false,"patterns":["foo/"]}},
-{"in":{"is_dir":false,"parts":["foo","bar"],"raw":"foo/bar/"},"out":{"excluded":false,"patterns":["foo/bar/"]}}
+{"in":{"is_dir":false,"parts":["foo","bar"],"raw":"foo/bar/"},"out":{"excluded":false,"patterns":["foo/bar/"]}},
+{"in":{"is_dir":false,"parts":["a","b","file"],"raw":"/a*file"},"out":{"excluded":true,"patterns":["/a*file"]}},
+{"in":{"is_dir":false,"parts":["a","b","x.mkv"],"raw":"a/*.mkv"},"out":{"excluded":true,"patterns":["a/*.mkv"]}},
+{"in":{"is_dir":false,"parts":["a","b","file"],"raw":"a/*.mkv"},"out":{"excluded":false,"patterns":["a/*.mkv"]}}
 ]

@@ -56,7 +56,14 @@ RUN if printf 'int main(void){return 0;}\n' > /tmp/sp.c && gcc -static-pie -O2 -
  && make install \
  && strip /usr/local/bin/ffmpeg /usr/local/bin/ffprobe \
  && install -d /usr/local/share/licenses/ffmpeg \
- && cp COPYING.LGPLv2.1 /usr/local/share/licenses/ffmpeg/
+ && cp COPYING.LGPLv2.1 /usr/local/share/licenses/ffmpeg/ \
+ && printf '%s\n' \
+      "Version: ${FFMPEG_VERSION}" \
+      "Source URL: https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz" \
+      "SHA256: ${FFMPEG_SHA256}" \
+      > /usr/local/share/licenses/ffmpeg/SOURCE \
+ && /usr/local/bin/ffmpeg -hide_banner -version > /usr/local/share/licenses/ffmpeg/VERSION \
+ && /usr/local/bin/ffmpeg -hide_banner -version | awk '/^configuration:/ { sub(/^configuration: /, ""); print "Configure command: ./configure " $0 }' > /usr/local/share/licenses/ffmpeg/CONFIGURE
 
 # Build-time corpus test: Alpine's full ffmpeg generates a corpus, the
 # binaries built above probe and extract it through the fd: protocol.
@@ -70,3 +77,57 @@ COPY tests/image/ffmpeg-corpus.sh /tests/ffmpeg-corpus.sh
 ENV KINO_FFMPEG=/opt/kino/ffmpeg KINO_FFPROBE=/opt/kino/ffprobe
 
 RUN sh /tests/ffmpeg-corpus.sh
+
+# Build natively for each target platform. Alpine's host target is the
+# corresponding musl target and links the final binary statically.
+FROM rust:1.100.0-alpine@sha256:8d0e82abfdf9a38071e07cabc5afba4ddbe077631a80e4e742a760c38beadc33 AS rust
+
+ENV RUSTUP_TOOLCHAIN=1.100.0 \
+    CARGO_TARGET_DIR=/target
+
+RUN apk add --no-cache build-base jq
+WORKDIR /src
+COPY . /src
+
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,target=/target,sharing=locked \
+    cargo build --release --locked \
+ && cp /target/release/kino-donor /kino-donor \
+ && chmod 0755 /kino-donor \
+ && mkdir -p /licenses \
+ && if [ -f /src/LICENSE ]; then cp /src/LICENSE /licenses/MIT; fi \
+ && cargo metadata --format-version 1 --locked > /cargo-metadata.json \
+ && printf 'name\tversion\tlicense\n' > /licenses/third-party.txt \
+ && jq -r '.packages[] | select(.name != "kino-donor") | [.name, .version, (.license // "NOASSERTION")] | @tsv' /cargo-metadata.json | sort >> /licenses/third-party.txt
+
+FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS rootfs
+
+RUN install -d -m 1777 /state /tmp && chmod 1777 /state /tmp
+
+FROM scratch
+
+LABEL org.opencontainers.image.title="kino-donor" \
+      org.opencontainers.image.description="Rust donor agent with restricted media tools" \
+      org.opencontainers.image.version="3.0.0" \
+      org.opencontainers.image.source="https://github.com/Nks/kino-donor"
+
+COPY --from=rust /kino-donor /kino-donor
+COPY --from=ffmpeg /usr/local/bin/ffmpeg /usr/local/bin/ffprobe /usr/local/bin/
+COPY --from=ffmpeg /usr/local/share/licenses/ffmpeg/ /licenses/ffmpeg/
+COPY --from=rust /licenses/ /licenses/
+COPY --from=rootfs /state /state
+COPY --from=rootfs /tmp /tmp
+
+# BusyBox and musl are bind-mounted only for this build step; neither is
+# copied into the final image. COPY cannot preserve these directory modes.
+SHELL ["/tmp/busybox", "sh", "-c"]
+RUN --mount=type=bind,from=rootfs,source=/bin/busybox,target=/tmp/busybox \
+    --mount=type=bind,from=rootfs,source=/lib,target=/lib \
+    /tmp/busybox mkdir -p /state /tmp && \
+    /tmp/busybox chmod 1777 /state /tmp
+
+USER 65532:65532
+ENTRYPOINT ["/kino-donor"]
+CMD ["run"]
+HEALTHCHECK --interval=60s --start-period=120s CMD ["/kino-donor", "healthcheck"]

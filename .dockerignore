@@ -1,5 +1,12 @@
 *
 !Dockerfile
+!Cargo.toml
+!Cargo.lock
+!src/
+!src/**
 !tests/
 !tests/image/
 !tests/image/ffmpeg-corpus.sh
+!LICENSE
+.env*
+donor_token.txt

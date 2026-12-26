@@ -1,1 +1,4 @@
 /target
+.env*
+.env.example
+donor_token.txt

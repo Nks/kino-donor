@@ -12,7 +12,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use kino_donor::config::{Config, ConfigError, parse_pledged_mbps};
+use kino_donor::config::{Config, ConfigError, LandlockMode, LogFormat, parse_pledged_mbps};
 use log::LevelFilter;
 use serde_json::Value;
 
@@ -64,7 +64,7 @@ fn defaults_cover_every_variable() {
     assert_eq!(config.log_level, LevelFilter::Info);
     assert_eq!(config.state_dir, PathBuf::from("/state"));
     assert_eq!(config.tmpdir, PathBuf::from("/tmp"));
-    assert_eq!(config.log_format, "text");
+    assert_eq!(config.log_format, LogFormat::Text);
     assert_eq!(config.ffmpeg_path, PathBuf::from("/usr/local/bin/ffmpeg"));
     assert_eq!(config.ffprobe_path, PathBuf::from("/usr/local/bin/ffprobe"));
     assert_eq!(config.probe_timeout, Duration::from_secs(20));
@@ -73,7 +73,7 @@ fn defaults_cover_every_variable() {
     assert!(config.scan_yield_to_streams);
     assert_eq!(config.root_missing_grace, Duration::from_secs(21_600));
     assert_eq!(config.hub_ca_file, None);
-    assert_eq!(config.landlock, "auto");
+    assert_eq!(config.landlock, LandlockMode::Auto);
     assert!(!config.allow_root);
     assert_eq!(config.child_memory_limit_mb, 512);
     assert_eq!(config.daily_limit_gb, 0.0);
@@ -319,4 +319,224 @@ fn hub_validation_rejects_userinfo_query_and_fragment_without_echoing_input() {
         assert!(!error.to_string().contains("super-secret"));
         assert!(!error.to_string().contains(hub));
     }
+}
+
+#[test]
+fn blank_values_use_defaults() {
+    let names = [
+        "HUB_URL",
+        "ALLOW_INSECURE_HTTP",
+        "PLEDGED_MBPS",
+        "RATE_LIMIT_MBPS",
+        "MAX_MBPS",
+        "RATE_LIMIT_ENABLED",
+        "POOL_SIZE",
+        "MAX_ACTIVE_TRANSFERS",
+        "MAX_SUB_EXTRACTIONS",
+        "TRANSFER_SEMAPHORE_TIMEOUT_SEC",
+        "HEARTBEAT_INTERVAL_SEC",
+        "RESCAN_INTERVAL_SEC",
+        "MTIME_CHECK_INTERVAL_SEC",
+        "CATALOG_REFRESH_INTERVAL_SEC",
+        "PAUSED_CATALOG_RETRY_SEC",
+        "PROBE_CACHE_FLUSH_EVERY",
+        "PROBE_FAIL_RETRY_SEC",
+        "SUB_FAIL_RETRY_SEC",
+        "POOL_BACKOFF_BASE_SEC",
+        "POOL_BACKOFF_MAX_SEC",
+        "AUTH_REVOKED_RETRY_SEC",
+        "MOVIES_DIR",
+        "TV_DIR",
+        "EXCLUDE_DIRS",
+        "PLEX_DB",
+        "JELLYFIN_DB",
+        "PROBE_CACHE",
+        "ALLOWLIST_CACHE",
+        "LOG_LEVEL",
+        "STATE_DIR",
+        "TMPDIR",
+        "LOG_FORMAT",
+        "FFMPEG_PATH",
+        "FFPROBE_PATH",
+        "PROBE_TIMEOUT_SEC",
+        "SUB_MIN_READ_MBYTES_PER_SEC",
+        "SUB_TIMEOUT_MAX_SEC",
+        "SCAN_YIELD_TO_STREAMS",
+        "ROOT_MISSING_GRACE_SEC",
+        "HUB_CA_FILE",
+        "LANDLOCK",
+        "ALLOW_ROOT",
+        "CHILD_MEMORY_LIMIT_MB",
+        "DAILY_LIMIT_GB",
+        "MONTHLY_LIMIT_GB",
+        "ACTIVE_HOURS",
+        "TZ",
+        "ACCESS_LOG",
+        "DONOR_TOKEN_FILE",
+    ];
+    for name in names {
+        let (_, warnings) = parse_with_token(&[(name, " \t")]).unwrap();
+        assert!(warnings.is_empty(), "{name}");
+    }
+    let (config, _) = parse_with_token(&[
+        ("POOL_SIZE", ""),
+        ("LOG_LEVEL", " "),
+        ("TZ", ""),
+        ("LANDLOCK", ""),
+        ("LOG_FORMAT", ""),
+        ("RATE_LIMIT_ENABLED", ""),
+        ("ALLOW_ROOT", ""),
+    ])
+    .unwrap();
+    assert_eq!(config.pool_size, 8);
+    assert_eq!(config.log_level, LevelFilter::Info);
+    assert_eq!(config.tz, "UTC");
+    assert_eq!(config.landlock, LandlockMode::Auto);
+    assert_eq!(config.log_format, LogFormat::Text);
+    assert!(config.rate_limit_enabled);
+    assert!(!config.allow_root);
+}
+
+#[test]
+fn positive_minimums_and_duration_maximum_are_enforced() {
+    let (config, warnings) = parse_with_token(&[
+        ("PROBE_TIMEOUT_SEC", "0"),
+        ("SUB_MIN_READ_MBYTES_PER_SEC", "0"),
+        ("SUB_TIMEOUT_MAX_SEC", "0"),
+        ("CHILD_MEMORY_LIMIT_MB", "0"),
+    ])
+    .unwrap();
+    assert_eq!(config.probe_timeout, Duration::from_secs(1));
+    assert_eq!(config.sub_min_read_mbytes_per_sec, 1.0);
+    assert_eq!(config.sub_timeout_max, Duration::from_secs(90));
+    assert_eq!(config.child_memory_limit_mb, 64);
+    for name in [
+        "PROBE_TIMEOUT_SEC",
+        "SUB_MIN_READ_MBYTES_PER_SEC",
+        "SUB_TIMEOUT_MAX_SEC",
+        "CHILD_MEMORY_LIMIT_MB",
+    ] {
+        assert!(warnings.iter().any(|warning| warning.contains(name)));
+    }
+    let durations = [
+        "TRANSFER_SEMAPHORE_TIMEOUT_SEC",
+        "HEARTBEAT_INTERVAL_SEC",
+        "RESCAN_INTERVAL_SEC",
+        "MTIME_CHECK_INTERVAL_SEC",
+        "CATALOG_REFRESH_INTERVAL_SEC",
+        "PAUSED_CATALOG_RETRY_SEC",
+        "PROBE_FAIL_RETRY_SEC",
+        "SUB_FAIL_RETRY_SEC",
+        "POOL_BACKOFF_BASE_SEC",
+        "POOL_BACKOFF_MAX_SEC",
+        "AUTH_REVOKED_RETRY_SEC",
+        "PROBE_TIMEOUT_SEC",
+        "SUB_TIMEOUT_MAX_SEC",
+        "ROOT_MISSING_GRACE_SEC",
+    ];
+    for name in durations {
+        let (config, warnings) = parse_with_token(&[(name, "1e20")]).unwrap();
+        assert_eq!(
+            duration_field(&config, name),
+            Duration::from_secs(31_622_400),
+            "{name}"
+        );
+        assert!(warnings.iter().any(|warning| warning.contains(name)));
+    }
+}
+
+#[test]
+fn invalid_limits_and_negative_pledges_are_errors() {
+    for name in ["DAILY_LIMIT_GB", "MONTHLY_LIMIT_GB"] {
+        for value in ["-1", "NaN", "inf", "-inf"] {
+            let error = parse_with_token(&[(name, value)]).unwrap_err();
+            assert_eq!(error.variable, name);
+        }
+    }
+    for name in ["PLEDGED_MBPS", "RATE_LIMIT_MBPS", "MAX_MBPS"] {
+        let error = parse_with_token(&[(name, " -5")]).unwrap_err();
+        assert_eq!(error.variable, name);
+    }
+    let (config, _) = parse_with_token(&[
+        ("DAILY_LIMIT_GB", "0"),
+        ("MONTHLY_LIMIT_GB", "0"),
+        ("PLEDGED_MBPS", "0"),
+    ])
+    .unwrap();
+    assert_eq!(config.daily_limit_gb, 0.0);
+    assert_eq!(config.monthly_limit_gb, 0.0);
+    assert_eq!(config.pledged_mbps, 0.0);
+}
+
+#[test]
+fn typed_formats_log_levels_and_time_zones_are_validated() {
+    let (config, _) = parse_with_token(&[
+        ("LOG_FORMAT", " JSON "),
+        ("LANDLOCK", " Require "),
+        ("LOG_LEVEL", "critical"),
+        ("TZ", "America/New_York"),
+        ("ACTIVE_HOURS", "01:00-02:00"),
+    ])
+    .unwrap();
+    assert_eq!(config.log_format, LogFormat::Json);
+    assert_eq!(config.landlock, LandlockMode::Require);
+    assert_eq!(config.log_level, LevelFilter::Error);
+    assert_eq!(config.tz, "America/New_York");
+    assert_eq!(config.active_hours, "01:00-02:00");
+    assert!(config.render().contains("LOG_FORMAT=json"));
+    assert!(config.render().contains("LANDLOCK=require"));
+    for (raw, expected) in [
+        ("CRITICAL", LevelFilter::Error),
+        ("FATAL", LevelFilter::Error),
+        ("NOTSET", LevelFilter::Trace),
+    ] {
+        let (config, _) = parse_with_token(&[("LOG_LEVEL", raw)]).unwrap();
+        assert_eq!(config.log_level, expected);
+    }
+    let error = parse_with_token(&[("TZ", "Not/A_Real_Zone")]).unwrap_err();
+    assert_eq!(error.variable, "TZ");
+    assert!(!error.to_string().contains("Not/A_Real_Zone"));
+}
+
+#[test]
+fn rejected_tokens_do_not_echo_their_values() {
+    for token in ["bad token", "bad\ntoken", "super-secret!"] {
+        let error = parse(&[("DONOR_TOKEN", token)]).unwrap_err();
+        assert!(!error.to_string().contains(token));
+    }
+    let error = parse(&[("DONOR_TOKEN", "")]).unwrap_err();
+    assert_eq!(error.variable, "DONOR_TOKEN");
+    let temp = tempfile::tempdir().unwrap();
+    let token_path = temp.path().join("token");
+    std::fs::write(&token_path, "bad token").unwrap();
+    let error = parse(&[("DONOR_TOKEN_FILE", token_path.to_str().unwrap())]).unwrap_err();
+    assert!(!error.to_string().contains("bad token"));
+    let missing_path = temp.path().join("missing-token");
+    let error = parse(&[
+        ("DONOR_TOKEN", "super-secret"),
+        ("DONOR_TOKEN_FILE", missing_path.to_str().unwrap()),
+    ])
+    .unwrap_err();
+    assert_eq!(error.variable, "DONOR_TOKEN_FILE");
+    assert!(!error.to_string().contains("super-secret"));
+}
+
+#[cfg(unix)]
+#[test]
+fn token_file_permission_warning_is_reported() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let token_path = temp.path().join("token");
+    std::fs::write(&token_path, "file-token").unwrap();
+    let mut permissions = std::fs::metadata(&token_path).unwrap().permissions();
+    permissions.set_mode(0o644);
+    std::fs::set_permissions(&token_path, permissions).unwrap();
+    let (config, warnings) = parse(&[("DONOR_TOKEN_FILE", token_path.to_str().unwrap())]).unwrap();
+    assert_eq!(config.token.expose(), "file-token");
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| { warning == "DONOR_TOKEN_FILE is readable by group or others" })
+    );
 }
