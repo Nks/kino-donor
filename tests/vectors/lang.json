@@ -42,5 +42,8 @@
 {"in":{"fallback_lang":"FR","label":"movie"},"out":["fr",false]},
 {"in":{"fallback_lang":"ru","label":""},"out":["ru",false]},
 {"in":{"fallback_lang":"eng","label":" "},"out":["en",false]},
-{"in":{"fallback_lang":"rus","label":" forced "},"out":["ru",true]}
+{"in":{"fallback_lang":"rus","label":" forced "},"out":["ru",true]},
+{"in":{"fallback_lang":"","label":"movie.ru.eng"},"out":["en",false]},
+{"in":{"fallback_lang":"ru","label":"movie.eng"},"out":["ru",false]},
+{"in":{"fallback_lang":"eng","label":"movie.ru"},"out":["en",false]}
 ]
