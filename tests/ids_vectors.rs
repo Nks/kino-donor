@@ -8,6 +8,8 @@
 )]
 
 use std::fs::{self, OpenOptions};
+use std::sync::mpsc;
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -17,6 +19,8 @@ use kino_donor::catalog::ids::nfo::{
 };
 use kino_donor::fsroot::MediaRoot;
 use kino_donor::types::{Kind, ProviderIds};
+use proptest::prelude::*;
+use regex_lite::Regex;
 use serde_json::{Map, Value};
 
 fn string_field(value: &Value, name: &str) -> Option<String> {
@@ -207,9 +211,7 @@ fn lookup_vectors() {
         let actual_lookup = provider_index.lookup(path, size);
         let mut expected = case.get("out").cloned().unwrap();
         let case_name = size_rule_case_name(case).unwrap_or("lookup_vector");
-        if matches!(case_name, "unknown_pair_sizes")
-            && !expected.get("lookup").unwrap().is_null()
-        {
+        if matches!(case_name, "unknown_pair_sizes") && !expected.get("lookup").unwrap().is_null() {
             expected
                 .as_object_mut()
                 .unwrap()
@@ -286,6 +288,98 @@ fn narrative_tags_are_stripped_left_to_right() {
     assert!(parse(nested).imdb.is_none());
     let outside = "<plot>ignored</plot> http://imdb.com/title/tt1234567";
     assert_eq!(parse(outside).imdb.as_deref(), Some("tt1234567"));
+}
+
+const NARRATIVE_TAGS: [&str; 11] = [
+    "plot",
+    "outline",
+    "tagline",
+    "review",
+    "biography",
+    "credits",
+    "title",
+    "originaltitle",
+    "sorttitle",
+    "studio",
+    "tag",
+];
+
+fn stripped_by_expression(text: &str) -> String {
+    let pairs = NARRATIVE_TAGS.map(|tag| format!(r"<{tag}\b[^>]*>.*?</{tag}>"));
+    Regex::new(&format!("(?is)(?:{})", pairs.join("|")))
+        .unwrap()
+        .replace_all(text, " ")
+        .into_owned()
+}
+
+fn nfo_piece() -> impl Strategy<Value = String> {
+    let tag = prop::sample::select(NARRATIVE_TAGS.to_vec());
+    let link = "(imdb://tt|tmdb://|tvdb://)[0-9]{7}";
+    prop_oneof![
+        3 => tag.clone().prop_map(|tag| format!("<{tag}>")),
+        3 => tag.clone().prop_map(|tag| format!("</{tag}>")),
+        1 => tag.clone().prop_map(|tag| format!("<{} lang='en'>", tag.to_uppercase())),
+        1 => tag.clone().prop_map(|tag| format!("</{}>", tag.to_uppercase())),
+        1 => tag.prop_map(|tag| format!("<{tag}")),
+        1 => prop::sample::select(vec!["<", ">", "x", "_", "/", " é", "\n", "imdb:", "//tt"])
+            .prop_map(str::to_owned),
+        4 => link.prop_map(|link| format!(" {link} ")),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(2_000))]
+
+    #[test]
+    fn narrative_tags_are_stripped_like_the_expression(
+        pieces in prop::collection::vec(nfo_piece(), 0..16),
+    ) {
+        let text = pieces.concat();
+        prop_assert_eq!(
+            parse(&text),
+            parse_provider_urls_only(&stripped_by_expression(&text))
+        );
+    }
+}
+
+#[test]
+fn a_word_character_after_a_tag_name_starts_another_tag() {
+    for (text, visible) in [
+        ("<plot-a>imdb://tt1234567</plot>", false),
+        ("<plot_a>imdb://tt1234567</plot>", true),
+        ("<plot\u{e9}>imdb://tt1234567</plot>", true),
+    ] {
+        assert_eq!(parse(text).imdb.is_some(), visible, "{text}");
+    }
+}
+
+#[test]
+fn hostile_nfo_text_is_parsed_quickly() {
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        for piece in [
+            "<plot><tag></tag>",
+            "<plot><outline><tag></tag>",
+            "<plot ",
+            "<plot><",
+            "<uniqueid type=\"imdb\" ",
+            "<uniqueid type=\"imdb\">x</uniqueid>",
+            "<id>x</id>",
+            "<id>x</",
+            "<imdbid>x ",
+            "https://thetvdb.com/?id=",
+            "thetvdb.com/x",
+        ] {
+            let text = piece.repeat(256 * 1024 / piece.len());
+            sender.send((piece, parse(&text).is_empty())).unwrap();
+        }
+    });
+    while let Ok((piece, empty)) = match receiver.recv_timeout(Duration::from_secs(10)) {
+        Err(mpsc::RecvTimeoutError::Timeout) => panic!("parsing took more than 10 seconds"),
+        received => received,
+    } {
+        assert!(empty, "{piece}");
+    }
 }
 
 #[test]

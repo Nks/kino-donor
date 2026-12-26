@@ -14,28 +14,36 @@ use std::sync::{Arc, Barrier, Once};
 use std::time::{Duration, Instant};
 
 use kino_donor::config::LandlockMode;
+use kino_donor::landlock::{Policy, enforce};
 use kino_donor::media::sandbox::{
-    ChildError, ChildOutput, ChildSpec, Limits, run_with_landlock, set_test_sandbox_exe,
+    ChildError, ChildOutput, ChildSpec, Limits, MediaSlot, SlotError, media_slot, run,
+    set_test_sandbox_exe,
 };
+use kino_donor::shutdown::Stop;
+
+fn run_caged(spec: ChildSpec, landlock: LandlockMode) -> Result<ChildOutput, ChildError> {
+    run(&media_slot(&Stop::new(), None).unwrap(), spec, landlock)
+}
 
 static SANDBOX_EXE_INIT: Once = Once::new();
 
+fn sandbox_exe() -> PathBuf {
+    std::env::var("CARGO_BIN_EXE_kino-donor")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|exe| {
+                    exe.parent()
+                        .and_then(|deps| deps.parent())
+                        .map(|dir| dir.join("kino-donor"))
+                })
+                .unwrap_or_else(|| PathBuf::from("/proc/self/exe"))
+        })
+}
+
 fn ensure_sandbox_exe() {
-    SANDBOX_EXE_INIT.call_once(|| {
-        let path = std::env::var("CARGO_BIN_EXE_kino-donor")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| {
-                std::env::current_exe()
-                    .ok()
-                    .and_then(|exe| {
-                        exe.parent()
-                            .and_then(|deps| deps.parent())
-                            .map(|dir| dir.join("kino-donor"))
-                    })
-                    .unwrap_or_else(|| PathBuf::from("/proc/self/exe"))
-            });
-        set_test_sandbox_exe(path);
-    });
+    SANDBOX_EXE_INIT.call_once(|| set_test_sandbox_exe(sandbox_exe()));
 }
 
 fn kernel_at_least(required_major: u32, required_minor: u32) -> bool {
@@ -76,8 +84,22 @@ fn run_child(
     max_stdout: usize,
     limits: Limits,
 ) -> Result<ChildOutput, ChildError> {
+    let slot = media_slot(&Stop::new(), None).unwrap();
+    run_child_in(&slot, program, args, input, timeout, max_stdout, limits)
+}
+
+fn run_child_in(
+    slot: &MediaSlot,
+    program: &Path,
+    args: &[&str],
+    input: File,
+    timeout: Duration,
+    max_stdout: usize,
+    limits: Limits,
+) -> Result<ChildOutput, ChildError> {
     ensure_sandbox_exe();
-    run_with_landlock(
+    run(
+        slot,
         ChildSpec {
             program,
             args: args.iter().map(OsString::from).collect(),
@@ -98,7 +120,7 @@ fn run_mode(
     mode: LandlockMode,
 ) -> Result<ChildOutput, ChildError> {
     ensure_sandbox_exe();
-    run_with_landlock(
+    run_caged(
         ChildSpec {
             program,
             args: args.iter().map(OsString::from).collect(),
@@ -352,8 +374,10 @@ fn environment_is_empty() {
 fn deadline_kills_long_running_child() {
     let marker = format!("kd-cage-deadline-{}", std::process::id());
     let (_dir, input) = write_input(b"");
+    let slot = media_slot(&Stop::new(), None).unwrap();
     let started = Instant::now();
-    let result = run_child(
+    let result = run_child_in(
+        &slot,
         Path::new("/usr/bin/python3"),
         &["-c", "import time; time.sleep(601)", marker.as_str()],
         input,
@@ -389,6 +413,138 @@ fn oom_score_adj_is_1000_in_child() {
     .expect("run");
     assert!(output.status_ok, "caged run failed: {output:?}");
     assert_eq!(stdout_text(&output).trim(), "1000");
+}
+
+#[test]
+fn oom_score_adj_is_1000_under_the_policy_of_the_agent() {
+    const CHILD_ENV: &str = "KINO_DONOR_OOM_CHILD";
+    const NAME: &str = "oom_score_adj_is_1000_under_the_policy_of_the_agent";
+    if std::env::var_os(CHILD_ENV).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture"])
+            .env(CHILD_ENV, "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        return;
+    }
+    let (dir, input) = write_input(b"");
+    let policy = Policy {
+        read: vec![dir.path().to_path_buf(), PathBuf::from("/proc")],
+        execute: ["/bin", "/lib", "/usr/lib", "/proc/self/exe"]
+            .map(PathBuf::from)
+            .into_iter()
+            .chain([sandbox_exe()])
+            .collect(),
+        write: vec![dir.path().to_path_buf()],
+        write_files: vec![PathBuf::from("/proc"), PathBuf::from("/dev/null")],
+        connect_ports: vec![443, 53],
+    };
+    enforce(&policy, LandlockMode::Auto).unwrap();
+    let output = run_mode(
+        Path::new("/bin/cat"),
+        &["/proc/self/oom_score_adj"],
+        input,
+        LandlockMode::Off,
+    )
+    .expect("run");
+    assert!(output.status_ok, "caged run failed: {output:?}");
+    assert_eq!(stdout_text(&output).trim(), "1000");
+}
+
+fn sandbox_exec(args: &[&str]) -> std::process::Output {
+    std::process::Command::new(sandbox_exe())
+        .arg("sandbox-exec")
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn a_failed_set_up_has_an_exit_code_of_its_own() {
+    for (args, message) in [
+        (vec!["--landlock", "off"], "incomplete arguments"),
+        (
+            vec!["--memory-mb", "many", "--", "/bin/true"],
+            "invalid arguments",
+        ),
+        (
+            vec!["--parent-pid", "2147483647", "--", "/bin/true"],
+            "the parent process is gone",
+        ),
+        (vec!["--", "/nonexistent-kd-program"], "No such file"),
+    ] {
+        let output = sandbox_exec(&args);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(125), "{args:?}: {output:?}");
+        assert!(stderr.starts_with("sandbox-exec: "), "{stderr}");
+        assert!(stderr.contains(message), "{stderr}");
+    }
+
+    let (_dir, input) = write_input(b"");
+    let missing = Path::new("/nonexistent-kd-program");
+    let output = run_mode(missing, &[], input, LandlockMode::Auto).unwrap();
+    assert!(output.set_up_failed && !output.status_ok, "{output:?}");
+    let (_dir, input) = write_input(b"");
+    let program = Path::new("/bin/false");
+    let output = run_mode(program, &[], input, LandlockMode::Auto).unwrap();
+    assert!(!output.set_up_failed && !output.status_ok, "{output:?}");
+}
+
+#[test]
+fn the_caged_program_dies_with_the_agent() {
+    let script = format!(
+        r#"import os, subprocess, time
+child = subprocess.Popen(
+    [{:?}, "sandbox-exec", "--parent-pid", str(os.getpid()), "--", "/bin/sleep", "20"],
+    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    process_group=0)
+for _ in range(200):
+    if open(f"/proc/{{child.pid}}/cmdline").read().startswith("/bin/sleep"):
+        print(child.pid, flush=True)
+        break
+    time.sleep(0.02)
+os._exit(0)
+"#,
+        sandbox_exe().to_str().unwrap()
+    );
+    let output = run_direct(&script);
+    let pid = String::from_utf8(output.stdout.clone()).unwrap();
+    let pid = pid.trim();
+    assert!(!pid.is_empty(), "the program never started: {output:?}");
+    let cmdline = Path::new("/proc").join(pid).join("cmdline");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while std::fs::read(&cmdline).is_ok_and(|text| !text.is_empty()) {
+        assert!(Instant::now() < deadline, "the program outlived its parent");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn waiting_for_the_slot_ends_with_the_limit_or_the_stop_signal() {
+    let held = media_slot(&Stop::new(), None).unwrap();
+    let started = Instant::now();
+    let limit = Duration::from_millis(300);
+    let busy = media_slot(&Stop::new(), Some(limit)).unwrap_err();
+    assert_eq!(busy, SlotError::Busy);
+    assert!(started.elapsed() >= limit);
+
+    let stop = Stop::new();
+    let waiter = std::thread::spawn({
+        let stop = stop.clone();
+        move || media_slot(&stop, None).map(|_| ())
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!waiter.is_finished());
+    stop.request();
+    let stopped = Instant::now();
+    while !waiter.is_finished() {
+        assert!(stopped.elapsed() < Duration::from_secs(2), "blind to stop");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(waiter.join().unwrap(), Err(SlotError::Stopped));
+    drop(held);
+    assert!(media_slot(&Stop::new(), None).is_ok());
 }
 
 #[test]
@@ -465,8 +621,10 @@ fn proc_cmdlines_splits_arguments_on_nul() {
 #[test]
 fn endless_stdout_exceeds_cap() {
     let (_dir, input) = write_input(b"");
+    let slot = media_slot(&Stop::new(), None).unwrap();
     let started = Instant::now();
-    let result = run_child(
+    let result = run_child_in(
+        &slot,
         Path::new("/bin/sh"),
         &["-c", "while true; do echo line; done"],
         input,
@@ -565,7 +723,7 @@ fn write_outside_out_dir_denied_inside_cage() {
     );
     let (_dir, input) = write_input(b"");
     ensure_sandbox_exe();
-    let output = run_with_landlock(
+    let output = run_caged(
         ChildSpec {
             program: Path::new("/usr/bin/python3"),
             args: vec![OsString::from("-c"), OsString::from(script)],
@@ -760,7 +918,7 @@ fn writes_into_out_dir() {
     let target = out.path().join("out.txt");
     let script = format!("echo hi > {}", target.display());
     ensure_sandbox_exe();
-    let output = run_with_landlock(
+    let output = run_caged(
         ChildSpec {
             program: Path::new("/bin/sh"),
             args: vec![OsString::from("-c"), OsString::from(script)],
@@ -857,7 +1015,7 @@ fn run_ffmpeg(input_path: &Path, args: &[&str], output_path: &Path) -> ChildOutp
     owned_args.push(output_path.as_os_str().to_owned());
     let out_dir = output_path.parent().unwrap();
     ensure_sandbox_exe();
-    run_with_landlock(
+    run_caged(
         ChildSpec {
             program: Path::new("/usr/bin/ffmpeg"),
             args: owned_args,

@@ -22,7 +22,7 @@ if [ "$MODE" != python ] && [ "$MODE" != rust ]; then
     exit 2
 fi
 
-DOCKER_CONTEXT=${DOCKER_CONTEXT:-default}
+DOCKER_CONTEXT=${DOCKER_CONTEXT:-$(docker context show)}
 PREFIX=${E2E_NAME:-kino-donor-e2e}
 RUN_ID="$$-$(date +%s)"
 BASE="$PREFIX-$RUN_ID"
@@ -46,6 +46,17 @@ RESULT=0
 CLEANUP_FAILED=0
 CLEANUP_DONE=0
 READONLY_RANGE_OK=0
+AGENT_NUMBER=0
+LIBRARY=${E2E_SOAK_LIBRARY:-0}
+RSS_IDLE_LIMIT=15000000
+RSS_PEAK_LIMIT=25000000
+
+case "$LIBRARY" in
+    ''|*[!0-9]*)
+        printf 'library size must be a number of files\n' >&2
+        exit 2
+        ;;
+esac
 
 docker_cmd() {
     docker --context "$DOCKER_CONTEXT" "$@"
@@ -163,6 +174,7 @@ logs_have_token() {
 }
 
 check_agent_logs() {
+    export_logs "$AGENT" "agent-$AGENT_NUMBER"
     rc=0
     logs_have_token "$AGENT" || rc=$?
     case "$rc" in
@@ -263,8 +275,11 @@ check_readonly_diff() {
         RESULT=1
         return 0
     fi
-    if [ -n "$diff_output" ]; then
-        printf 'FAIL rust root file system read-only: container filesystem changed\n'
+    changed=$(printf '%s\n' "$diff_output" | awk '
+        NF && !($0 == "C /" || $0 == "A /media" || $0 == "A /outside" || $0 == "A /certs")')
+    if [ -n "$changed" ]; then
+        printf 'FAIL rust root file system read-only: container filesystem changed: %s\n' \
+            "$(printf '%s' "$changed" | tr '\n' ';')"
         RESULT=1
     else
         printf 'ok rust root file system read-only\n'
@@ -282,18 +297,54 @@ check_stats() {
         RESULT=1
         return 0
     fi
-    if ! stats_json=$(docker_cmd exec "$AGENT" /kino-donor stats --json 2>"$SCRATCH/stats-error.log"); then
-        printf 'FAIL %s: stats --json failed\n' "$name"
-        RESULT=1
-        return 0
-    fi
     if [ -n "$output" ]; then
         set -- --output "$output"
     else
         set --
     fi
-    if ! docker_cmd exec "$RUNNER" python3 /scenario.py stats \
-        --stats-json "$stats_json" --expect "$expected" --name "$name" "$@"; then
+    deadline=$(($(date +%s) + 45))
+    while :; do
+        if stats_json=$(docker_cmd exec "$AGENT" /kino-donor stats --json 2>"$SCRATCH/stats-error.log"); then
+            if stats_result=$(docker_cmd exec "$RUNNER" python3 /scenario.py stats \
+                --stats-json "$stats_json" --expect "$expected" --name "$name" "$@"); then
+                printf '%s\n' "$stats_result"
+                return 0
+            fi
+        elif grep -q '^usage: ' "$SCRATCH/stats-error.log"; then
+            printf 'FAIL %s: agent has no stats command\n' "$name"
+            RESULT=1
+            return 0
+        else
+            stats_result="FAIL $name: stats --json failed"
+        fi
+        if [ "$(date +%s)" -ge "$deadline" ]; then
+            printf '%s\n' "$stats_result"
+            RESULT=1
+            return 0
+        fi
+        sleep 1
+    done
+}
+
+check_stats_connection() {
+    check_stats 'rust stats serving' serving
+    if ! docker_cmd stop -t 5 "$HUB" >/dev/null 2>&1; then
+        printf 'FAIL rust stats not connected: hub did not stop\n'
+        RESULT=1
+        return 0
+    fi
+    check_stats 'rust stats not connected' not_connected
+    if ! restart_hub; then
+        printf 'FAIL rust stats serving again: hub did not restart\n'
+        RESULT=1
+        return 0
+    fi
+    check_stats 'rust stats serving again' serving
+}
+
+check_log_events() {
+    if ! docker_cmd logs "$AGENT" 2>&1 | docker_cmd exec -i "$RUNNER" python3 /scenario.py log \
+        --manifest /fixtures/manifest.json; then
         RESULT=1
     fi
     return 0
@@ -302,6 +353,7 @@ check_stats() {
 create_agent() {
     daily=$1
     rate=${2:-1000}
+    AGENT_NUMBER=$((AGENT_NUMBER + 1))
     if [ "$MODE" = python ]; then
         docker_cmd create --name "$AGENT" --network "$NET" --network-alias agent \
             --volume "$MEDIA_VOL:/media:ro" --volume "$OUTSIDE_VOL:/outside:ro" --volume "$STATE_VOL:/state" \
@@ -325,8 +377,8 @@ create_agent() {
             --security-opt no-new-privileges \
             --user 1000:1000 \
             --tmpfs /tmp:size=96m,noexec,nosuid,nodev \
-            --memory 256m \
-            --memory-swap 256m \
+            --memory 448m \
+            --memory-swap 448m \
             --cpus 2.0 \
             --pids-limit 128
         docker_cmd create --name "$AGENT" --network "$NET" --network-alias agent \
@@ -335,6 +387,7 @@ create_agent() {
             --volume "$CERT_VOL:/certs:ro" \
             -e HUB_URL=https://hub:8443 -e DONOR_TOKEN="$TOKEN" \
             -e HUB_CA_FILE=/certs/ca.crt -e STATE_DIR=/state -e TMPDIR=/tmp \
+            -e CHILD_MEMORY_LIMIT_MB=320 \
             -e MOVIES_DIR=/media/movies -e TV_DIR=/media/tv -e EXCLUDE_DIRS=excluded \
             -e POOL_SIZE=8 -e MAX_ACTIVE_TRANSFERS=8 -e MAX_SUB_EXTRACTIONS=2 \
             -e HEARTBEAT_INTERVAL_SEC=10 -e RESCAN_INTERVAL_SEC=86400 \
@@ -394,7 +447,8 @@ read_metrics() {
     METRIC_ANON=$(metric_field memory_anon)
     METRIC_PEAK=$(metric_field memory_peak)
     METRIC_CPU=$(metric_field cpu_usage)
-    for metric_value in "$METRIC_TOTAL" "$METRIC_ANON" "$METRIC_PEAK" "$METRIC_CPU"; do
+    METRIC_CACHE=$(metric_field memory_cache)
+    for metric_value in "$METRIC_TOTAL" "$METRIC_ANON" "$METRIC_PEAK" "$METRIC_CPU" "$METRIC_CACHE"; do
         case "$metric_value" in
             ''|*[!0-9]*)
                 printf 'FAIL soak metrics: invalid cgroup value\n'
@@ -403,6 +457,7 @@ read_metrics() {
                 ;;
         esac
     done
+    METRIC_USED=$((METRIC_TOTAL - METRIC_CACHE))
     return 0
 }
 
@@ -421,6 +476,48 @@ read_open_files() {
     esac
     OPEN_COUNT=$open_count
     return 0
+}
+
+read_rss() {
+    if ! metrics_text=$(docker_cmd exec "$FD_HELPER" python3 /metrics.py rss 2>"$SCRATCH/rss-error.log"); then
+        printf 'FAIL soak RSS: /proc/1/status unreadable\n'
+        RESULT=1
+        return 1
+    fi
+    METRIC_RSS=$(metric_field rss)
+    METRIC_HWM=$(metric_field rss_peak)
+    for metric_value in "$METRIC_RSS" "$METRIC_HWM"; do
+        case "$metric_value" in
+            ''|*[!0-9]*)
+                printf 'FAIL soak RSS: invalid value\n'
+                RESULT=1
+                return 1
+                ;;
+        esac
+    done
+    return 0
+}
+
+judge_rss() {
+    if [ "$MODE" = python ]; then
+        printf 'ok soak %s: %s bytes (budget %s, not judged for Python)\n' "$1" "$2" "$3"
+    elif [ "$2" -lt "$3" ]; then
+        printf 'ok soak %s: %s bytes (budget %s)\n' "$1" "$2" "$3"
+    else
+        printf 'FAIL soak %s: %s bytes (budget %s)\n' "$1" "$2" "$3"
+        RESULT=1
+    fi
+}
+
+make_library() {
+    run_delay_helper "python3 -c '
+import os
+for number in range($LIBRARY):
+    show = \"Example Show %03d\" % (number // 20)
+    folder = \"/media/tv/\" + show + \"/Season 01\"
+    os.makedirs(folder, exist_ok=True)
+    os.link(\"/media/movies/film.mkv\", \"%s/%s - S01E%02d.mkv\" % (folder, show, number % 20 + 1))
+'"
 }
 
 progress_value() {
@@ -486,9 +583,16 @@ run_soak() {
     fi
     idle_total=$METRIC_TOTAL
     idle_anon=$METRIC_ANON
+    idle_used=$METRIC_USED
+    peak_used=$METRIC_USED
     peak_total=$METRIC_PEAK
     peak_anon=$METRIC_ANON
     open_start=$OPEN_COUNT
+    if ! read_rss; then
+        exit 1
+    fi
+    idle_rss=$METRIC_RSS
+    idle_hwm=$METRIC_HWM
     cpu_start=$METRIC_CPU
     printf 'ok soak setup: idle total=%s anon=%s bytes\n' "$idle_total" "$idle_anon"
     if ! docker_cmd exec -d "$RUNNER" sh /detached.sh soak-load soak \
@@ -516,6 +620,7 @@ run_soak() {
         if [ "$total" -gt "$peak_total" ]; then peak_total=$total; fi
         if [ "$METRIC_PEAK" -gt "$peak_total" ]; then peak_total=$METRIC_PEAK; fi
         if [ "$anon" -gt "$peak_anon" ]; then peak_anon=$anon; fi
+        if [ "$METRIC_USED" -gt "$peak_used" ]; then peak_used=$METRIC_USED; fi
         progress=$(docker_cmd exec "$RUNNER" cat /fixtures/soak-progress 2>/dev/null || true)
         bytes=$(progress_value "$progress" 1)
         printf 'soak sample: total=%s anon=%s transferred=%s\n' "$total" "$anon" "$bytes"
@@ -566,6 +671,9 @@ run_soak() {
     if ! read_open_files; then
         exit 1
     fi
+    if ! read_rss; then
+        exit 1
+    fi
     cpu_end=$METRIC_CPU
     final_total=$METRIC_TOTAL
     final_anon=$METRIC_ANON
@@ -574,6 +682,7 @@ run_soak() {
     if [ "$final_total" -gt "$peak_total" ]; then peak_total=$final_total; fi
     if [ "$final_peak" -gt "$peak_total" ]; then peak_total=$final_peak; fi
     if [ "$final_anon" -gt "$peak_anon" ]; then peak_anon=$final_anon; fi
+    if [ "$METRIC_USED" -gt "$peak_used" ]; then peak_used=$METRIC_USED; fi
     if [ "$load_rc" -ne 0 ] || [ "$errors" -ne 0 ] || [ "$final_bytes" -le 0 ] || [ "$final_requests" -le 0 ]; then
         printf 'FAIL soak load: rc=%s bytes=%s requests=%s errors=%s\n' \
             "$load_rc" "$final_bytes" "$final_requests" "$errors"
@@ -589,6 +698,11 @@ run_soak() {
     cpu_per=$(awk -v cpu="$cpu_delta" -v bytes="$final_bytes" 'BEGIN { printf "%.3f", (cpu / 1000000.0) / (bytes / 100000000.0) }')
     printf 'ok soak idle memory: total=%s anon=%s bytes\n' "$idle_total" "$idle_anon"
     printf 'ok soak peak memory: total=%s anon=%s bytes high-water=%s\n' "$peak_total" "$peak_anon" "$final_peak"
+    printf 'ok soak memory without file cache: idle=%s peak=%s bytes\n' "$idle_used" "$peak_used"
+    printf 'ok soak RSS: idle=%s end=%s high-water before load=%s after load=%s bytes\n' \
+        "$idle_rss" "$METRIC_RSS" "$idle_hwm" "$METRIC_HWM"
+    judge_rss "idle RSS, $LIBRARY extra files" "$idle_rss" "$RSS_IDLE_LIMIT"
+    judge_rss "peak RSS, $streams streams" "$METRIC_HWM" "$RSS_PEAK_LIMIT"
     printf 'ok soak CPU per 100 MB/s: %s CPU seconds\n' "$cpu_per"
     printf 'ok soak open files: start=%s end=%s\n' "$open_start" "$open_end"
     return 0
@@ -624,6 +738,9 @@ docker_cmd cp "$SCRIPT_DIR/media.sh" "$MEDIA:/media.sh" || die 'could not copy m
 docker_cmd start "$MEDIA" >/dev/null || die 'could not start media generator'
 media_rc=$(docker_cmd wait "$MEDIA") || die 'media generator did not finish'
 [ "$media_rc" = 0 ] || die "media generator exited $media_rc"
+if [ "$LIBRARY" -gt 0 ]; then
+    make_library || die 'could not create the library'
+fi
 
 docker_cmd create --name "$HUB" --network "$NET" --network-alias hub \
     --volume "$CERT_VOL:/certs" --volume "$FIX_VOL:/fixtures:ro" \
@@ -641,7 +758,7 @@ docker_cmd cp "$SCRIPT_DIR/detached.sh" "$RUNNER:/detached.sh" || die 'could not
 docker_cmd start "$RUNNER" >/dev/null || die 'could not start scenario container'
 
 create_agent 0 || die 'could not start donor agent'
-if ! docker_cmd exec "$RUNNER" python3 /scenario.py ready \
+if ! docker_cmd exec "$RUNNER" python3 /scenario.py ready --library "$LIBRARY" \
     --hub https://hub:8443 --ca /certs/ca.crt --manifest /fixtures/manifest.json; then
     die 'donor agent did not become ready'
 fi
@@ -668,11 +785,8 @@ else
     fi
 
     if [ "$MODE" = rust ]; then
-        if ! docker_cmd exec "$RUNNER" python3 /scenario.py ready \
-            --hub https://hub:8443 --ca /certs/ca.crt --manifest /fixtures/manifest.json; then
-            die 'agent was not ready before pause'
-        fi
         check_stats 'rust stats running' running
+        check_stats_connection
         if docker_cmd exec "$AGENT" /kino-donor pause >/dev/null 2>&1; then
             scenario pause --hub https://hub:8443 --ca /certs/ca.crt --manifest /fixtures/manifest.json
         else
@@ -691,6 +805,7 @@ else
             RESULT=1
         fi
 
+        check_log_events
         stop_agent || die 'could not stop agent for restart check'
         make_delay_files || die 'could not add first-scan delay files'
         if ! restart_hub; then

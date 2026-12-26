@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use cap_std::fs::{Dir, Metadata, MetadataExt, OpenOptions, OpenOptionsExt};
+use rustix::fs::OFlags;
+use rustix::io::Errno;
 
 use crate::config::Config;
 use crate::types::Kind;
@@ -67,14 +69,37 @@ impl MediaRoot {
     }
 
     pub fn open_file(&self, rel: &str) -> Result<OpenFile, FsError> {
+        self.open_with(rel, OFlags::empty(), map_open_error)
+    }
+
+    pub fn open_checked(&self, rel: &str, id: FileId) -> Result<OpenFile, FsError> {
+        let opened = self.open_with(rel, OFlags::NOFOLLOW, |error| {
+            if error.raw_os_error() == Some(Errno::LOOP.raw_os_error()) {
+                FsError::NotAllowed
+            } else {
+                map_open_error(error)
+            }
+        })?;
+        if opened.id != id {
+            return Err(FsError::NotAllowed);
+        }
+        Ok(opened)
+    }
+
+    fn open_with(
+        &self,
+        rel: &str,
+        flags: OFlags,
+        map_error: impl FnOnce(io::Error) -> FsError,
+    ) -> Result<OpenFile, FsError> {
         let normalized = normalize_rel(rel).ok_or(FsError::NotAllowed)?;
         let mut options = OpenOptions::new();
         options.read(true);
-        options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+        options.custom_flags((OFlags::NONBLOCK | flags).bits() as i32);
         let file = self
             .dir
             .open_with(&normalized, &options)
-            .map_err(map_open_error)?;
+            .map_err(map_error)?;
         let metadata = file.metadata().map_err(|_| FsError::Io)?;
         if !metadata.file_type().is_file() {
             return Err(FsError::NotAllowed);
@@ -282,6 +307,24 @@ mod tests {
         let mut contents = Vec::new();
         std::io::Read::read_to_end(&mut opened.file, &mut contents).unwrap();
         assert_eq!(contents, b"x".to_vec());
+    }
+
+    #[test]
+    fn a_checked_file_is_opened_without_following_links() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("film.mkv"), b"film").unwrap();
+        std::fs::write(temp.path().join("other.mkv"), b"other").unwrap();
+        std::os::unix::fs::symlink("film.mkv", temp.path().join("link.mkv")).unwrap();
+        let root = MediaRoot::open(Kind::Movies, temp.path()).unwrap();
+        let id = root.open_file("film.mkv").unwrap().id;
+        assert_eq!(root.open_checked("film.mkv", id).unwrap().size, 4);
+        for (name, expected) in [
+            ("link.mkv", FsError::NotAllowed),
+            ("other.mkv", FsError::NotAllowed),
+            ("missing.mkv", FsError::NotFound),
+        ] {
+            assert_eq!(root.open_checked(name, id).err(), Some(expected), "{name}");
+        }
     }
 
     #[test]

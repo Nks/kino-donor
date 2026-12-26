@@ -146,14 +146,14 @@ pub struct UsageSnapshot {
     pub month_bytes: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PauseReason {
     Owner,
+    StateUnwritable,
     DailyQuota,
     MonthlyQuota,
     OutsideHours,
-    StateUnwritable,
 }
 
 impl PauseReason {
@@ -325,7 +325,11 @@ impl Usage {
     }
 
     pub fn blocked(&self) -> Option<PauseReason> {
-        reason_from_bits(self.reasons.load(Ordering::Acquire))
+        reasons_from_bits(self.reasons.load(Ordering::Acquire)).next()
+    }
+
+    pub fn reasons(&self) -> Vec<PauseReason> {
+        reasons_from_bits(self.reasons.load(Ordering::Acquire)).collect()
     }
 
     pub fn snapshot(&self) -> UsageSnapshot {
@@ -521,7 +525,7 @@ fn quota_reached(bytes: u64, limit: f64) -> bool {
     limit > 0.0 && limit.is_finite() && bytes as f64 >= limit * BYTES_PER_GB
 }
 
-fn reason_from_bits(bits: u8) -> Option<PauseReason> {
+fn reasons_from_bits(bits: u8) -> impl Iterator<Item = PauseReason> {
     [
         (REASON_OWNER, PauseReason::Owner),
         (REASON_STATE, PauseReason::StateUnwritable),
@@ -530,7 +534,7 @@ fn reason_from_bits(bits: u8) -> Option<PauseReason> {
         (REASON_OUTSIDE, PauseReason::OutsideHours),
     ]
     .into_iter()
-    .find(|(mask, _)| bits & mask != 0)
+    .filter(move |(mask, _)| bits & mask != 0)
     .map(|(_, reason)| reason)
 }
 

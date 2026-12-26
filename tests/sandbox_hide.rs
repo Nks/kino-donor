@@ -15,8 +15,14 @@ use std::time::Duration;
 
 use kino_donor::config::LandlockMode;
 use kino_donor::media::sandbox::{
-    ChildSpec, Limits, hide_from_children, run_with_landlock, set_test_sandbox_exe,
+    ChildError, ChildOutput, ChildSpec, Limits, hide_from_children, media_slot, run,
+    set_test_sandbox_exe,
 };
+use kino_donor::shutdown::Stop;
+
+fn run_caged(spec: ChildSpec, landlock: LandlockMode) -> Result<ChildOutput, ChildError> {
+    run(&media_slot(&Stop::new(), None).unwrap(), spec, landlock)
+}
 
 static SANDBOX_EXE_INIT: Once = Once::new();
 
@@ -46,7 +52,7 @@ fn hide_from_children_blocks_parent_environ_for_children() {
     let path = dir.path().join("input.bin");
     std::fs::write(&path, b"").unwrap();
     let input = File::open(&path).unwrap();
-    let output = run_with_landlock(
+    let output = run_caged(
         ChildSpec {
             program: Path::new("/usr/bin/python3"),
             args: vec![

@@ -103,6 +103,45 @@ fn plex_size_column_controls_pair_and_base_matches() {
 }
 
 #[test]
+fn plex_loads_only_films_shows_seasons_and_episodes() {
+    let temp = tempfile::tempdir().unwrap();
+    let database = temp.path().join("types.db");
+    plex_database(&database, true, false);
+    let connection = Connection::open(&database).unwrap();
+    for (id, kind, parent, guid) in [
+        (2, "2", "NULL", "tvdb://20"),
+        (3, "3", "2", ""),
+        (4, "4", "3", "tvdb://40"),
+        (5, "NULL", "NULL", "tvdb://50"),
+        (8, "8", "NULL", "tvdb://80"),
+        (9, "9", "8", "tvdb://90"),
+        (10, "10", "9", "tvdb://100"),
+        (13, "13", "NULL", "tvdb://130"),
+    ] {
+        connection
+            .execute_batch(&format!(
+                "INSERT INTO metadata_items VALUES ({id}, {kind}, {parent}, '{guid}'); INSERT INTO media_items VALUES ({id}00, {id}); INSERT INTO media_parts (file, media_item_id, size) VALUES ('/media/types/{id}.mkv', {id}00, 100);"
+            ))
+            .unwrap();
+    }
+    drop(connection);
+    let index = plex::load(&database).unwrap();
+    for (id, expected) in [
+        (2, Some("20")),
+        (3, Some("20")),
+        (4, Some("20")),
+        (5, Some("50")),
+        (8, None),
+        (9, None),
+        (10, None),
+        (13, None),
+    ] {
+        let found = index.lookup(&format!("/media/types/{id}.mkv"), 100);
+        assert_eq!(found.and_then(|ids| ids.tvdb).as_deref(), expected, "{id}");
+    }
+}
+
+#[test]
 fn jellyfin_size_column_controls_pair_and_base_matches() {
     let temp = tempfile::tempdir().unwrap();
     let with_size = temp.path().join("with-size.db");
@@ -225,10 +264,7 @@ fn overwrite_parts_page(path: &Path, table: &str, insert_rows: &str) {
     let page = usize::try_from(page).unwrap();
     let start = (page - 1) * page_size;
     let mut bytes = fs::read(path).unwrap();
-    bytes
-        .get_mut(start..start + page_size)
-        .unwrap()
-        .fill(0xff);
+    bytes.get_mut(start..start + page_size).unwrap().fill(0xff);
     fs::write(path, bytes).unwrap();
 
     let connection = Connection::open(path).unwrap();

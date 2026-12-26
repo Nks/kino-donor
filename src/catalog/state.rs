@@ -916,13 +916,10 @@ fn read_dirs(state: &StateDir) -> io::Result<HashMap<String, i64>> {
 }
 
 fn remove_temp_leftovers(state: &StateDir) -> io::Result<()> {
-    let names: Vec<String> = match std::fs::read_dir(&state.path) {
-        Ok(entries) => entries
-            .filter_map(|entry| entry.ok())
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .collect(),
-        Err(error) => return Err(error),
-    };
+    let names: Vec<String> = std::fs::read_dir(&state.path)?
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
     for name in names {
         if is_temp_name(&name) {
             let _ = state.dir.remove_file(&name);

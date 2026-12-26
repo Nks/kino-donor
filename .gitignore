@@ -1,3 +1,4 @@
 /target
 .env*
 donor_token.txt
+/media/

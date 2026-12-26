@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::is_refusal;
-use super::sandbox::{self, ChildError, ChildSpec, Limits};
+use super::sandbox::{self, ChildError, ChildSpec, Limits, MediaSlot, SlotError};
 use crate::config::Config;
 use crate::fsroot::{FileId, FsError, MediaRoot, OpenFile, normalize_rel};
 use crate::shutdown::Stop;
@@ -29,6 +29,7 @@ const FFMPEG_OUTPUT_BYTES: u64 = 6 * 1024 * 1024;
 const FFMPEG_FILE_SIZE_HEADROOM_BYTES: u64 = 1024 * 1024;
 const STDERR_TAIL_BYTES: usize = 300;
 const FAILURE_CACHE_MAX: usize = 2_048;
+const FAILURE_COST_FACTOR: u32 = 10;
 const TEMP_PREFIX: &str = "vkd_sub_";
 const VIDEO_EXTENSIONS: [&str; 7] = ["mkv", "mp4", "m4v", "avi", "ts", "webm", "mov"];
 const SUBTITLE_EXTENSIONS: [&str; 4] = ["srt", "ass", "ssa", "vtt"];
@@ -54,6 +55,7 @@ struct FailureKey {
 #[derive(Debug)]
 struct FailureEntry {
     at: Instant,
+    cost: Duration,
     error: &'static str,
 }
 
@@ -81,15 +83,15 @@ impl FailureMemory {
 
     fn cached(&self, key: &FailureKey, retry: Duration) -> Option<&'static str> {
         let mut entries = lock(&self.entries);
-        let (at, error) = entries.get(key).map(|entry| (entry.at, entry.error))?;
-        if at.elapsed() < retry {
-            return Some(error);
+        let entry = entries.get(key)?;
+        if entry.at.elapsed() < retry.max(entry.cost.saturating_mul(FAILURE_COST_FACTOR)) {
+            return Some(entry.error);
         }
         entries.remove(key);
         None
     }
 
-    fn remember(&self, key: FailureKey, error: &'static str) {
+    fn remember(&self, key: FailureKey, error: &'static str, cost: Duration) {
         let mut entries = lock(&self.entries);
         if entries.len() >= FAILURE_CACHE_MAX {
             entries.clear();
@@ -98,6 +100,7 @@ impl FailureMemory {
             key,
             FailureEntry {
                 at: Instant::now(),
+                cost,
                 error,
             },
         );
@@ -190,11 +193,7 @@ struct ResolvedNode {
 
 impl ResolvedNode {
     fn open(&self, root: &MediaRoot) -> Result<OpenFile, FsError> {
-        let opened = root.open_file(&self.rel)?;
-        if opened.id != self.id {
-            return Err(FsError::NotAllowed);
-        }
-        Ok(opened)
+        root.open_checked(&self.rel, self.id)
     }
 }
 
@@ -413,7 +412,12 @@ fn collect(
     if ctx.stop.is_set() {
         return Err(SubsError::Stopped);
     }
-    let (wanted, wanted_left_out) = match run_ffprobe(ctx, opened.file, &target.rel) {
+    let slot = match sandbox::media_slot(ctx.stop, Some(ctx.config.transfer_semaphore_timeout)) {
+        Ok(slot) => slot,
+        Err(SlotError::Stopped) => return Err(SubsError::Stopped),
+        Err(SlotError::Busy) => return Ok(error_reply("busy", tracks)),
+    };
+    let (wanted, wanted_left_out) = match run_ffprobe(ctx, &slot, opened.file, &target.rel) {
         Ok(wanted) => wanted,
         Err(error) => return Ok(error_reply(error, tracks)),
     };
@@ -425,7 +429,6 @@ fn collect(
         *left_out += wanted.len();
         return Ok(ok_reply(tracks));
     }
-    let _extraction = lock(&EXTRACTION);
     if ctx.stop.is_set() {
         return Err(SubsError::Stopped);
     }
@@ -485,7 +488,8 @@ fn collect(
             ..Default::default()
         },
     };
-    let output = match sandbox::run_with_landlock(spec, ctx.config.landlock) {
+    let started = Instant::now();
+    let output = match sandbox::run(&slot, spec, ctx.config.landlock) {
         Ok(output) => output,
         Err(error) => {
             let cached = matches!(error, ChildError::Timeout | ChildError::OutputTooLarge);
@@ -496,14 +500,26 @@ fn collect(
             };
             warn_failure("ffmpeg", &target.rel, error_name, "");
             if cached {
-                return Ok(fail_cached(ctx, &key, error_name, tracks));
+                return Ok(fail_cached(
+                    ctx,
+                    &key,
+                    error_name,
+                    started.elapsed(),
+                    tracks,
+                ));
             }
             return Ok(error_reply(error_name, tracks));
         }
     };
     if !output.status_ok {
         warn_failure("ffmpeg", &target.rel, "ffmpeg_failed", &output.stderr_tail);
-        return Ok(fail_cached(ctx, &key, "ffmpeg_failed", tracks));
+        return Ok(fail_cached(
+            ctx,
+            &key,
+            "ffmpeg_failed",
+            started.elapsed(),
+            tracks,
+        ));
     }
     if ctx.stop.is_set() {
         return Err(SubsError::Stopped);
@@ -592,14 +608,16 @@ fn fail_cached(
     ctx: &SubsCtx<'_>,
     key: &FailureKey,
     error: &'static str,
+    cost: Duration,
     tracks: Vec<SubTrack>,
 ) -> SubsReply {
-    ctx.failures.remember(key.clone(), error);
+    ctx.failures.remember(key.clone(), error, cost);
     error_reply(error, tracks)
 }
 
 fn run_ffprobe(
     ctx: &SubsCtx<'_>,
+    slot: &MediaSlot,
     input: File,
     rel: &str,
 ) -> Result<(Vec<WantedTrack>, usize), &'static str> {
@@ -634,7 +652,7 @@ fn run_ffprobe(
             ..Default::default()
         },
     };
-    let output = match sandbox::run_with_landlock(spec, ctx.config.landlock) {
+    let output = match sandbox::run(slot, spec, ctx.config.landlock) {
         Ok(output) => output,
         Err(error) => {
             let error_name = match error {
@@ -1016,7 +1034,6 @@ fn is_subtitle_directory(name: &str) -> bool {
     )
 }
 
-static EXTRACTION: Mutex<()> = Mutex::new(());
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 struct TempDirGuard {

@@ -9,14 +9,16 @@
 
 use std::ffi::OsString;
 use std::fmt::Write as _;
-use std::fs::File;
+use std::fs::{File, Permissions};
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::{Mutex, Once};
 use std::time::{Duration, Instant};
 
-use kino_donor::config::Config;
+use kino_donor::config::{Config, LandlockMode};
 use kino_donor::media::probe::{parse, probe};
-use kino_donor::media::sandbox::set_test_sandbox_exe;
+use kino_donor::media::sandbox::{media_slot, set_test_sandbox_exe};
+use kino_donor::shutdown::Stop;
 use kino_donor::types::ProbeOutcome;
 
 static SANDBOX_EXE_INIT: Once = Once::new();
@@ -239,7 +241,7 @@ fn real_ffprobe_reports_generated_file() {
         .unwrap();
     assert!(status.success());
     let file = File::open(&path).unwrap();
-    let outcome = probe(&test_config(), file);
+    let outcome = probe(&test_config(), &Stop::new(), file);
     let ProbeOutcome::Ok(meta) = outcome else {
         panic!("probe failed: {outcome:?}");
     };
@@ -254,8 +256,29 @@ fn garbage_input_fails() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("garbage.bin");
     std::fs::write(&path, b"not a media file").unwrap();
-    let outcome = probe(&test_config(), File::open(&path).unwrap());
+    let outcome = probe(&test_config(), &Stop::new(), File::open(&path).unwrap());
     assert!(matches!(outcome, ProbeOutcome::Failed { .. }));
+}
+
+#[test]
+fn a_probe_that_waits_for_the_slot_sees_the_stop_signal() {
+    let _held = media_slot(&Stop::new(), None).unwrap();
+    let stop = Stop::new();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn({
+        let stop = stop.clone();
+        move || {
+            sender.send(probe(
+                &test_config(),
+                &stop,
+                File::open("/dev/null").unwrap(),
+            ))
+        }
+    });
+    assert!(receiver.recv_timeout(Duration::from_millis(300)).is_err());
+    stop.request();
+    let outcome = receiver.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(matches!(outcome, ProbeOutcome::Failed { at_unix: 0 }));
 }
 
 #[test]
@@ -267,12 +290,20 @@ fn sandbox_that_cannot_start_is_one_warn_line() {
     let path = dir.path().join("garbage.bin");
     std::fs::write(&path, b"not a media file").unwrap();
     let mut config = test_config();
-    probe(&config, File::open(&path).unwrap());
+    probe(&config, &Stop::new(), File::open(&path).unwrap());
+    assert!(SANDBOX_LINES.lock().unwrap().is_empty());
+
+    let liar = dir.path().join("liar");
+    std::fs::write(&liar, "#!/bin/sh\necho 'sandbox-exec: a lie' >&2\nexit 1\n").unwrap();
+    std::fs::set_permissions(&liar, Permissions::from_mode(0o700)).unwrap();
+    config.ffprobe_path = liar;
+    config.landlock = LandlockMode::Off;
+    probe(&config, &Stop::new(), File::open(&path).unwrap());
     assert!(SANDBOX_LINES.lock().unwrap().is_empty());
 
     config.ffprobe_path = PathBuf::from("/nonexistent-kd-ffprobe");
     for _ in 0..2 {
-        let outcome = probe(&config, File::open(&path).unwrap());
+        let outcome = probe(&config, &Stop::new(), File::open(&path).unwrap());
         assert!(matches!(outcome, ProbeOutcome::Failed { .. }));
     }
     let lines = SANDBOX_LINES.lock().unwrap();

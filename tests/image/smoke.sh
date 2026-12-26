@@ -55,7 +55,7 @@ docker_cmd volume create "$helper_volume" >/dev/null || fail "could not create h
 # The helper has a shell; the image under test does not. The token never
 # needs a host path, which also works when the Docker daemon is remote.
 printf '%s\n' '0123456789abcdef0123456789abcdef' |
-  docker_cmd run --rm --name "$secret_container" --network none \
+  docker_cmd run --rm -i --name "$secret_container" --network none \
     --mount "type=volume,source=$secret_volume,target=/secrets" \
     --entrypoint /bin/sh \
     alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf \
@@ -98,7 +98,7 @@ run_donor() {
       --read-only \
       --cap-drop ALL \
       --security-opt no-new-privileges:true \
-      --tmpfs /tmp:size=96m,noexec,nosuid,nodev \
+      --tmpfs /tmp:size=96m,nr_inodes=1024,noexec,nosuid,nodev \
       --memory 256m \
       --memory-swap 256m \
       --cpus 2 \
@@ -129,7 +129,7 @@ if ! media_output=$(docker_cmd run --rm --name "$media_container" \
     --read-only \
     --cap-drop ALL \
     --security-opt no-new-privileges:true \
-    --tmpfs /tmp:size=96m,noexec,nosuid,nodev \
+    --tmpfs /tmp:size=96m,nr_inodes=1024,noexec,nosuid,nodev \
     --memory 448m \
     --memory-swap 448m \
     --cpus 2 \
@@ -305,7 +305,7 @@ grep -q 'Rich Felker' "$tmp_dir/licenses/musl/COPYRIGHT" || fail "no licence tex
 
 if ! docker_cmd run --rm --name "$writable_container" --network none \
     --read-only \
-    --tmpfs /tmp:size=96m,noexec,nosuid,nodev \
+    --tmpfs /tmp:size=96m,nr_inodes=1024,noexec,nosuid,nodev \
     --user 1000:1000 \
     --cap-drop ALL \
     --security-opt no-new-privileges:true \

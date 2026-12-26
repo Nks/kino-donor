@@ -8,7 +8,7 @@ services:
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     tmpfs:
-      - /tmp:size=96m,noexec,nosuid,nodev
+      - /tmp:size=96m,nr_inodes=1024,noexec,nosuid,nodev
     mem_limit: 448m
     memswap_limit: 448m
     cpus: 2
@@ -59,6 +59,6 @@ volumes:
 
 secrets:
   donor_token:
-    # sudo chown 1000:1000 donor_token.txt && chmod 0400 donor_token.txt
+    # chmod 0400 donor_token.txt && sudo chown 1000:1000 donor_token.txt
     # The ids must match user: if that is changed.
     file: ./donor_token.txt
