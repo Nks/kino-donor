@@ -9,9 +9,18 @@ context=${DOCKER_CONTEXT:-$(docker context show)}
 image="${check_name}-image"
 container="${check_name}-${mode}-$$"
 target_volume="${check_name}-target"
-cpus=16
 container_created=0
 context_dir=$(mktemp -d "${CHECK_SCRATCH:-$script_dir}/${check_name}-context.XXXXXX")
+
+cleanup() {
+    if [[ "$container_created" == 1 ]]; then
+        docker --context "$context" rm -f "$container" >/dev/null 2>&1 || true
+    fi
+    if [[ -n "${context_dir:-}" ]]; then
+        rm -rf -- "$context_dir"
+    fi
+}
+trap cleanup EXIT
 
 case "$mode" in
     all|test|repeat|lock) ;;
@@ -32,16 +41,22 @@ if [[ "$mode" == repeat && ! $2 =~ ^[1-9][0-9]*$ ]]; then
     printf 'repeat count must be a positive integer\n' >&2
     exit 2
 fi
-if [[ "$mode" == repeat ]]; then
-    cpus=1
-fi
-
-cleanup() {
-    if [[ "$container_created" == 1 ]]; then
-        docker --context "$context" rm -f "$container" >/dev/null 2>&1 || true
+if [[ -n ${CHECK_CPUS:-} ]]; then
+    if [[ ! $CHECK_CPUS =~ ^[1-9][0-9]*$ ]]; then
+        printf 'CHECK_CPUS must be a positive integer\n' >&2
+        exit 2
     fi
-}
-trap cleanup EXIT
+    cpus=$CHECK_CPUS
+elif [[ "$mode" == repeat ]]; then
+    cpus=1
+else
+    host_cpus=$(docker --context "$context" info --format '{{.NCPU}}' 2>/dev/null || true)
+    if [[ $host_cpus =~ ^[1-9][0-9]*$ && $host_cpus -lt 16 ]]; then
+        cpus=$host_cpus
+    else
+        cpus=16
+    fi
+fi
 
 docker --context "$context" build -f - -t "$image" "$context_dir" < "$script_dir/check.Dockerfile"
 docker --context "$context" run -d --name "$container" --user 1000:1000 --cpus "$cpus" \

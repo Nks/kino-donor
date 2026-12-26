@@ -2,6 +2,11 @@
 name = "kino-donor"
 version = "3.0.0"
 edition = "2024"
+rust-version = "1.100"
+description = "Root-confined media catalog and delivery agent"
+repository = "https://github.com/Nks/kino-donor"
+license = "MIT"
+publish = false
 
 [lib]
 name = "kino_donor"
@@ -20,20 +25,22 @@ rustls = { version = "0.23.49", default-features = false, features = ["ring", "s
 webpki-roots = "1.0.12"
 httparse = "1.10.1"
 ureq = { version = "3.6.0", default-features = false, features = ["rustls-no-provider"] }
-cap-std = "3.4.6"
+cap-std = "4.0.3"
 rustix = { version = "1.1.7", features = ["fs", "process", "param", "thread", "event", "net"] }
 socket2 = { version = "0.6.7", features = ["all"] }
 jiff = { version = "0.2", default-features = false, features = ["std", "tzdb-bundle-always"] }
 landlock = "0.4.8"
-signal-hook = "0.3.18"
+seccompiler = "0.5"
+libc = "0.2"
+signal-hook = "0.4.6"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
-sha2 = "0.10.9"
+sha2 = "0.11.3"
 base64 = "0.23.1"
 zeroize = { version = "1.9.2", features = ["derive"] }
 regex-lite = "0.1.9"
 log = "0.4.35"
-rusqlite = { version = "0.37.0", features = ["bundled"], optional = true }
+rusqlite = { version = "0.44.0", default-features = false, features = ["bundled", "limits", "hooks"], optional = true }
 
 [dev-dependencies]
 tempfile = "3.27.0"

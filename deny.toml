@@ -1,0 +1,26 @@
+[advisories]
+# Reject released crates that have been yanked as well as vulnerable ones.
+yanked = "deny"
+
+[licenses]
+# These permissive licenses cover the crate set, including its TLS stack.
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-3-Clause",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+# webpki-roots uses CDLA-Permissive-2.0; winx uses Apache-2.0 WITH LLVM-exception; rustls uses MIT/Apache-2.0.
+
+[bans]
+# Duplicate versions are reported without making unrelated releases fail.
+multiple-versions = "warn"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

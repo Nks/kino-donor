@@ -1,0 +1,989 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    clippy::todo,
+    clippy::unimplemented
+)]
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::sync::Once;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use base64::Engine as _;
+use kino_donor::config::Config;
+use kino_donor::fsroot::MediaRoot;
+use kino_donor::media::sandbox::set_test_sandbox_exe;
+use kino_donor::media::subs::{
+    FailureMemory, MAX_SUB_TRACK_BYTES, SubsCtx, SubsError, SubsReply, cap_stderr, extract,
+    guess_lang, sweep_leftovers,
+};
+use kino_donor::shutdown::Stop;
+use kino_donor::types::{Kind, SubTrack};
+
+static SANDBOX_EXE_INIT: Once = Once::new();
+
+fn ensure_sandbox_exe() {
+    SANDBOX_EXE_INIT.call_once(|| {
+        let path = std::env::var("CARGO_BIN_EXE_kino-donor")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| {
+                std::env::current_exe()
+                    .ok()
+                    .and_then(|exe| {
+                        exe.parent()
+                            .and_then(|deps| deps.parent())
+                            .map(|dir| dir.join("kino-donor"))
+                    })
+                    .unwrap_or_else(|| PathBuf::from("/proc/self/exe"))
+            });
+        set_test_sandbox_exe(path);
+    });
+}
+
+fn test_config(tmpdir: &Path) -> Config {
+    ensure_sandbox_exe();
+    Config::from_lookup(&|name| match name {
+        "HUB_URL" => Some(OsString::from("https://localhost")),
+        "DONOR_TOKEN" => Some(OsString::from("test-token")),
+        "MOVIES_DIR" => Some(OsString::from("/tmp/movies")),
+        "TV_DIR" => Some(OsString::from("/tmp/tv")),
+        "STATE_DIR" => Some(OsString::from("/tmp/state")),
+        "TMPDIR" => Some(tmpdir.as_os_str().to_owned()),
+        "FFMPEG_PATH" => Some(OsString::from("/usr/bin/ffmpeg")),
+        "FFPROBE_PATH" => Some(OsString::from("/usr/bin/ffprobe")),
+        "PROBE_TIMEOUT_SEC" => Some(OsString::from("10")),
+        "SUB_MIN_READ_MBYTES_PER_SEC" => Some(OsString::from("30")),
+        "SUB_TIMEOUT_MAX_SEC" => Some(OsString::from("300")),
+        "SCAN_YIELD_TO_STREAMS" => Some(OsString::from("false")),
+        "ROOT_MISSING_GRACE_SEC" => Some(OsString::from("60")),
+        _ => None,
+    })
+    .unwrap()
+    .0
+}
+
+fn write_srt(path: &Path) {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(path, b"1\n00:00:00,000 --> 00:00:01,000\nHello\n").unwrap();
+}
+
+fn write_ass(path: &Path) {
+    std::fs::write(
+        path,
+        b"[Script Info]\nScriptType: v4.00+\nPlayResX: 160\nPlayResY: 120\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,Arial,16,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,1,0,2,10,10,10,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,Hello ASS\n",
+    )
+    .unwrap();
+}
+
+fn make_mkv(path: &Path) {
+    let inputs = tempfile::tempdir().unwrap();
+    let srt = inputs.path().join("input.srt");
+    let ass = inputs.path().join("input.ass");
+    write_srt(&srt);
+    write_ass(&ass);
+    let status = std::process::Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=1:size=160x120:rate=10",
+            "-i",
+        ])
+        .arg(&srt)
+        .arg("-i")
+        .arg(&ass)
+        .args([
+            "-map",
+            "0:v",
+            "-map",
+            "1:s",
+            "-map",
+            "2:s",
+            "-c:v",
+            "mpeg4",
+            "-c:s:0",
+            "srt",
+            "-c:s:1",
+            "ass",
+            "-metadata:s:s:0",
+            "language=eng",
+            "-metadata:s:s:0",
+            "title=English",
+            "-metadata:s:s:1",
+            "language=rus",
+            "-metadata:s:s:1",
+            "title=forced",
+            "-disposition:s:1",
+            "forced",
+            "-t",
+            "1",
+        ])
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+fn make_mp4(path: &Path) {
+    let inputs = tempfile::tempdir().unwrap();
+    let srt = inputs.path().join("input.srt");
+    write_srt(&srt);
+    let status = std::process::Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=1:size=160x120:rate=10",
+            "-i",
+        ])
+        .arg(&srt)
+        .args([
+            "-map",
+            "0:v",
+            "-map",
+            "1:s",
+            "-c:v",
+            "mpeg4",
+            "-c:s",
+            "mov_text",
+            "-metadata:s:s:0",
+            "language=eng",
+            "-metadata:s:s:0",
+            "title=English",
+            "-t",
+            "1",
+        ])
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+fn make_video(path: &Path) {
+    let status = std::process::Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=1:size=160x120:rate=10",
+            "-c:v",
+            "mpeg4",
+            "-t",
+            "1",
+        ])
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+fn assert_temp_empty(path: &Path) {
+    assert_eq!(std::fs::read_dir(path).unwrap().count(), 0);
+}
+
+fn make_large_mkv(path: &Path) {
+    let inputs = tempfile::tempdir().unwrap();
+    let ass = inputs.path().join("input.ass");
+    write_ass(&ass);
+    let mut raw = std::fs::read(&ass).unwrap();
+    raw.extend_from_slice(b"Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,");
+    raw.resize(raw.len() + 7 * 1024 * 1024, b'x');
+    raw.extend_from_slice(b"\n");
+    std::fs::write(&ass, raw).unwrap();
+    let status = std::process::Command::new("/usr/bin/ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=1:size=160x120:rate=10",
+            "-i",
+        ])
+        .arg(&ass)
+        .args([
+            "-map", "0:v", "-map", "1:s", "-c:v", "mpeg4", "-c:s", "copy", "-t", "1",
+        ])
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+fn make_limited_mkv(path: &Path) {
+    let inputs = tempfile::tempdir().unwrap();
+    let large = inputs.path().join("large.srt");
+    let small = inputs.path().join("small.srt");
+    let mut raw = b"1\n00:00:00,000 --> 00:00:01,000\n".to_vec();
+    raw.resize(raw.len() + 100_000, b'x');
+    raw.extend_from_slice(b"\n\n");
+    std::fs::write(&large, raw).unwrap();
+    write_srt(&small);
+    let status = std::process::Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=1:size=160x120:rate=10",
+            "-i",
+        ])
+        .arg(&large)
+        .arg("-i")
+        .arg(&small)
+        .args([
+            "-map",
+            "0:v",
+            "-map",
+            "1:s",
+            "-map",
+            "2:s",
+            "-c:v",
+            "mpeg4",
+            "-c:s:0",
+            "srt",
+            "-c:s:1",
+            "srt",
+            "-metadata:s:s:0",
+            "title=large",
+            "-metadata:s:s:1",
+            "title=small",
+            "-t",
+            "1",
+        ])
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+fn assert_ffmpeg_writes_past_limit(path: &Path) {
+    let output_dir = tempfile::tempdir().unwrap();
+    let output = output_dir.path().join("out.ass");
+    let result = std::process::Command::new("/usr/bin/ffmpeg")
+        .args([
+            "-y",
+            "-nostdin",
+            "-hide_banner",
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            "file",
+            "-i",
+        ])
+        .arg(path)
+        .args(["-map", "0:s:0", "-c:s", "copy", "-fs", "6291456"])
+        .arg(&output)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(output.metadata().unwrap().len() > 6 * 1024 * 1024);
+}
+
+fn sample_track() -> SubTrack {
+    SubTrack {
+        ext: ".srt".to_owned(),
+        lang: "en".to_owned(),
+        title: "English \u{1f600}".to_owned(),
+        forced: false,
+        default: true,
+        source: "external",
+        data: b"Hello".to_vec(),
+    }
+}
+
+#[derive(Default)]
+struct CollectWriter {
+    bytes: Vec<u8>,
+    calls: usize,
+    max: usize,
+}
+
+impl std::io::Write for CollectWriter {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        self.calls += 1;
+        self.max = self.max.max(buffer.len());
+        self.bytes.extend_from_slice(buffer);
+        Ok(buffer.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn language_vectors_pass() {
+    let cases: Vec<serde_json::Value> =
+        serde_json::from_str(include_str!("vectors/lang.json")).unwrap();
+    for case in cases {
+        let input = &case["in"];
+        let label = input["label"].as_str().unwrap_or("");
+        let fallback = input["fallback_lang"].as_str().unwrap_or("");
+        let expected = case["out"].as_array().unwrap();
+        let actual = guess_lang(label, fallback);
+        assert_eq!(actual.0, expected[0].as_str().unwrap());
+        assert_eq!(actual.1, expected[1].as_bool().unwrap());
+    }
+}
+
+#[test]
+fn reply_json_matches_python_shape() {
+    let reply = SubsReply {
+        ok: false,
+        error: Some("ffmpeg_failed"),
+        tracks: vec![sample_track()],
+        partial: true,
+    };
+    let mut output = Vec::new();
+    reply.write_json(&mut output).unwrap();
+    let text = String::from_utf8(output).unwrap();
+    assert_eq!(
+        text,
+        "{\"ok\": false, \"partial\": true, \"error\": \"ffmpeg_failed\", \"tracks\": [{\"ext\": \".srt\", \"lang\": \"en\", \"title\": \"English \\ud83d\\ude00\", \"forced\": false, \"default\": true, \"source\": \"external\", \"data_b64\": \"SGVsbG8=\"}]}\n"
+    );
+}
+
+#[test]
+fn embedded_mkv_and_mp4_tracks_are_extracted() {
+    let library = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let root_path = library.path().join("root");
+    std::fs::create_dir(&root_path).unwrap();
+    make_mkv(&root_path.join("movie.mkv"));
+    make_mp4(&root_path.join("movie.mp4"));
+    let root = MediaRoot::open(Kind::Movies, &root_path).unwrap();
+    let config = test_config(scratch.path());
+    let stop = Stop::new();
+    let failures = FailureMemory::new();
+    let is_excluded = |_: &str, _: bool| false;
+    let ctx = SubsCtx {
+        config: &config,
+        stop: &stop,
+        failures: &failures,
+        is_excluded: &is_excluded,
+    };
+
+    let mkv = extract(&ctx, &root, "movie.mkv", MAX_SUB_TRACK_BYTES).unwrap();
+    assert!(mkv.ok, "{mkv:?}");
+    let embedded = mkv
+        .tracks
+        .iter()
+        .filter(|track| track.source == "embedded")
+        .collect::<Vec<_>>();
+    assert_eq!(embedded.len(), 2);
+    assert!(embedded.iter().any(|track| track.ext == ".srt"));
+    assert!(
+        embedded
+            .iter()
+            .any(|track| track.ext == ".ass" && track.forced)
+    );
+    assert_temp_empty(scratch.path());
+
+    let mp4 = extract(&ctx, &root, "movie.mp4", MAX_SUB_TRACK_BYTES).unwrap();
+    assert!(mp4.ok, "{mp4:?}");
+    let embedded = mp4
+        .tracks
+        .iter()
+        .filter(|track| track.source == "embedded")
+        .collect::<Vec<_>>();
+    assert_eq!(embedded.len(), 1);
+    assert_eq!(embedded[0].ext, ".srt");
+    assert_eq!(embedded[0].lang, "en");
+    assert_temp_empty(scratch.path());
+}
+
+#[test]
+fn only_the_track_reaching_the_output_limit_is_dropped() {
+    let library = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let root_path = library.path().join("root");
+    std::fs::create_dir(&root_path).unwrap();
+    make_limited_mkv(&root_path.join("movie.mkv"));
+    let root = MediaRoot::open(Kind::Movies, &root_path).unwrap();
+    let config = test_config(scratch.path());
+    let stop = Stop::new();
+    let failures = FailureMemory::new();
+    let is_excluded = |_: &str, _: bool| false;
+    let ctx = SubsCtx {
+        config: &config,
+        stop: &stop,
+        failures: &failures,
+        is_excluded: &is_excluded,
+    };
+
+    let reply = extract(&ctx, &root, "movie.mkv", 65_536).unwrap();
+    assert!(reply.ok, "{reply:?}");
+    assert!(reply.partial);
+    let embedded = reply
+        .tracks
+        .iter()
+        .filter(|track| track.source == "embedded")
+        .collect::<Vec<_>>();
+    assert_eq!(embedded.len(), 1);
+    assert_eq!(embedded[0].title, "small");
+    assert!(failures.is_empty());
+
+    let second = extract(&ctx, &root, "movie.mkv", 65_536).unwrap();
+    assert!(second.ok, "{second:?}");
+    assert!(second.partial);
+    assert!(
+        second
+            .tracks
+            .iter()
+            .any(|track| { track.source == "embedded" && track.title == "small" })
+    );
+    assert!(failures.is_empty());
+    assert_temp_empty(scratch.path());
+}
+
+#[test]
+fn sidecar_rules_and_ffprobe_failure() {
+    let library = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let root_path = library.path().join("root");
+    std::fs::create_dir(&root_path).unwrap();
+    std::fs::write(root_path.join("movie.mkv"), b"not media").unwrap();
+    std::fs::write(root_path.join("other.mkv"), b"not media").unwrap();
+    write_srt(&root_path.join("movie.en.srt"));
+    write_srt(&root_path.join("other.ru.srt"));
+    write_srt(&root_path.join("movie.excluded.srt"));
+    write_srt(&root_path.join("Subs/movie.uk.vtt"));
+    write_srt(&root_path.join("Subs/other.de.srt"));
+    std::fs::write(root_path.join("movie.big.srt"), vec![b'x'; 70_000]).unwrap();
+    let outside_file = outside.path().join("movie.fr.srt");
+    write_srt(&outside_file);
+    std::os::unix::fs::symlink(&outside_file, root_path.join("movie.fr.srt")).unwrap();
+    let root = MediaRoot::open(Kind::Movies, &root_path).unwrap();
+    let config = test_config(scratch.path());
+    let stop = Stop::new();
+    let failures = FailureMemory::new();
+    let is_excluded = |rel: &str, _: bool| rel == "movie.excluded.srt";
+    let ctx = SubsCtx {
+        config: &config,
+        stop: &stop,
+        failures: &failures,
+        is_excluded: &is_excluded,
+    };
+
+    let first = extract(&ctx, &root, "movie.mkv", 65_536).unwrap();
+    assert!(!first.ok);
+    assert_eq!(first.error, Some("ffprobe_failed"));
+    let titles = first
+        .tracks
+        .iter()
+        .map(|track| track.title.as_str())
+        .collect::<Vec<_>>();
+    assert!(titles.contains(&"en"));
+    assert!(titles.contains(&"uk"));
+    assert!(!titles.contains(&"ru"));
+    assert!(!titles.contains(&"de"));
+    assert!(!titles.contains(&"excluded"));
+    assert!(!titles.contains(&"big"));
+    assert!(!titles.contains(&"fr"));
+    assert_temp_empty(scratch.path());
+
+    let second = extract(&ctx, &root, "movie.mkv", 65_536).unwrap();
+    assert_eq!(second.error, Some("ffprobe_failed"));
+    assert!(failures.is_empty());
+    assert_temp_empty(scratch.path());
+}
+
+#[test]
+fn successful_reply_bytes_stay_unchanged() {
+    let reply = SubsReply {
+        ok: true,
+        error: None,
+        tracks: vec![sample_track()],
+        partial: false,
+    };
+    let mut output = Vec::new();
+    reply.write_json(&mut output).unwrap();
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        "{\"ok\": true, \"tracks\": [{\"ext\": \".srt\", \"lang\": \"en\", \"title\": \"English \\ud83d\\ude00\", \"forced\": false, \"default\": true, \"source\": \"external\", \"data_b64\": \"SGVsbG8=\"}]}\n"
+    );
+}
+
+#[test]
+fn stderr_cap_preserves_the_last_line() {
+    let text = format!("discarded\n{}\nfinal error\n", "x".repeat(500));
+    let capped = cap_stderr(&text);
+    assert_eq!(capped.len(), 300);
+    assert!(capped.ends_with("final error\n"));
+    assert!(!capped.contains("discarded"));
+}
+
+#[test]
+fn empty_sidecar_does_not_make_reply_partial() {
+    let library = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let root_path = library.path().join("root");
+    std::fs::create_dir(&root_path).unwrap();
+    make_video(&root_path.join("movie.mp4"));
+    std::fs::write(root_path.join("movie.en.srt"), b"").unwrap();
+    let root = MediaRoot::open(Kind::Movies, &root_path).unwrap();
+    let config = test_config(scratch.path());
+    let stop = Stop::new();
+    let failures = FailureMemory::new();
+    let is_excluded = |_: &str, _: bool| false;
+    let ctx = SubsCtx {
+        config: &config,
+        stop: &stop,
+        failures: &failures,
+        is_excluded: &is_excluded,
+    };
+
+    let reply = extract(&ctx, &root, "movie.mp4", MAX_SUB_TRACK_BYTES).unwrap();
+    assert!(reply.ok, "{reply:?}");
+    assert!(!reply.partial);
+    assert!(reply.tracks.is_empty());
+    let mut output = Vec::new();
+    reply.write_json(&mut output).unwrap();
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        "{\"ok\": true, \"tracks\": []}\n"
+    );
+}
+
+#[test]
+fn refusals_omit_partial_and_tracks() {
+    for error in ["not_allowed", "not_found", "busy"] {
+        let reply = SubsReply {
+            ok: false,
+            error: Some(error),
+            tracks: vec![sample_track()],
+            partial: true,
+        };
+        let mut output = Vec::new();
+        reply.write_json(&mut output).unwrap();
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            format!("{{\"ok\": false, \"error\": \"{error}\"}}\n")
+        );
+    }
+}
+
+#[test]
+fn json_writer_coalesces_runs_and_chunks_base64() {
+    let plain = SubsReply {
+        ok: true,
+        error: None,
+        tracks: vec![SubTrack {
+            title: "x".repeat(100),
+            ..sample_track()
+        }],
+        partial: false,
+    };
+    let mut plain_output = CollectWriter::default();
+    plain.write_json(&mut plain_output).unwrap();
+    assert!(plain_output.max >= 100);
+
+    let raw = vec![b'x'; 20_000];
+    let mut expected_data = vec![0u8; raw.len().div_ceil(3) * 4];
+    let written = base64::engine::general_purpose::STANDARD
+        .encode_slice(&raw, &mut expected_data)
+        .unwrap();
+    expected_data.truncate(written);
+    let large = SubsReply {
+        ok: true,
+        error: None,
+        tracks: vec![SubTrack {
+            data: raw,
+            ..sample_track()
+        }],
+        partial: false,
+    };
+    let mut expected = Vec::new();
+    large.write_json(&mut expected).unwrap();
+    let mut actual = CollectWriter::default();
+    large.write_json(&mut actual).unwrap();
+    assert_eq!(actual.bytes, expected);
+    assert!(
+        actual
+            .bytes
+            .windows(expected_data.len())
+            .any(|window| window == expected_data.as_slice())
+    );
+    assert!(actual.max <= 4 * 1024);
+    assert!(actual.calls > 4);
+}
+
+#[test]
+fn reply_tracks_are_capped_at_32() {
+    let library = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let root_path = library.path().join("root");
+    std::fs::create_dir(&root_path).unwrap();
+    make_video(&root_path.join("movie.mp4"));
+    for index in 0..40 {
+        std::fs::write(root_path.join(format!("sidecar{index}.srt")), b"x").unwrap();
+    }
+    let root = MediaRoot::open(Kind::Movies, &root_path).unwrap();
+    let config = test_config(scratch.path());
+    let stop = Stop::new();
+    let failures = FailureMemory::new();
+    let is_excluded = |_: &str, _: bool| false;
+    let ctx = SubsCtx {
+        config: &config,
+        stop: &stop,
+        failures: &failures,
+        is_excluded: &is_excluded,
+    };
+
+    let reply = extract(&ctx, &root, "movie.mp4", MAX_SUB_TRACK_BYTES).unwrap();
+    assert!(reply.ok, "{reply:?}");
+    assert!(reply.partial);
+    assert_eq!(reply.tracks.len(), 32);
+    assert_temp_empty(scratch.path());
+}
+
+#[test]
+fn directory_listing_is_bounded() {
+    let library = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let root_path = library.path().join("root");
+    std::fs::create_dir(&root_path).unwrap();
+    make_video(&root_path.join("movie.mp4"));
+    for index in 0..2_005 {
+        std::fs::write(root_path.join(format!("sidecar{index}.srt")), b"x").unwrap();
+    }
+    let root = MediaRoot::open(Kind::Movies, &root_path).unwrap();
+    let config = test_config(scratch.path());
+    let stop = Stop::new();
+    let failures = FailureMemory::new();
+    let excluded_calls = AtomicUsize::new(0);
+    let is_excluded = |rel: &str, _: bool| {
+        if rel.ends_with(".srt") {
+            excluded_calls.fetch_add(1, Ordering::Relaxed);
+        }
+        false
+    };
+    let ctx = SubsCtx {
+        config: &config,
+        stop: &stop,
+        failures: &failures,
+        is_excluded: &is_excluded,
+    };
+
+    let reply = extract(&ctx, &root, "movie.mp4", MAX_SUB_TRACK_BYTES).unwrap();
+    assert!(reply.ok, "{reply:?}");
+    assert!(excluded_calls.load(Ordering::Relaxed) <= 2_000);
+}
+
+#[test]
+fn parent_folder_is_listed_once() {
+    let library = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let root_path = library.path().join("root");
+    std::fs::create_dir(&root_path).unwrap();
+    make_video(&root_path.join("movie.mp4"));
+    write_srt(&root_path.join("movie.en.srt"));
+    write_srt(&root_path.join("movie.fr.srt"));
+    let root = MediaRoot::open(Kind::Movies, &root_path).unwrap();
+    let config = test_config(scratch.path());
+    let stop = Stop::new();
+    let failures = FailureMemory::new();
+    let excluded_calls = AtomicUsize::new(0);
+    let is_excluded = |rel: &str, _: bool| {
+        if rel.ends_with(".srt") {
+            excluded_calls.fetch_add(1, Ordering::Relaxed);
+        }
+        false
+    };
+    let ctx = SubsCtx {
+        config: &config,
+        stop: &stop,
+        failures: &failures,
+        is_excluded: &is_excluded,
+    };
+
+    let reply = extract(&ctx, &root, "movie.mp4", MAX_SUB_TRACK_BYTES).unwrap();
+    assert!(reply.ok, "{reply:?}");
+    assert_eq!(excluded_calls.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn relative_symlinks_outside_root_are_refused_and_count_as_siblings() {
+    let library = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let root_path = library.path().join("root");
+    let outside_path = library.path().join("outside");
+    std::fs::create_dir(&root_path).unwrap();
+    std::fs::create_dir(&outside_path).unwrap();
+    make_video(&root_path.join("movie.mp4"));
+    std::fs::write(outside_path.join("other.mkv"), b"media").unwrap();
+    write_srt(&outside_path.join("movie.fr.srt"));
+    write_srt(&root_path.join("movie.en.srt"));
+    write_srt(&root_path.join("notes.en.srt"));
+    std::os::unix::fs::symlink("../outside/other.mkv", root_path.join("other.mkv")).unwrap();
+    std::os::unix::fs::symlink("../outside/movie.fr.srt", root_path.join("movie.fr.srt")).unwrap();
+    let root = MediaRoot::open(Kind::Movies, &root_path).unwrap();
+    let config = test_config(scratch.path());
+    let stop = Stop::new();
+    let failures = FailureMemory::new();
+    let is_excluded = |_: &str, _: bool| false;
+    let ctx = SubsCtx {
+        config: &config,
+        stop: &stop,
+        failures: &failures,
+        is_excluded: &is_excluded,
+    };
+
+    let reply = extract(&ctx, &root, "movie.mp4", MAX_SUB_TRACK_BYTES).unwrap();
+    assert!(reply.ok, "{reply:?}");
+    let titles = reply
+        .tracks
+        .iter()
+        .map(|track| track.title.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(titles, vec!["en"]);
+}
+
+#[test]
+fn disk_names_with_backslashes_are_skipped() {
+    let library = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let root_path = library.path().join("root");
+    std::fs::create_dir(&root_path).unwrap();
+    std::fs::create_dir(root_path.join("movie")).unwrap();
+    make_video(&root_path.join("movie.mp4"));
+    write_srt(&root_path.join("movie/evil.srt"));
+    write_srt(&root_path.join("movie\\evil.srt"));
+    let root = MediaRoot::open(Kind::Movies, &root_path).unwrap();
+    let config = test_config(scratch.path());
+    let stop = Stop::new();
+    let failures = FailureMemory::new();
+    let is_excluded = |_: &str, _: bool| false;
+    let ctx = SubsCtx {
+        config: &config,
+        stop: &stop,
+        failures: &failures,
+        is_excluded: &is_excluded,
+    };
+
+    let reply = extract(&ctx, &root, "movie.mp4", MAX_SUB_TRACK_BYTES).unwrap();
+    assert!(reply.ok, "{reply:?}");
+    assert!(reply.tracks.is_empty());
+}
+
+#[test]
+fn leftovers_are_swept_only_at_startup() {
+    let library = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let root_path = library.path().join("root");
+    std::fs::create_dir(&root_path).unwrap();
+    make_video(&root_path.join("movie.mp4"));
+    let root = MediaRoot::open(Kind::Movies, &root_path).unwrap();
+    let config = test_config(scratch.path());
+    let stop = Stop::new();
+    let failures = FailureMemory::new();
+    let is_excluded = |_: &str, _: bool| false;
+    let ctx = SubsCtx {
+        config: &config,
+        stop: &stop,
+        failures: &failures,
+        is_excluded: &is_excluded,
+    };
+    let stale = scratch.path().join("vkd_sub_stale");
+    std::fs::create_dir(&stale).unwrap();
+    std::fs::write(stale.join("leftover"), b"x").unwrap();
+    sweep_leftovers(scratch.path());
+    assert!(!stale.exists());
+
+    std::fs::create_dir(&stale).unwrap();
+    std::fs::write(stale.join("leftover"), b"x").unwrap();
+    let reply = extract(&ctx, &root, "movie.mp4", MAX_SUB_TRACK_BYTES).unwrap();
+    assert!(reply.ok, "{reply:?}");
+    assert!(stale.exists());
+    std::fs::remove_dir_all(stale).unwrap();
+}
+
+#[test]
+fn ffmpeg_failure_after_output_removes_temp_folder() {
+    let library = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let root_path = library.path().join("root");
+    std::fs::create_dir(&root_path).unwrap();
+    let film = root_path.join("movie.mkv");
+    make_large_mkv(&film);
+    assert_ffmpeg_writes_past_limit(&film);
+    let root = MediaRoot::open(Kind::Movies, &root_path).unwrap();
+    let config = test_config(scratch.path());
+    let stop = Stop::new();
+    let failures = FailureMemory::new();
+    let is_excluded = |_: &str, _: bool| false;
+    let ctx = SubsCtx {
+        config: &config,
+        stop: &stop,
+        failures: &failures,
+        is_excluded: &is_excluded,
+    };
+
+    let reply = extract(&ctx, &root, "movie.mkv", MAX_SUB_TRACK_BYTES).unwrap();
+    assert!(!reply.ok, "{reply:?}");
+    assert_eq!(reply.error, Some("ffmpeg_failed"));
+    assert!(reply.tracks.is_empty());
+    assert_temp_empty(scratch.path());
+}
+
+#[test]
+fn failed_ffmpeg_removes_temp_folder_and_is_cached() {
+    let library = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let root_path = library.path().join("root");
+    std::fs::create_dir(&root_path).unwrap();
+    make_mp4(&root_path.join("movie.mp4"));
+    let root = MediaRoot::open(Kind::Movies, &root_path).unwrap();
+    let mut config = test_config(scratch.path());
+    config.ffmpeg_path = PathBuf::from("/bin/false");
+    let stop = Stop::new();
+    let failures = FailureMemory::new();
+    let is_excluded = |_: &str, _: bool| false;
+    let ctx = SubsCtx {
+        config: &config,
+        stop: &stop,
+        failures: &failures,
+        is_excluded: &is_excluded,
+    };
+
+    let reply = extract(&ctx, &root, "movie.mp4", MAX_SUB_TRACK_BYTES).unwrap();
+    assert!(!reply.ok);
+    assert_eq!(reply.error, Some("ffmpeg_failed"));
+    assert_temp_empty(scratch.path());
+    let second = extract(&ctx, &root, "movie.mp4", MAX_SUB_TRACK_BYTES).unwrap();
+    assert_eq!(second.error, Some("cached_ffmpeg_failed"));
+    assert_temp_empty(scratch.path());
+}
+
+#[test]
+fn temp_creation_errors_are_not_cached() {
+    let library = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let root_path = library.path().join("root");
+    std::fs::create_dir(&root_path).unwrap();
+    make_mp4(&root_path.join("movie.mp4"));
+    let root = MediaRoot::open(Kind::Movies, &root_path).unwrap();
+    let mut config = test_config(scratch.path());
+    config.tmpdir = scratch.path().join("missing-tmpdir");
+    let stop = Stop::new();
+    let failures = FailureMemory::new();
+    let is_excluded = |_: &str, _: bool| false;
+    let ctx = SubsCtx {
+        config: &config,
+        stop: &stop,
+        failures: &failures,
+        is_excluded: &is_excluded,
+    };
+
+    let first = extract(&ctx, &root, "movie.mp4", MAX_SUB_TRACK_BYTES).unwrap();
+    assert_eq!(first.error, Some("ffmpeg_error"));
+    let second = extract(&ctx, &root, "movie.mp4", MAX_SUB_TRACK_BYTES).unwrap();
+    assert_eq!(second.error, Some("ffmpeg_error"));
+    assert!(failures.is_empty());
+    assert_temp_empty(scratch.path());
+}
+
+#[test]
+fn stopped_is_an_error_not_a_reply() {
+    let library = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let root_path = library.path().join("root");
+    std::fs::create_dir(&root_path).unwrap();
+    std::fs::write(root_path.join("movie.mkv"), b"media").unwrap();
+    let root = MediaRoot::open(Kind::Movies, &root_path).unwrap();
+    let config = test_config(scratch.path());
+    let stop = Stop::new();
+    stop.request();
+    let failures = FailureMemory::new();
+    let is_excluded = |_: &str, _: bool| false;
+    let ctx = SubsCtx {
+        config: &config,
+        stop: &stop,
+        failures: &failures,
+        is_excluded: &is_excluded,
+    };
+
+    assert!(matches!(
+        extract(&ctx, &root, "movie.mkv", MAX_SUB_TRACK_BYTES),
+        Err(SubsError::Stopped)
+    ));
+}
+
+#[test]
+fn extraction_leaves_foreign_tmpdir_folder_untouched() {
+    let library = tempfile::tempdir().unwrap();
+    let tmpdir = std::env::temp_dir();
+    let foreign = tempfile::Builder::new()
+        .prefix("vkd_sub_foreign_")
+        .tempdir_in(&tmpdir)
+        .unwrap();
+    let foreign_file = foreign.path().join("keep");
+    std::fs::write(&foreign_file, b"x").unwrap();
+    let root_path = library.path().join("root");
+    std::fs::create_dir(&root_path).unwrap();
+    make_mp4(&root_path.join("movie.mp4"));
+    let config = test_config(&tmpdir);
+    let stop = Stop::new();
+    let failures = FailureMemory::new();
+    let is_excluded = |_: &str, _: bool| false;
+    let ctx = SubsCtx {
+        config: &config,
+        stop: &stop,
+        failures: &failures,
+        is_excluded: &is_excluded,
+    };
+    let root = MediaRoot::open(Kind::Movies, &root_path).unwrap();
+
+    let reply = extract(&ctx, &root, "movie.mp4", MAX_SUB_TRACK_BYTES).unwrap();
+    assert!(reply.ok, "{reply:?}");
+    assert!(foreign.path().exists());
+    assert_eq!(std::fs::read(foreign_file).unwrap(), b"x");
+}
+
+#[test]
+fn single_video_sidecar_and_timeout_cleanup() {
+    let library = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let root_path = library.path().join("root");
+    std::fs::create_dir(&root_path).unwrap();
+    make_mp4(&root_path.join("movie.mp4"));
+    write_srt(&root_path.join("notes.en.srt"));
+    let root = MediaRoot::open(Kind::Movies, &root_path).unwrap();
+    let mut config = test_config(scratch.path());
+    config.sub_timeout_max = Duration::from_nanos(1);
+    let stop = Stop::new();
+    let failures = FailureMemory::new();
+    let is_excluded = |_: &str, _: bool| false;
+    let ctx = SubsCtx {
+        config: &config,
+        stop: &stop,
+        failures: &failures,
+        is_excluded: &is_excluded,
+    };
+    let reply = extract(&ctx, &root, "movie.mp4", MAX_SUB_TRACK_BYTES).unwrap();
+    assert!(!reply.ok);
+    assert_eq!(reply.error, Some("ffmpeg_timeout"));
+    assert!(reply.tracks.iter().any(|track| {
+        track.source == "external" && track.title == "notes.en" && track.lang == "en"
+    }));
+    assert_temp_empty(scratch.path());
+}

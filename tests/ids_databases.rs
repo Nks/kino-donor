@@ -11,6 +11,7 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use kino_donor::catalog::ids::merge::ProviderIndex;
 use kino_donor::catalog::ids::{jellyfin, plex};
@@ -42,7 +43,7 @@ fn jellyfin_database(path: &Path, with_size: bool, wal: bool) {
     let size_value = if with_size { ", 100" } else { "" };
     connection
         .execute_batch(&format!(
-            "{journal} CREATE TABLE BaseItemProviders (ItemId TEXT, ProviderId TEXT, ProviderValue TEXT); CREATE TABLE BaseItems (Id TEXT, Type TEXT, Path TEXT, SeriesId TEXT{size_definition}, IsVirtualItem INTEGER); INSERT INTO BaseItemProviders VALUES ('movie-id', 'IMDb', ' TT1234567 '); INSERT INTO BaseItemProviders VALUES ('show-id', 'TVDB', ' 456 '); INSERT INTO BaseItems (Id, Type, Path, SeriesId{size_column}, IsVirtualItem) VALUES ('movie-id', 'MediaBrowser.Controller.Entities.Movies.Movie', '/media/season/episode/movie.mkv', NULL{size_value}, 0); INSERT INTO BaseItems (Id, Type, Path, SeriesId{size_column}, IsVirtualItem) VALUES ('episode-id', 'MediaBrowser.Controller.Entities.TV.Episode', '/media/show/season/episode.mkv', 'show-id'{size_value}, 0);"
+            "{journal} CREATE TABLE BaseItemProviders (ItemId TEXT, ProviderId TEXT, ProviderValue TEXT); CREATE TABLE BaseItems (Id TEXT, Type TEXT, Path TEXT, SeriesId TEXT{size_definition}, IsVirtualItem INTEGER); INSERT INTO BaseItemProviders VALUES ('movie-id', 'IMDb', ' TT1234567 '); INSERT INTO BaseItemProviders VALUES ('show-id', 'TVDB', ' 456 '); INSERT INTO BaseItems (Id, Type, Path, SeriesId{size_column}, IsVirtualItem) VALUES ('movie-id', 'MediaBrowser.Controller.Entities.Movies.Movie', '/media/season/episode/movie.mkv', NULL{size_value}, 0); INSERT INTO BaseItems (Id, Type, Path, SeriesId{size_column}, IsVirtualItem) VALUES ('episode-id', 'MediaBrowser.Controller.Entities.TV.Episode', '/media/show/season/episode.mkv', 'show-id'{size_value}, 0); INSERT INTO BaseItems (Id, Type, Path, SeriesId{size_column}, IsVirtualItem) VALUES ('show-id', 'MediaBrowser.Controller.Entities.TV.Series', '/media/show', NULL{size_value}, 0);"
         ))
         .unwrap();
     if wal {
@@ -156,4 +157,86 @@ fn jellyfin_read_only_wal_database_loads() {
         100,
         Some("tt1234567"),
     );
+}
+
+#[test]
+fn lookup_in_root_requires_full_path_and_matching_size() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    fs::create_dir_all(root.join("Film")).unwrap();
+    fs::write(root.join("Film/x.mkv"), b"video").unwrap();
+    let database = temp.path().join("plex.db");
+    plex_database(&database, true, false);
+    let connection = Connection::open(&database).unwrap();
+    connection
+        .execute(
+            "UPDATE media_parts SET file = ?1 WHERE media_item_id = 10",
+            ["/database/Other/Film/x.mkv"],
+        )
+        .unwrap();
+    drop(connection);
+    let index = plex::load(&database).unwrap();
+    assert!(index.lookup_in_root(&root, "Film/x.mkv", 999).is_none());
+    assert_eq!(
+        index
+            .lookup_in_root(&root, "Film/x.mkv", 100)
+            .and_then(|ids| ids.imdb)
+            .as_deref(),
+        Some("tt1234567")
+    );
+}
+
+#[test]
+fn truncated_databases_return_none() {
+    let temp = tempfile::tempdir().unwrap();
+    let plex_path = temp.path().join("plex.db");
+    plex_database(&plex_path, true, false);
+    let mut bytes = fs::read(&plex_path).unwrap();
+    bytes.truncate(100);
+    fs::write(&plex_path, bytes).unwrap();
+    assert!(plex::load(&plex_path).is_none());
+
+    let jellyfin_path = temp.path().join("jellyfin.db");
+    jellyfin_database(&jellyfin_path, true, false);
+    let mut bytes = fs::read(&jellyfin_path).unwrap();
+    bytes.truncate(100);
+    fs::write(&jellyfin_path, bytes).unwrap();
+    assert!(jellyfin::load(&jellyfin_path).is_none());
+}
+
+#[test]
+fn locked_database_is_an_error() {
+    let temp = tempfile::tempdir().unwrap();
+    let database = temp.path().join("plex.db");
+    plex_database(&database, true, false);
+    let writer = Connection::open(&database).unwrap();
+    writer.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+    assert!(plex::load(&database).is_none());
+    drop(writer);
+}
+
+#[test]
+fn endless_parts_query_is_interrupted() {
+    let temp = tempfile::tempdir().unwrap();
+    let database = temp.path().join("plex.db");
+    plex_database(&database, true, false);
+    let connection = Connection::open(&database).unwrap();
+    connection
+        .execute_batch(
+            "DROP TABLE media_parts;
+             CREATE VIEW media_parts AS
+             WITH RECURSIVE cnt(x) AS (
+                 SELECT 1 UNION ALL SELECT x + 1 FROM cnt
+             )
+             SELECT printf('/media/%d.mkv', x) AS file,
+                    10 AS media_item_id, 100 AS size FROM cnt;",
+        )
+        .unwrap();
+    drop(connection);
+    let started = Instant::now();
+    let result = plex::load_with_timeout(&database, Duration::from_secs(1));
+    assert!(result.is_none());
+    let elapsed = started.elapsed();
+    assert!(elapsed >= Duration::from_millis(500));
+    assert!(elapsed < Duration::from_secs(40));
 }
