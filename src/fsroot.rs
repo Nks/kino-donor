@@ -2,6 +2,7 @@ use std::fmt;
 use std::fs::File;
 use std::io;
 use std::os::fd::AsFd;
+use std::os::unix::fs::MetadataExt as StdMetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -36,15 +37,20 @@ pub struct MediaRoot {
     kind: Kind,
     path: PathBuf,
     dir: Dir,
+    device: u64,
+    inode: u64,
 }
 
 impl MediaRoot {
     pub fn open(kind: Kind, path: &Path) -> io::Result<MediaRoot> {
         let dir = Dir::open_ambient_dir(path, cap_std::ambient_authority())?;
+        let metadata = dir.metadata(".")?;
         Ok(Self {
             kind,
             path: path.to_path_buf(),
             dir,
+            device: metadata.dev(),
+            inode: metadata.ino(),
         })
     }
 
@@ -61,9 +67,6 @@ impl MediaRoot {
     }
 
     pub fn open_file(&self, rel: &str) -> Result<OpenFile, FsError> {
-        if Path::new(rel).is_absolute() || rel.starts_with('\\') {
-            return Err(FsError::NotAllowed);
-        }
         let normalized = normalize_rel(rel).ok_or(FsError::NotAllowed)?;
         let mut options = OpenOptions::new();
         options.read(true);
@@ -116,6 +119,12 @@ impl fmt::Display for FsError {
 impl std::error::Error for FsError {}
 
 fn map_open_error(error: io::Error) -> FsError {
+    if error.raw_os_error().is_some_and(|raw| {
+        let errno = rustix::io::Errno::from_raw_os_error(raw);
+        errno == rustix::io::Errno::NOTDIR || errno == rustix::io::Errno::LOOP
+    }) {
+        return FsError::NotFound;
+    }
     match error.kind() {
         io::ErrorKind::NotFound => FsError::NotFound,
         io::ErrorKind::PermissionDenied => FsError::NotAllowed,
@@ -157,7 +166,18 @@ impl Roots {
         slot: &Mutex<Option<Arc<MediaRoot>>>,
     ) -> Option<Arc<MediaRoot>> {
         let mut root = lock(slot);
-        if root.is_none() {
+        let metadata = match std::fs::metadata(path) {
+            Ok(metadata) => metadata,
+            Err(_) => {
+                *root = None;
+                return None;
+            }
+        };
+        let matches = root.as_ref().is_some_and(|cached| {
+            cached.device == StdMetadataExt::dev(&metadata)
+                && cached.inode == StdMetadataExt::ino(&metadata)
+        });
+        if !matches {
             *root = MediaRoot::open(kind, path).ok().map(Arc::new);
         }
         root.clone()
@@ -206,6 +226,17 @@ mod tests {
         std::fs::write(root_path.join("real.mkv"), b"12345").unwrap();
         std::os::unix::fs::symlink("real.mkv", root_path.join("alias.mkv")).unwrap();
         std::os::unix::fs::symlink(&outside_file, root_path.join("escape.mkv")).unwrap();
+        std::os::unix::fs::symlink(
+            "../outside/secret.mkv",
+            root_path.join("relative-escape.mkv"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("../outside", root_path.join("linked-directory")).unwrap();
+        std::os::unix::fs::symlink(
+            root_path.join("real.mkv"),
+            root_path.join("absolute-alias.mkv"),
+        )
+        .unwrap();
         std::fs::create_dir(root_path.join("directory.mkv")).unwrap();
         let root_handle = std::fs::File::open(&root_path).unwrap();
         rustix::fs::mkfifoat(
@@ -217,14 +248,53 @@ mod tests {
         let root = MediaRoot::open(Kind::Movies, &root_path).unwrap();
 
         assert!(root.open_file("escape.mkv").is_err());
+        assert!(root.open_file("relative-escape.mkv").is_err());
+        assert!(root.open_file("linked-directory/secret.mkv").is_err());
+        assert!(root.open_file("absolute-alias.mkv").is_err());
         assert!(root.open_file("../outside/secret.mkv").is_err());
-        assert!(root.open_file(outside_file.to_str().unwrap()).is_err());
+        assert!(matches!(
+            root.open_file(outside_file.to_str().unwrap()),
+            Err(FsError::NotFound)
+        ));
         assert!(root.open_file("fifo.mkv").is_err());
         assert!(root.open_file("directory.mkv").is_err());
 
-        let opened = root.open_file("alias.mkv").unwrap();
+        let mut opened = root.open_file("alias.mkv").unwrap();
         assert_eq!(opened.size, 5);
         std::fs::write(root_path.join("real.mkv"), b"x").unwrap();
-        assert_eq!(opened.size, 5);
+        let mut contents = Vec::new();
+        std::io::Read::read_to_end(&mut opened.file, &mut contents).unwrap();
+        assert_eq!(contents, b"x".to_vec());
+    }
+
+    #[test]
+    fn roots_reopen_a_recreated_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let root_path = temp.path().join("root");
+        let moved_path = temp.path().join("moved");
+        let tv_path = temp.path().join("tv");
+        std::fs::create_dir(&root_path).unwrap();
+        std::fs::write(root_path.join("real.mkv"), b"old").unwrap();
+        let roots = Roots {
+            movies_dir: root_path.clone(),
+            tv_dir: tv_path,
+            movies: std::sync::Mutex::new(None),
+            tv: std::sync::Mutex::new(None),
+        };
+        let first = roots.get(Kind::Movies).unwrap();
+        assert_eq!(first.open_file("real.mkv").unwrap().size, 3);
+
+        std::fs::rename(&root_path, &moved_path).unwrap();
+        std::fs::create_dir(&root_path).unwrap();
+        std::fs::write(root_path.join("real.mkv"), b"new").unwrap();
+        let second = roots.get(Kind::Movies).unwrap();
+        let mut opened = second.open_file("real.mkv").unwrap();
+        let mut contents = Vec::new();
+        std::io::Read::read_to_end(&mut opened.file, &mut contents).unwrap();
+        assert_eq!(contents, b"new".to_vec());
+
+        let second_moved_path = temp.path().join("second-moved");
+        std::fs::rename(&root_path, &second_moved_path).unwrap();
+        assert!(roots.get(Kind::Movies).is_none());
     }
 }
