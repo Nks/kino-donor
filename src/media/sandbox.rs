@@ -13,6 +13,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rustix::process::{Resource, Rlimit, setrlimit};
+use rustix::rand::GetRandomFlags;
 
 use crate::config::LandlockMode;
 use crate::serve::permits::{Permit, Permits};
@@ -128,10 +129,9 @@ pub fn run(
         .cpu_seconds
         .unwrap_or_else(|| spec.timeout.as_secs().max(1));
     let mut mark = [0u8; 16];
-    rustls::crypto::ring::default_provider()
-        .secure_random
-        .fill(&mut mark)
-        .map_err(|_| ChildError::Spawn)?;
+    if rustix::rand::getrandom(&mut mark, GetRandomFlags::empty()) != Ok(mark.len()) {
+        return Err(ChildError::Spawn);
+    }
     let mark = format!("{:032x}", u128::from_ne_bytes(mark));
     let mut cmd = Command::new(sandbox_exe());
     cmd.arg("sandbox-exec");

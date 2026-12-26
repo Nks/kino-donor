@@ -393,8 +393,8 @@ fn a_pause_ends_a_running_subtitle_extraction_without_an_answer() {
     kino_donor::media::sandbox::set_test_sandbox_exe(env!("CARGO_BIN_EXE_kino-donor").into());
     let mut output = Vec::new();
     std::thread::scope(|scope| {
-        let extraction =
-            scope.spawn(|| handle_line(&app, &mut output, &subs_command("movie.mkv")).unwrap());
+        let extraction = scope
+            .spawn(|| handle_line(&app, &mut output, &subs_command("movie.mkv"), &|| {}).unwrap());
         while fs::read_dir(&app.cfg.tmpdir).unwrap().next().is_none() {
             assert!(!extraction.is_finished(), "ffmpeg did not start");
             std::thread::sleep(Duration::from_millis(10));

@@ -1155,6 +1155,70 @@ fn an_ffmpeg_that_ends_like_a_failed_set_up_is_still_remembered() {
 }
 
 #[test]
+fn a_film_that_gave_no_track_rests_like_a_failed_one() {
+    let library = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    make_mp4(&library.path().join("movie.mp4"));
+    write_srt(&library.path().join("movie.en.srt"));
+    let root = MediaRoot::open(Kind::Movies, library.path()).unwrap();
+    let mut config = test_config(scratch.path());
+    config.landlock = LandlockMode::Off;
+    config.sub_fail_retry = Duration::ZERO;
+    config.sub_timeout_max = Duration::from_secs(5);
+    config.ffmpeg_path = library.path().join("idle-ffmpeg");
+    let runs = library.path().join("runs");
+    let is_excluded = |_: &str, _: bool| false;
+    let empty = "for last; do :; done; : > \"$last\"";
+    let short = "for last; do :; done; echo short > \"$last\"";
+    for output in ["", empty, short] {
+        let script = format!(
+            "#!/bin/sh\necho run >> '{}'\n{output}\nread -r _ < '{}' || exit 0\n",
+            runs.display(),
+            library.path().join("gate").display()
+        );
+        write_program(&config.ffmpeg_path, &script);
+        std::fs::write(&runs, "").unwrap();
+        let _ = std::fs::remove_file(library.path().join("gate"));
+        let created = std::process::Command::new("mkfifo")
+            .arg(library.path().join("gate"))
+            .status()
+            .unwrap();
+        assert!(created.success());
+        let failures = FailureMemory::new();
+        let request = || {
+            let ctx = SubsCtx {
+                config: &config,
+                is_stopped: &|| false,
+                failures: &failures,
+                is_excluded: &is_excluded,
+            };
+            extract(&ctx, &root, "movie.mp4", MAX_SUB_TRACK_BYTES).unwrap()
+        };
+        let replies = std::thread::scope(|scope| {
+            let first = scope.spawn(request);
+            while std::fs::read_to_string(&runs).unwrap().is_empty() {
+                assert!(!first.is_finished(), "ffmpeg did not start");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let waiting = scope.spawn(request);
+            std::thread::sleep(Duration::from_secs(1));
+            drop(
+                std::fs::File::options()
+                    .write(true)
+                    .open(library.path().join("gate")),
+            );
+            [first.join().unwrap(), waiting.join().unwrap(), request()]
+        });
+        for reply in replies {
+            assert_eq!((reply.ok, reply.error), (true, None), "{output}");
+            assert_eq!(reply.tracks.len(), 1, "{output}");
+            assert_eq!(reply.tracks[0].source, "external", "{output}");
+        }
+        assert_eq!(std::fs::read_to_string(&runs).unwrap(), "run\n", "{output}");
+    }
+}
+
+#[test]
 fn ffmpeg_may_open_files_for_its_outputs_only() {
     let library = tempfile::tempdir().unwrap();
     let scratch = tempfile::tempdir().unwrap();
