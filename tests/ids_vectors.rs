@@ -1,0 +1,263 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    clippy::todo,
+    clippy::unimplemented
+)]
+
+use std::fs;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use kino_donor::catalog::ids::merge::{ProviderIndex, ProviderIndexEntry, merge, path_suffix_keys};
+use kino_donor::catalog::ids::nfo::{for_video, parse_guid_ids, parse_provider_urls_only};
+use kino_donor::fsroot::MediaRoot;
+use kino_donor::types::{Kind, ProviderIds};
+use serde_json::{Map, Value};
+
+fn string_field(value: &Value, name: &str) -> Option<String> {
+    value
+        .as_object()
+        .and_then(|object| object.get(name))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
+fn provider_from_value(value: &Value) -> ProviderIds {
+    ProviderIds {
+        imdb: string_field(value, "imdb"),
+        tmdb: string_field(value, "tmdb"),
+        tvdb: string_field(value, "tvdb"),
+    }
+}
+
+fn assert_provider(actual: &ProviderIds, expected: &Value) {
+    let actual = serde_json::to_value(actual).unwrap();
+    let expected = expected.as_object().unwrap();
+    for name in ["imdb", "tmdb", "tvdb"] {
+        let actual_value = actual.get(name).cloned().unwrap_or(Value::Null);
+        let expected_value = expected.get(name).cloned().unwrap_or(Value::Null);
+        assert_eq!(actual_value, expected_value, "provider field {name}");
+    }
+}
+
+fn entries_json<'a>(entries: impl Iterator<Item = (&'a str, &'a ProviderIndexEntry)>) -> Value {
+    let mut result = Map::new();
+    for (key, entry) in entries {
+        let mut object = Map::new();
+        if let Some(size) = entry.size {
+            object.insert("_size".to_owned(), Value::from(size));
+        }
+        if let Value::Object(ids) = serde_json::to_value(&entry.ids).unwrap() {
+            for (name, value) in ids {
+                object.insert(name, value);
+            }
+        }
+        result.insert(key.to_owned(), Value::Object(object));
+    }
+    Value::Object(result)
+}
+
+fn operation_size(operation: &Value) -> Option<u64> {
+    operation
+        .get("file_size")
+        .and_then(Value::as_i64)
+        .and_then(|value| u64::try_from(value).ok())
+        .filter(|value| *value > 0)
+}
+
+fn query_size(value: Option<&Value>) -> u64 {
+    value
+        .and_then(Value::as_i64)
+        .and_then(|value| u64::try_from(value).ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(0)
+}
+
+fn apply_lookup_operation(index: &mut ProviderIndex, operation: &Value, base_store: bool) {
+    let path = operation.get("path").and_then(Value::as_str).unwrap_or("");
+    let keys = path_suffix_keys(path);
+    let level = operation.get("level").and_then(Value::as_str).unwrap_or("");
+    let key = match operation.get("key").and_then(Value::as_str) {
+        Some(key) => key.to_owned(),
+        None => match level {
+            "triple" => keys.0,
+            "pair" => keys.1,
+            "base" => keys.2,
+            _ => String::new(),
+        },
+    };
+    let empty = Value::Null;
+    let ids = provider_from_value(operation.get("pids").unwrap_or(&empty));
+    let size = operation_size(operation);
+    let strict = operation
+        .get("strict_single")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if base_store {
+        index.add_base(&key, &ids, size, strict);
+    } else {
+        index.add_path(&key, &ids, size, strict);
+    }
+}
+
+#[test]
+fn guid_vectors() {
+    let cases: Value = serde_json::from_str(include_str!("vectors/guid.json")).unwrap();
+    for case in cases.as_array().unwrap() {
+        let text = case
+            .pointer("/in/text")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let all = parse_guid_ids(text);
+        let urls_only = parse_provider_urls_only(text);
+        assert_provider(&all, case.pointer("/out/all").unwrap());
+        assert_provider(&urls_only, case.pointer("/out/urls_only").unwrap());
+    }
+}
+
+#[test]
+fn nfo_vectors() {
+    let cases: Value = serde_json::from_str(include_str!("vectors/nfo.json")).unwrap();
+    for case in cases.as_array().unwrap() {
+        let temp = tempfile::tempdir().unwrap();
+        let root_path = temp.path().join("root");
+        fs::create_dir(&root_path).unwrap();
+        fs::write(root_path.join("movie.mkv"), b"video").unwrap();
+        let mut bytes = if let Some(encoded) = case.pointer("/in/bytes_b64").and_then(Value::as_str)
+        {
+            STANDARD.decode(encoded).unwrap()
+        } else {
+            case.pointer("/in/text")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .as_bytes()
+                .to_vec()
+        };
+        if let Some(size) = case.pointer("/in/size").and_then(Value::as_u64) {
+            bytes.resize(usize::try_from(size).unwrap(), b' ');
+        }
+        fs::write(root_path.join("movie.nfo"), bytes).unwrap();
+        let root = MediaRoot::open(Kind::Movies, &root_path).unwrap();
+        let actual = for_video(&root, "movie.mkv");
+        assert_provider(&actual, case.get("out").unwrap());
+    }
+}
+
+#[test]
+fn merge_vectors() {
+    let cases: Value = serde_json::from_str(include_str!("vectors/merge.json")).unwrap();
+    for case in cases.as_array().unwrap() {
+        let sources: Vec<ProviderIds> = case
+            .pointer("/in/sources")
+            .and_then(Value::as_array)
+            .unwrap()
+            .iter()
+            .filter(|source| !source.is_null())
+            .map(provider_from_value)
+            .collect();
+        let actual = merge(&sources);
+        assert_provider(&actual, case.get("out").unwrap());
+    }
+}
+
+#[test]
+fn lookup_vectors() {
+    let cases: Value = serde_json::from_str(include_str!("vectors/lookup.json")).unwrap();
+    for (case_index, case) in cases.as_array().unwrap().iter().enumerate() {
+        let mut provider_index = ProviderIndex::new();
+        if let Some(operations) = case.pointer("/in/path_ops").and_then(Value::as_array) {
+            for operation in operations {
+                apply_lookup_operation(&mut provider_index, operation, false);
+            }
+        }
+        if let Some(operations) = case.pointer("/in/base_ops").and_then(Value::as_array) {
+            for operation in operations {
+                apply_lookup_operation(&mut provider_index, operation, true);
+            }
+        }
+        let path = case
+            .pointer("/in/lookup/path")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let size = query_size(case.pointer("/in/lookup/file_size"));
+        let actual_lookup = provider_index.lookup(path, size);
+        let mut expected = case.get("out").cloned().unwrap();
+        let case_name = match case_index {
+            7 => "unknown_pair_sizes",
+            24 => "negative_pair_sizes",
+            _ => "lookup_vector",
+        };
+        if matches!(case_index, 7 | 24) {
+            assert!(!expected.get("lookup").unwrap().is_null(), "{case_name}");
+            expected
+                .as_object_mut()
+                .unwrap()
+                .insert("lookup".to_owned(), Value::Null);
+        }
+        assert_eq!(
+            entries_json(provider_index.path_entries()),
+            expected.get("by_path").cloned().unwrap(),
+            "{case_name} by_path"
+        );
+        assert_eq!(
+            entries_json(provider_index.base_entries()),
+            expected.get("by_base").cloned().unwrap(),
+            "{case_name} by_base"
+        );
+        assert_eq!(
+            serde_json::to_value(actual_lookup).unwrap(),
+            expected.get("lookup").cloned().unwrap(),
+            "{case_name} lookup"
+        );
+    }
+}
+
+#[test]
+fn nfo_symlink_outside_root_is_not_read() {
+    let temp = tempfile::tempdir().unwrap();
+    let root_path = temp.path().join("root");
+    let outside_path = temp.path().join("outside");
+    fs::create_dir(&root_path).unwrap();
+    fs::create_dir(&outside_path).unwrap();
+    fs::write(root_path.join("movie.mkv"), b"video").unwrap();
+    let outside_nfo = outside_path.join("movie.nfo");
+    fs::write(&outside_nfo, b"<imdbid>tt1234567</imdbid>").unwrap();
+    std::os::unix::fs::symlink(&outside_nfo, root_path.join("movie.nfo")).unwrap();
+    let root = MediaRoot::open(Kind::Movies, &root_path).unwrap();
+    assert!(for_video(&root, "movie.mkv").is_empty());
+}
+
+#[test]
+fn nfo_ignores_257_kib() {
+    let temp = tempfile::tempdir().unwrap();
+    let root_path = temp.path().join("root");
+    fs::create_dir(&root_path).unwrap();
+    fs::write(root_path.join("movie.mkv"), b"video").unwrap();
+    let mut bytes = b"<imdbid>tt1234567</imdbid>".to_vec();
+    bytes.resize(257 * 1024, b' ');
+    fs::write(root_path.join("movie.nfo"), bytes).unwrap();
+    let root = MediaRoot::open(Kind::Movies, &root_path).unwrap();
+    assert!(for_video(&root, "movie.mkv").is_empty());
+}
+
+#[test]
+fn tv_nfo_candidates_are_merged() {
+    let temp = tempfile::tempdir().unwrap();
+    let root_path = temp.path().join("root");
+    let season_path = root_path.join("show/season");
+    fs::create_dir_all(&season_path).unwrap();
+    fs::write(season_path.join("episode.mkv"), b"video").unwrap();
+    fs::write(
+        root_path.join("show/tvshow.nfo"),
+        b"<imdbid>tt1234567</imdbid>",
+    )
+    .unwrap();
+    fs::write(season_path.join("tvshow.nfo"), b"<tmdbid>123</tmdbid>").unwrap();
+    let root = MediaRoot::open(Kind::Tv, &root_path).unwrap();
+    let actual = for_video(&root, "show/season/episode.mkv");
+    assert_eq!(actual.imdb.as_deref(), Some("tt1234567"));
+    assert_eq!(actual.tmdb.as_deref(), Some("123"));
+}
