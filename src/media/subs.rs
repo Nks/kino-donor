@@ -23,6 +23,8 @@ pub const MAX_SUB_TOTAL_BYTES: usize = 15 * 1024 * 1024;
 
 const MIN_MAX_TRACK_BYTES: usize = 65_536;
 const MAX_EMBEDDED_TRACKS: usize = 12;
+const MAX_TRACKS: usize = 256;
+const MAX_FOLDER_ENTRIES: usize = 50_000;
 const FFMPEG_OUTPUT_BYTES: u64 = 6 * 1024 * 1024;
 const FFMPEG_FILE_SIZE_HEADROOM_BYTES: u64 = 1024 * 1024;
 const STDERR_TAIL_BYTES: usize = 300;
@@ -198,9 +200,26 @@ pub fn extract(
     rel: &str,
     max_bytes: usize,
 ) -> Result<SubsReply, SubsError> {
+    let mut left_out = 0usize;
+    let reply = collect(ctx, root, rel, max_bytes, &mut left_out);
+    if left_out > 0 {
+        log::warn!(
+            "{left_out} subtitle tracks left out for {}",
+            escape_log(rel)
+        );
+    }
+    reply
+}
+
+fn collect(
+    ctx: &SubsCtx<'_>,
+    root: &MediaRoot,
+    rel: &str,
+    max_bytes: usize,
+    left_out: &mut usize,
+) -> Result<SubsReply, SubsError> {
     let mut tracks = Vec::new();
     let mut total_bytes = 0usize;
-    let mut partial = false;
     if ctx.stop.is_set() {
         return Err(SubsError::Stopped);
     }
@@ -232,14 +251,14 @@ pub fn extract(
         max_bytes.clamp(MIN_MAX_TRACK_BYTES, MAX_SUB_TRACK_BYTES)
     };
     let parent_entries = list_entries(ctx, root, &parent);
+    let parent_path = root.path().join(&parent);
     let sibling_videos = parent_entries.as_ref().map_or(1, |entries| {
         entries
             .iter()
             .filter(|entry| {
                 is_video_name(&entry.name)
-                    && entry.resolved.as_ref().is_some_and(|resolved| {
-                        resolved.kind == NodeKind::File
-                    })
+                    && std::fs::metadata(parent_path.join(&entry.name))
+                        .is_ok_and(|metadata| metadata.is_file())
             })
             .count()
     });
@@ -319,9 +338,13 @@ pub fn extract(
             let suffix_part = suffix_part
                 .trim_matches(|character| matches!(character, '.' | '_' | '-' | ' '))
                 .to_owned();
+            if tracks.len() >= MAX_TRACKS {
+                *left_out += 1;
+                continue;
+            }
             let Some(opened) = root.open_file(&resolved.rel).ok() else {
                 warn_refused(&resolved.rel);
-                partial = true;
+                *left_out += 1;
                 continue;
             };
             if opened.size == 0 {
@@ -329,7 +352,7 @@ pub fn extract(
             }
             let Some(raw) = read_capped(opened.file, opened.size, 1, max_track_bytes, total_bytes)
             else {
-                partial = true;
+                *left_out += 1;
                 continue;
             };
             let (lang, forced) = guess_lang(&suffix_part, "");
@@ -344,7 +367,7 @@ pub fn extract(
                 data: Vec::new(),
             };
             if !add_track(&mut tracks, &mut total_bytes, track, raw) {
-                partial = true;
+                *left_out += 1;
             }
         }
     }
@@ -379,24 +402,21 @@ pub fn extract(
     if ctx.stop.is_set() {
         return Err(SubsError::Stopped);
     }
-    let (wanted, embedded_truncated) = match run_ffprobe(ctx, opened.file, &target.rel) {
+    let (wanted, wanted_left_out) = match run_ffprobe(ctx, opened.file, &target.rel) {
         Ok(wanted) => wanted,
         Err(error) => return Ok(error_reply(error, tracks)),
     };
-    if embedded_truncated {
-        partial = true;
-    }
+    *left_out += wanted_left_out;
     if wanted.is_empty() {
-        return Ok(ok_reply(tracks, partial));
+        return Ok(ok_reply(tracks));
     }
-    if total_bytes >= MAX_SUB_TOTAL_BYTES {
-        return Ok(ok_reply(tracks, true));
+    if total_bytes >= MAX_SUB_TOTAL_BYTES || tracks.len() >= MAX_TRACKS {
+        *left_out += wanted.len();
+        return Ok(ok_reply(tracks));
     }
+    let _extraction = lock(&EXTRACTION);
     if ctx.stop.is_set() {
         return Err(SubsError::Stopped);
-    }
-    if wanted.is_empty() {
-        return Ok(ok_reply(tracks, partial));
     }
     let temp = match TempDirGuard::create(&ctx.config.tmpdir) {
         Ok(temp) => temp,
@@ -479,26 +499,26 @@ pub fn extract(
     }
     for (path, wanted) in output_tracks {
         let Ok(metadata) = std::fs::symlink_metadata(&path) else {
-            partial = true;
+            *left_out += 1;
             continue;
         };
         if !metadata.file_type().is_file() {
-            partial = true;
+            *left_out += 1;
             continue;
         }
         if metadata.len() == 0 {
             continue;
         }
         if metadata.len() <= 8 || metadata.len() > max_track_bytes as u64 {
-            partial = true;
+            *left_out += 1;
             continue;
         }
         let Ok(file) = File::open(&path) else {
-            partial = true;
+            *left_out += 1;
             continue;
         };
         let Some(raw) = read_capped(file, metadata.len(), 9, max_track_bytes, total_bytes) else {
-            partial = true;
+            *left_out += 1;
             continue;
         };
         let track = SubTrack {
@@ -511,10 +531,10 @@ pub fn extract(
             data: Vec::new(),
         };
         if !add_track(&mut tracks, &mut total_bytes, track, raw) {
-            partial = true;
+            *left_out += 1;
         }
     }
-    Ok(ok_reply(tracks, partial))
+    Ok(ok_reply(tracks))
 }
 
 fn add_track(
@@ -523,6 +543,9 @@ fn add_track(
     mut track: SubTrack,
     raw: Vec<u8>,
 ) -> bool {
+    if tracks.len() >= MAX_TRACKS {
+        return false;
+    }
     let Some(next_total) = (*total_bytes).checked_add(raw.len()) else {
         return false;
     };
@@ -535,12 +558,12 @@ fn add_track(
     true
 }
 
-fn ok_reply(tracks: Vec<SubTrack>, partial: bool) -> SubsReply {
+fn ok_reply(tracks: Vec<SubTrack>) -> SubsReply {
     SubsReply {
         ok: true,
         error: None,
         tracks,
-        partial,
+        partial: false,
     }
 }
 
@@ -568,7 +591,7 @@ fn run_ffprobe(
     ctx: &SubsCtx<'_>,
     input: File,
     rel: &str,
-) -> Result<(Vec<WantedTrack>, bool), &'static str> {
+) -> Result<(Vec<WantedTrack>, usize), &'static str> {
     let args = [
         "-v",
         "error",
@@ -653,10 +676,10 @@ struct ProbeStream {
     disposition: Option<HashMap<String, Value>>,
 }
 
-fn parse_wanted(raw: &[u8]) -> Result<(Vec<WantedTrack>, bool), ()> {
+fn parse_wanted(raw: &[u8]) -> Result<(Vec<WantedTrack>, usize), ()> {
     let document: ProbeDocument = serde_json::from_slice(raw).map_err(|_| ())?;
     let mut wanted = Vec::new();
-    let mut truncated = false;
+    let mut left_out = 0;
     for stream in document.streams.unwrap_or_default() {
         let ProbeStream {
             index,
@@ -677,8 +700,8 @@ fn parse_wanted(raw: &[u8]) -> Result<(Vec<WantedTrack>, bool), ()> {
             continue;
         };
         if wanted.len() >= MAX_EMBEDDED_TRACKS {
-            truncated = true;
-            break;
+            left_out += 1;
+            continue;
         }
         let mut title = String::new();
         let mut language = String::new();
@@ -721,7 +744,7 @@ fn parse_wanted(raw: &[u8]) -> Result<(Vec<WantedTrack>, bool), ()> {
             default: default_disposition,
         });
     }
-    Ok((wanted, truncated))
+    Ok((wanted, left_out))
 }
 
 fn stream_index(value: &Value) -> Option<i64> {
@@ -880,27 +903,34 @@ fn list_entries_at(
         let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
+        if !is_video_name(&name) && !is_subtitle_name(&name) && !is_subtitle_directory(&name) {
+            continue;
+        }
+        if entries.len() >= MAX_FOLDER_ENTRIES {
+            log::warn!(
+                "more than {MAX_FOLDER_ENTRIES} videos and subtitles in {}: the rest is left out",
+                escape_log(logical_dir)
+            );
+            break;
+        }
         let rel = if logical_dir.is_empty() {
             name.clone()
         } else {
             format!("{logical_dir}/{name}")
         };
         if name.contains('\\') {
-            if is_subtitle_name(&name) || is_subtitle_directory(&name) {
+            if !is_video_name(&name) {
                 warn_refused(&rel);
             }
             continue;
         }
         let resolved = resolve_path(root, &rel);
-        if resolved.is_none() && (is_subtitle_name(&name) || is_subtitle_directory(&name)) {
+        if resolved.is_none() && !is_video_name(&name) {
             warn_refused(&rel);
         }
         let is_dir = resolved
             .as_ref()
             .is_some_and(|resolved| resolved.kind == NodeKind::Directory);
-        if !is_video_name(&name) && !is_subtitle_name(&name) && !is_dir {
-            continue;
-        }
         let excluded = (ctx.is_excluded)(&rel, is_dir)
             || resolved.as_ref().is_some_and(|resolved| {
                 resolved.rel != rel && (ctx.is_excluded)(&resolved.rel, is_dir)
@@ -974,6 +1004,7 @@ fn is_subtitle_directory(name: &str) -> bool {
     )
 }
 
+static EXTRACTION: Mutex<()> = Mutex::new(());
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 struct TempDirGuard {
