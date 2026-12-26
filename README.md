@@ -2,68 +2,84 @@
 
 ## What it is
 
-`kino-donor` 3.0.0 is an unofficial Rust re-implementation of the Python donor agent, version 2.2-hardened. It lends bandwidth from a film library to the kino.vas3k.cloud hub over outbound connections. It catalogues the configured movie and TV folders and serves only catalogued media and subtitles under local limits.
+`kino-donor` lends the bandwidth of your film library to the hub at kino.vas3k.cloud. It connects out to the hub, sends it a list of your films and series, and sends the parts of the files that the hub asks for, within limits that you set. It is an unofficial re-implementation in Rust of the Python donor agent, version 2.2.
 
 ## Install
 
-From a checkout containing `compose.yaml`:
+You need Linux on amd64 or arm64, Docker with Compose, and a donor token. If there is no released image to pull yet, build it first (see "Build it yourself").
 
-1. Create `donor_token.txt` next to `compose.yaml` and put only the donor token in it. Keep it private and do not commit it. The supplied Compose file reads it as a Docker secret and sets `DONOR_TOKEN_FILE=/run/secrets/donor_token`. The agent warns if the file is readable by group or others.
-2. Set `MOVIES_HOST_DIR` and `TV_HOST_DIR` if your library is not in `./media/movies` and `./media/tv`. These are host paths used by Compose. The container paths remain `MOVIES_DIR=/media/movies` and `TV_DIR=/media/tv`.
-3. Start the service with `docker compose up -d`.
+1. Put the token, and nothing else, into `donor_token.txt` next to `compose.yaml`. Do not commit this file. Make it readable for the container's user only:
 
-The supplied `compose.yaml` uses `ghcr.io/nks/kino-donor:3`, `restart: unless-stopped`, and `user: "1000:1000"`. It makes the root filesystem read-only, drops all capabilities, sets `no-new-privileges:true`, mounts both media folders read-only, and keeps `/state` in the `kino-state` volume. It also caps memory at 256 MB, caps memory plus swap at 256 MB, and limits the container to 2 CPUs and 128 PIDs. `/tmp` is a 64 MB `noexec,nosuid,nodev` tmpfs. Docker logs are capped at 10 MB per file with three files retained.
+   ```sh
+   chmod 0400 donor_token.txt
+   sudo chown 1000:1000 donor_token.txt
+   ```
 
-For one container without Compose, pre-create the token file and host media directories, then run this line. Replace the `$PWD` paths if your library is elsewhere:
+2. Tell Compose where your library is, in a file `.env` next to `compose.yaml`. Both folders must exist; Compose does not create them.
+
+   ```text
+   MOVIES_HOST_DIR=/srv/media/movies
+   TV_HOST_DIR=/srv/media/tv
+   PLEDGED_MBPS=100
+   ```
+
+3. If user 1000 cannot read the library, change `user:` in `compose.yaml` and the owner of the token file (see "Moving from the Python container").
+4. Look at what would be published, then start:
+
+   ```sh
+   docker compose run --rm kino-donor check-config
+   docker compose run --rm kino-donor scan
+   docker compose up -d
+   ```
+
+Compose passes only these settings on from `.env` or your shell: `PLEDGED_MBPS`, `MAX_ACTIVE_TRANSFERS`, `DAILY_LIMIT_GB`, `MONTHLY_LIMIT_GB`, `ACTIVE_HOURS` and `TZ`. Add any other setting under `environment:` in `compose.yaml`. Settings are read once at the start; run `docker compose up -d` again after a change.
+
+The same container without Compose, with the same restrictions:
 
 ```sh
-docker run -d --name kino-donor --restart unless-stopped --user 1000:1000 --read-only --cap-drop ALL --security-opt no-new-privileges:true --tmpfs /tmp:size=64m,noexec,nosuid,nodev --memory 256m --memory-swap 256m --cpus 2 --pids-limit 128 --log-driver json-file --log-opt max-size=10m --log-opt max-file=3 --env DONOR_TOKEN_FILE=/run/secrets/donor_token --env MOVIES_DIR=/media/movies --env TV_DIR=/media/tv --env PLEDGED_MBPS=300 --env MAX_ACTIVE_TRANSFERS=8 --env DAILY_LIMIT_GB=0 --env MONTHLY_LIMIT_GB=0 --env ACTIVE_HOURS= --env TZ=UTC --mount type=bind,src="$PWD/donor_token.txt",dst=/run/secrets/donor_token,readonly --mount type=bind,src="$PWD/media/movies",dst=/media/movies,readonly --mount type=bind,src="$PWD/media/tv",dst=/media/tv,readonly --mount type=volume,src=kino-state,dst=/state ghcr.io/nks/kino-donor:3
+docker run -d --name kino-donor --restart unless-stopped --user 1000:1000 --read-only --cap-drop ALL --security-opt no-new-privileges:true --tmpfs /tmp:size=96m,noexec,nosuid,nodev --memory 448m --memory-swap 448m --cpus 2 --pids-limit 128 --log-driver json-file --log-opt max-size=10m --log-opt max-file=3 --env DONOR_TOKEN_FILE=/run/secrets/donor_token --env CHILD_MEMORY_LIMIT_MB=320 --env PLEDGED_MBPS=100 --mount type=bind,src="$PWD/donor_token.txt",dst=/run/secrets/donor_token,readonly --mount type=bind,src=/srv/media/movies,dst=/media/movies,readonly --mount type=bind,src=/srv/media/tv,dst=/media/tv,readonly --mount type=volume,src=kino-state,dst=/state ghcr.io/nks/kino-donor:3
 ```
-
-The token bind mount is read-only. The media bind mounts are read-only too; `/state` and `/tmp` are the writable locations. The UID/GID in `user:` or `--user` must be able to read the token and library and write the state volume.
-
-*Command implementations are being added separately. The command examples below describe the intended 3.0.0 interface; no command output is shown yet.*
 
 ## Moving from the Python container
 
-The donor-specific Python variable names stay, including the bandwidth aliases:
+These variables keep their names and their meaning:
 
-```text
-HUB_URL, ALLOW_INSECURE_HTTP, DONOR_TOKEN, DONOR_TOKEN_FILE,
-PLEDGED_MBPS, RATE_LIMIT_MBPS, MAX_MBPS, RATE_LIMIT_ENABLED,
-POOL_SIZE, MAX_ACTIVE_TRANSFERS, MAX_SUB_EXTRACTIONS,
-TRANSFER_SEMAPHORE_TIMEOUT_SEC, HEARTBEAT_INTERVAL_SEC,
-RESCAN_INTERVAL_SEC, MTIME_CHECK_INTERVAL_SEC,
-CATALOG_REFRESH_INTERVAL_SEC, PAUSED_CATALOG_RETRY_SEC,
-PROBE_CACHE_FLUSH_EVERY, PROBE_FAIL_RETRY_SEC, SUB_FAIL_RETRY_SEC,
-POOL_BACKOFF_BASE_SEC, POOL_BACKOFF_MAX_SEC, AUTH_REVOKED_RETRY_SEC,
-MOVIES_DIR, TV_DIR, EXCLUDE_DIRS, PLEX_DB, JELLYFIN_DB,
-PROBE_CACHE, ALLOWLIST_CACHE, LOG_LEVEL
+`HUB_URL`, `ALLOW_INSECURE_HTTP`, `DONOR_TOKEN`, `DONOR_TOKEN_FILE`, `PLEDGED_MBPS`, `RATE_LIMIT_MBPS`, `MAX_MBPS`, `RATE_LIMIT_ENABLED`, `POOL_SIZE`, `MAX_ACTIVE_TRANSFERS`, `MAX_SUB_EXTRACTIONS`, `TRANSFER_SEMAPHORE_TIMEOUT_SEC`, `HEARTBEAT_INTERVAL_SEC`, `RESCAN_INTERVAL_SEC`, `MTIME_CHECK_INTERVAL_SEC`, `CATALOG_REFRESH_INTERVAL_SEC`, `PAUSED_CATALOG_RETRY_SEC`, `PROBE_CACHE_FLUSH_EVERY`, `PROBE_FAIL_RETRY_SEC`, `SUB_FAIL_RETRY_SEC`, `POOL_BACKOFF_BASE_SEC`, `POOL_BACKOFF_MAX_SEC`, `AUTH_REVOKED_RETRY_SEC`, `MOVIES_DIR`, `TV_DIR`, `EXCLUDE_DIRS`, `PLEX_DB`, `JELLYFIN_DB`, `LOG_LEVEL`.
+
+What changes:
+
+- **Old cache files are not imported.** The first scan reads the details of every film again. `ALLOWLIST_CACHE` is ignored with a warning. `PROBE_CACHE` only names a folder: its parent is the state folder when `STATE_DIR` is not set.
+- **Plex and Jellyfin databases are not searched for.** They are read only when `PLEX_DB` or `JELLYFIN_DB` names the file and you mount it, and only once at the start.
+- **Wrong settings stop the start.** The Python agent used the default instead.
+- **The process is not root any more.** The image runs as 65532:65532 and `compose.yaml` as 1000:1000. As root the agent refuses to start, unless you set `ALLOW_ROOT=1` (exactly `1`).
+
+To pick `user:`, look at who owns the library:
+
+```sh
+ls -ln /srv/media/movies
 ```
 
-All other Rust variables in the table below are new controls. Two compatibility details need attention: `ALLOWLIST_CACHE` is accepted but ignored with a warning, and `PROBE_CACHE` supplies the parent directory as `STATE_DIR` only when `STATE_DIR` is unset. Python's implicit cache discovery through `HOME` and XDG variables is not carried over; choose `STATE_DIR` and the state volume explicitly.
+The third and fourth columns are the user and group number. Use a pair that can read the files and enter the folders, and give the token file to the same user. If the state volume was already used by another user, it must be writable for the new one.
 
-The process no longer runs as root by default. The image uses `USER 65532:65532`, Compose uses `user: "1000:1000"`, and `ALLOW_ROOT` defaults to `false`. Pick a UID:GID that can read your token and library and write `/state`; use that value in `user:` or `--user`. Do not use UID 0 unless you deliberately set `ALLOW_ROOT=true` and accept the additional risk.
-
-A file that the chosen user cannot read is not published. The agent does not temporarily become root to read it. Use `check-config` and `scan` to see unreadable roots and excluded files before relying on the catalog.
+A file that this user cannot open is not published. The hub could ask for it and would only get errors, and the agent has no rights with which to get around the file's permissions.
 
 ## Your limits
 
-These are configuration controls, not measurements. Defaults are shown with the example.
+| Control | What it does | Default | Example |
+| --- | --- | --- | --- |
+| Bandwidth | `PLEDGED_MBPS` is told to the hub and is the speed limit for all streams together, in megabits per second. `0`, or `RATE_LIMIT_ENABLED=false`, removes the limit. | `300` | `PLEDGED_MBPS=100` |
+| Streams | `MAX_ACTIVE_TRANSFERS` limits the video transfers at one time, `MAX_SUB_EXTRACTIONS` the subtitle jobs. A request over the limit waits `TRANSFER_SEMAPHORE_TIMEOUT_SEC` and is then refused as busy. | `8`, `2` | `MAX_ACTIVE_TRANSFERS=3` |
+| Daily quota | `DAILY_LIMIT_GB`, in GB of 10^9 bytes, for a calendar day in the time zone `TZ`. | `0`, no limit | `DAILY_LIMIT_GB=50` |
+| Monthly quota | `MONTHLY_LIMIT_GB`, the same for a calendar month. | `0`, no limit | `MONTHLY_LIMIT_GB=500` |
+| Active hours | `ACTIVE_HOURS`, one or more windows in the time zone `TZ`. The end is not included. A window may cross midnight; write midnight as `00:00`, not `24:00`. | empty, always | `ACTIVE_HOURS=01:00-08:00,22:00-00:00` |
+| Pause | `pause` takes the agent offline until `resume`, also over a restart. | not paused | `pause` |
+| Resume | `resume` ends the pause. A used-up quota or the active hours can still keep the agent offline. | | `resume` |
+| Stats | `stats` shows the traffic of today and this month with the limits, whether the agent serves or why not, active streams, speed, number of files and the last heartbeat. It says so when the agent is not running. | | `stats --json` |
+| Excluded folders | `EXCLUDE_DIRS`, names or paths separated by comma, semicolon or line break. Capital letters do not matter. | empty | `EXCLUDE_DIRS=Private,/Family/Videos` |
+| `.kinoignore` | A file in the library with rules for its folder and everything below. | none | see below |
+| Access log | `ACCESS_LOG` writes one line for each video or subtitle request: path, start, bytes, duration, speed and result. Refused requests are logged too. | `true` | `ACCESS_LOG=false` |
 
-| Control | Behaviour and default | Short example |
-| --- | --- | --- |
-| Bandwidth | `PLEDGED_MBPS` defaults to `300` Mbps and is a shared limit, not a per-stream limit. `RATE_LIMIT_ENABLED` defaults to `true`; `0` or `false` disables enforcement. `RATE_LIMIT_MBPS` and `MAX_MBPS` are parser aliases. | `PLEDGED_MBPS=100` |
-| Streams | `POOL_SIZE=8` keeps 8 idle outbound tunnels (allowed range 2–24). `MAX_ACTIVE_TRANSFERS=8` limits range transfers, `MAX_SUB_EXTRACTIONS=2` limits subtitle jobs, and `TRANSFER_SEMAPHORE_TIMEOUT_SEC=2.0` is the wait before a `busy` reply. | `MAX_ACTIVE_TRANSFERS=4` |
-| Daily quota | `DAILY_LIMIT_GB=0` means unlimited. A positive value is a decimal-GB (10^9-byte) cap for the current day. | `DAILY_LIMIT_GB=50` |
-| Monthly quota | `MONTHLY_LIMIT_GB=0` means unlimited. A positive value is a decimal-GB cap for the current calendar month. | `MONTHLY_LIMIT_GB=500` |
-| Active hours | `ACTIVE_HOURS` is empty by default, meaning always. It accepts comma-separated `HH:MM-HH:MM` windows, including windows that cross midnight. `TZ` defaults to `UTC` and selects the IANA time zone. | `ACTIVE_HOURS=01:00-18:00`, `TZ=UTC` |
-| Pause and resume | `pause` creates `STATE_DIR/paused`; `resume` removes it. The owner pause survives a restart, and both commands can be repeated. | `pause`, then `resume` |
-| Stats | `stats` and `stats --json` report today's and this month's traffic, limits, state, active streams, observed speed, file counts, and last heartbeat from `usage.json` and `status.json`. They also say when the agent is not running. | `stats --json` |
-| Excluded folders | `EXCLUDE_DIRS` defaults to empty. Its comma-, semicolon-, or newline-separated patterns are case-insensitive. `.kinoignore` files add scoped rules; junk paths are excluded as well. | `EXCLUDE_DIRS=Extras,*.sample` |
-| Access log | `ACCESS_LOG` defaults to `true` (`1`). It writes one info line per served range or subtitle request with kind, path, start, bytes, duration, speed, and result. Control characters in names are escaped. | `ACCESS_LOG=1`, `LOG_FORMAT=json` |
-
-For example, with the Compose service running:
+The commands work on the running container:
 
 ```sh
 docker compose exec kino-donor /kino-donor pause
@@ -72,159 +88,218 @@ docker compose exec kino-donor /kino-donor stats
 docker compose exec kino-donor /kino-donor stats --json
 ```
 
-A quota, active-hours, or owner pause makes the donor offline for the hub: it stops heartbeats, closes idle tunnels, refuses new tunnels, and stops a running transfer at its next chunk. `resume` clears only the owner pause; a quota or the active-hours window must also allow serving. An intentionally paused agent is still considered healthy by the health check. Usage counters are kept in `STATE_DIR/usage.json`.
+When you pause, when a quota is used up or outside the active hours, the agent sends no heartbeat, closes its connections and stops running transfers. It notices this within about a second. The container keeps running and counts as healthy.
 
-A short `.kinoignore` example, placed in `/media/movies/.kinoignore`, is:
+The quotas and the speed limit cover what is sent through the tunnels: video data, subtitles and error replies. Heartbeats, the upload of the film list and the overhead of TLS are not counted. The counters are in `STATE_DIR/usage.json` and are saved every minute, after each GB and at a normal stop; if the process is killed, the traffic since the last save is not counted. When a quota is set and the counters cannot be saved, the agent stops serving until they can.
+
+A `.kinoignore` file has one rule per line:
 
 ```text
-/trailers/
-*.sample
+# only in this folder
+/Private/
+# files with this ending, here and below
+*.private.mkv
 ```
 
-Patterns are relative to the folder containing the file. A leading slash anchors a pattern and a trailing slash restricts it to directories. An empty `.kinoignore` or a `*` line skips that folder; an unreadable ignore file also fails closed by skipping it.
+- A rule without `/` is compared with every name in the folder and below. A rule with `/` at the start or in the middle is a path that begins at the folder of the file. A rule that ends with `/` counts only for folders.
+- `*` stands for any text, `?` for one character. Capital letters do not matter.
+- A line with only `*` hides everything in the folder.
+- An empty file hides its folder. In `MOVIES_DIR` or `TV_DIR` itself an empty file has no effect; use `*` there.
+- A file that cannot be read, or is larger than 256 KB, hides its folder. In `MOVIES_DIR` or `TV_DIR` itself it hides all of that library.
+
+The rules are checked again at every request, so a new rule stops playback at once. The list at the hub changes after the next check of the folders (`MTIME_CHECK_INTERVAL_SEC`, one hour) or a restart. A change of `EXCLUDE_DIRS` needs a restart.
+
+Some things are never published: files other than mkv, mp4, m4v, avi, ts, webm and mov; files below 1 MiB; names that start with a dot; system folders such as `@eaDir`, `#recycle` and `$RECYCLE.BIN`; samples, extras, featurettes and trailers; links to folders and links that leave the library.
 
 ## What it can and cannot do to your machine
 
-### Network and files
+### Network
 
-- The agent makes outbound connections to `HUB_URL`; it does not open an inbound listener, web UI, or metrics port. HTTPS is required unless `ALLOW_INSECURE_HTTP=true` is deliberately enabled for local testing.
-- Media payload reads are limited to regular files admitted to the catalog and their subtitle sidecars or embedded tracks under `MOVIES_DIR` and `TV_DIR`. Compose mounts both directories read-only and the agent does not write there.
-- The scanner also reads `.kinoignore` files and NFO metadata. Optional Plex and Jellyfin databases are opened only at the configured `PLEX_DB` and `JELLYFIN_DB` paths, read-only.
-- Root-relative opens, regular-file checks, and rejection of absolute symlinks keep requests inside the two roots. Relative links that stay inside a root can work; an absolute link is not followed even when its target is inside that root.
+- The agent only makes outgoing connections. It opens no port and has no web page.
+- It connects to the hub over HTTPS and asks your DNS server for the hub's address. Plain HTTP needs `ALLOW_INSECURE_HTTP=true`. It follows no redirects and ignores proxy variables.
+- The hub can send three commands: ping, send a byte range of a file, and send the subtitles of a film. There is no command to run a program, to write a file or to list a folder.
 
-### What leaves the machine
+After a lost connection the agent always waits before it connects again, and the waits are random, so that all donors do not return at the same moment:
 
-When the catalog is uploaded, it contains the media kind, relative path, size, resolution and dimensions, duration, probe tags blob, bitrate, provider IDs (IMDb, TMDb, TVDb), and a probe-failure flag. It does not contain the host's absolute library path.
+- When connecting fails, it tries one connection at a time. The wait starts at `POOL_BACKOFF_BASE_SEC` (1 s) and doubles up to `POOL_BACKOFF_MAX_SEC` (60 s); each wait is a random 50 to 100 % of that. It goes back to the start only after a connection has lasted 5 s or carried a command.
+- When the hub drops the idle connections, for example at a restart, the agent waits a random time of up to 3 s and opens one connection. When that works, the others follow one by one with random gaps.
+- When the hub refuses the token, the agent waits `AUTH_REVOKED_RETRY_SEC` (300 s) and up to 20 % more.
 
-When the hub requests playback or subtitles, the requested video byte range or extracted subtitle is sent over the outbound connection as well. The hub therefore sees both published metadata and the content you choose to serve.
+### Files
 
-### FFmpeg and ffprobe
+- It reads the two media folders, which are mounted read-only: video files, subtitles, `.kinoignore` and `.nfo` files. It sends only files that are on its list and pass the rules again at the time of the request.
+- A link works only when it is relative and stays inside its library folder. A link with an absolute target is not followed.
+- It writes only to `/state` (film list, counters, pause) and `/tmp` (status file, subtitles in work).
+- It reads the Plex and Jellyfin databases only when you name them, and never writes to them.
 
-The 3.0.0 sandbox contract re-executes `/proc/self/exe` through the hidden `sandbox-exec` command for every ffprobe or ffmpeg run. The child gets address-space, CPU, file-size, open-file, and core-dump limits, low priority and OOM settings, an empty environment, its own process group, a wall-clock timeout, and capped output.
+### What leaves your machine
 
-Landlock denies TCP and file access other than the binary and one output directory. Seccomp denies sockets, fork, and signals to other processes. The media file is passed on standard input; ffprobe and ffmpeg read it through the `fd:` protocol with an `fd` whitelist, so the child is not given a media path. The image builds FFmpeg 9.1 with networking disabled and a minimal protocol and codec set.
+- **The list:** for each film or episode whether it is a film or a series, the path inside the library folder, size, resolution, duration, bitrate, a flag if the details could not be read, IMDb, TMDB and TVDB numbers, and a fixed set of text tags from the file, such as title, comment, description and encoder. `scan` shows the paths; the tags you have to look at with a tool of your own.
+- **The heartbeat:** version, pledged and measured speed, response time and whether a scan is running. The token goes with every contact.
+- **On request:** any part of any file on the list, and the text subtitles in the film or beside it.
+- **Always:** your IP address, and the times at which you are online.
 
-The container adds a read-only root filesystem, dropped capabilities, `no-new-privileges`, and memory, CPU, and PID limits. These controls reduce exposure; they do not make untrusted media or a malicious hub harmless.
+Paths outside the library folders and the names of excluded files are not sent.
 
-### What the hub operator can still do
+### The container
 
-The hub operator can request any catalogued video or byte range and can request subtitle extraction. That can consume your pledged bandwidth and the container's CPU and disk resources. The operator can also receive the catalog metadata and the content served in response to requests.
+`compose.yaml` gives the container:
 
-The protocol is not a general shell or arbitrary-file-read interface. It cannot directly write your library, but the sandbox and container controls should not be treated as a guarantee against every malicious client or crafted media file.
+- a read-only file system, with `/state` and `/tmp` as the only writable places; `/tmp` is limited to 96 MB and no program can be started from it
+- a normal user, no Linux capabilities, and no way to gain new rights
+- at most 448 MB of memory without swap, 2 CPUs and 128 processes and threads
+- at most three log files of 10 MB
+
+The image holds three programs, `kino-donor`, `ffmpeg` and `ffprobe`, and licence texts. There is no shell and no package manager.
+
+The container is on Docker's normal network. No setting in `compose.yaml` keeps it away from your local network; Landlock does that in part, see the next section.
+
+### Landlock around the agent
+
+Landlock is a part of the Linux kernel with which a program gives up rights for good. At the start the agent limits itself:
+
+| Kernel | What is limited |
+| --- | --- |
+| 5.13 and later | Files. Reading: the media folders, the folders of `PLEX_DB`, `JELLYFIN_DB` and `PROBE_CACHE`, `HUB_CA_FILE`, `/etc/hosts` and `/etc/resolv.conf`. Writing: `STATE_DIR`, `TMPDIR`, `/dev/null` and existing files in `/proc`. Running: `ffmpeg`, `ffprobe` and itself. |
+| 6.7 and later | Also TCP: connections only to the port of the hub and port 53, no listening. The limit is on the port, not on the address. |
+| 6.12 and later | Also signals and abstract sockets to processes outside. |
+
+`LANDLOCK=auto` takes what the kernel offers and continues without the rest. `LANDLOCK=require` refuses to start when the limits for files and TCP are not both there. `LANDLOCK=off` switches it off, also for `ffmpeg` and `ffprobe`. The line that begins with `landlock:` in the log shows what is in force. Landlock can also be missing on a new kernel, when it is not built in or not enabled, or when the container runtime blocks its system calls.
+
+### ffmpeg and ffprobe
+
+`ffprobe` reads the details of a film and `ffmpeg` takes out text subtitles. They read files that may come from anywhere, so each run is locked in further:
+
+- The film is handed over as an open file. The programs do not get its path.
+- They get no environment variables, so no token.
+- Landlock leaves them no files but the program itself and, for `ffmpeg`, one folder for the result. From kernel 6.7 it also denies TCP. Without Landlock this part is missing and the rest stays.
+- Seccomp, a filter of the kernel for system calls, lets through only a short list of calls. Not on it are network sockets, starting other processes, deleting or renaming files, mounting, and signals to other processes. It does not depend on Landlock and has no switch. When it cannot be set, the program is not started: films are then listed without details, and subtitles inside films are not available.
+- Memory, processor time, the size of written files and the number of open files are limited. A run that takes too long is killed. Both run at the lowest priority.
+- This build of FFmpeg has no network support and no decoders for video or audio.
+
+### What this does not protect against
+
+- **The hub's operator** sees the list and your IP address, can ask for every listed file in full, and can use all the bandwidth and quota that you allow.
+- **Listing the wrong thing.** Whatever is in the two folders and not excluded is published. What was sent once cannot be taken back.
+- **A fault in the kernel or in Docker.** All of the above depends on them.
+- **A fault in the agent itself.** The agent holds the token and can read the whole media folders, also excluded files, and the databases you mount. Without Landlock's TCP limit it could also reach other machines on your network.
+- **Someone with access to Docker on your machine**, who can read the token and change every setting.
 
 ## All variables
 
-The Rust binary reads these variables once at startup. `MOVIES_HOST_DIR` and `TV_HOST_DIR` are Compose-only host-path settings; all other rows are Rust settings. To pass another setting through the supplied Compose file, add it under `services.kino-donor.environment`.
+An empty value means the default. Times are in seconds. A value that cannot be read stops the start with exit code 2; a number outside its range is moved to the nearest limit, with a warning. Switches take `1`/`0`, `true`/`false`, `yes`/`no` and `on`/`off`; `ALLOW_ROOT` takes only `1`.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `HUB_URL` | `https://kino.vas3k.cloud` | Hub base URL; HTTPS is required unless insecure HTTP is explicitly allowed. |
-| `ALLOW_INSECURE_HTTP` | `false` | Permit an `http://` hub URL for local testing. |
-| `DONOR_TOKEN_FILE` | Unset in Rust; Compose sets `/run/secrets/donor_token` | Read the token from this file. This takes precedence over `DONOR_TOKEN`. |
-| `DONOR_TOKEN` | Unset; required when no token file is used | Supply the donor token directly. It is redacted from configuration output. |
-| `PLEDGED_MBPS` | `300` | Pledged and enforced bandwidth in Mbps. `RATE_LIMIT_MBPS` and `MAX_MBPS` are fallback aliases; `0` disables enforcement. |
-| `RATE_LIMIT_ENABLED` | `true` | Enable bandwidth enforcement when the pledge is positive. |
-| `POOL_SIZE` | `8` (minimum 2, maximum 24) | Number of idle outbound tunnels to keep open. |
-| `MAX_ACTIVE_TRANSFERS` | `8` (minimum 1) | Maximum concurrent range transfers. |
-| `MAX_SUB_EXTRACTIONS` | `2` (minimum 1) | Maximum concurrent subtitle extractions. |
-| `TRANSFER_SEMAPHORE_TIMEOUT_SEC` | `2.0` seconds | Wait for a transfer permit before returning `busy`. |
-| `HEARTBEAT_INTERVAL_SEC` | `60` seconds | Heartbeat period. |
-| `RESCAN_INTERVAL_SEC` | `86400` seconds | Full catalog rescan period. |
-| `MTIME_CHECK_INTERVAL_SEC` | `3600` seconds | Interval for cheap directory-change checks. |
-| `CATALOG_REFRESH_INTERVAL_SEC` | `86400` seconds | Interval for re-sending an unchanged catalog. |
-| `PAUSED_CATALOG_RETRY_SEC` | `600` seconds | Retry delay while the hub reports a pause. |
-| `PROBE_CACHE_FLUSH_EVERY` | `25` | Probe records between state flushes. |
-| `PROBE_FAIL_RETRY_SEC` | `600` seconds | Delay before retrying a failed probe. |
-| `SUB_FAIL_RETRY_SEC` | `1800` seconds | Delay before retrying a failed subtitle extraction. |
-| `POOL_BACKOFF_BASE_SEC` | `1.0` seconds | Lower reconnect-backoff bound. |
-| `POOL_BACKOFF_MAX_SEC` | `60.0` seconds | Upper reconnect-backoff bound. |
-| `AUTH_REVOKED_RETRY_SEC` | `300` seconds | Retry delay after authentication is revoked. |
-| `MOVIES_DIR` | `/media/movies` | Movie root inside the container. |
-| `TV_DIR` | `/media/tv` | TV root inside the container. |
-| `EXCLUDE_DIRS` | Empty | Case-insensitive exclusion patterns. |
-| `PLEX_DB` | Unset | Optional Plex database path, opened read-only. |
-| `JELLYFIN_DB` | Unset | Optional Jellyfin database path, opened read-only. |
-| `PROBE_CACHE` | Unset | Legacy path. If `STATE_DIR` is unset, its parent directory supplies the state directory. |
-| `ALLOWLIST_CACHE` | Unset | Ignored with a warning; it has no effect. |
-| `LOG_LEVEL` | `INFO` | Log verbosity; accepts `OFF`, `ERROR`/`CRITICAL`/`FATAL`, `WARN`/`WARNING`, `INFO`, `DEBUG`, and `TRACE`/`NOTSET`. |
-| `STATE_DIR` | `/state` | Writable persistent state. If unset and `PROBE_CACHE` is set, its parent is used; a bare cache filename gives `.`. |
-| `TMPDIR` | `/tmp` | Scratch space and the location of the health-check status file. |
+| `HUB_URL` | `https://kino.vas3k.cloud` | Address of the hub. |
+| `ALLOW_INSECURE_HTTP` | `false` | Allow an `http://` address, for tests. The token then travels in the clear. |
+| `HUB_CA_FILE` | not set | PEM file with certificate authorities for the hub. It replaces the built-in public ones. |
+| `DONOR_TOKEN_FILE` | not set; Compose: `/run/secrets/donor_token` | File with the token. Wins over `DONOR_TOKEN`. |
+| `DONOR_TOKEN` | not set | The token itself. Everybody who can inspect the container can read it; use the file. |
+| `PLEDGED_MBPS` | `300` | Pledged speed and speed limit in Mbps; `0` means no limit. Text without a number at the start counts as `300`. |
+| `RATE_LIMIT_MBPS`, `MAX_MBPS` | not set | Other names for `PLEDGED_MBPS`, used when it is not set. `compose.yaml` always sets it. |
+| `RATE_LIMIT_ENABLED` | `true` | Enforce the speed limit. |
+| `DAILY_LIMIT_GB` | `0` | Quota per day in GB; `0` means none. |
+| `MONTHLY_LIMIT_GB` | `0` | Quota per month in GB; `0` means none. |
+| `ACTIVE_HOURS` | empty | Windows `HH:MM-HH:MM`, separated by commas; empty means always. |
+| `TZ` | `UTC` | Time zone for quotas and active hours, such as `Europe/Berlin`. |
+| `MAX_ACTIVE_TRANSFERS` | `8` | Video transfers at one time, at least 1. |
+| `MAX_SUB_EXTRACTIONS` | `2` | Subtitle jobs at one time, at least 1. |
+| `TRANSFER_SEMAPHORE_TIMEOUT_SEC` | `2` | Wait for a free place before the answer "busy", at least 0.1. |
+| `POOL_SIZE` | `8` | Idle connections kept open to the hub, 2 to 24. |
+| `POOL_BACKOFF_BASE_SEC` | `1` | First wait after a failed connection, at least 0.1. |
+| `POOL_BACKOFF_MAX_SEC` | `60` | Longest wait after failed connections, at least 1. |
+| `AUTH_REVOKED_RETRY_SEC` | `300` | Wait after the hub refused the token, at least 5. |
+| `HEARTBEAT_INTERVAL_SEC` | `60` | Time between heartbeats, at least 10. |
+| `MOVIES_DIR` | `/media/movies` | Folder with films, inside the container. |
+| `TV_DIR` | `/media/tv` | Folder with series, inside the container. |
+| `EXCLUDE_DIRS` | empty | Names or paths that are not published. |
+| `RESCAN_INTERVAL_SEC` | `86400` | Time between full scans, at least 60. |
+| `MTIME_CHECK_INTERVAL_SEC` | `3600` | Time between quick checks for changed folders, at least 30. |
+| `CATALOG_REFRESH_INTERVAL_SEC` | `86400` | Time after which an unchanged list is sent again, at least 300. |
+| `PAUSED_CATALOG_RETRY_SEC` | `600` | Wait before the list is offered again while the hub has the donor paused, at least 60. |
+| `ROOT_MISSING_GRACE_SEC` | `21600` | How long the last list is kept when a media folder is missing, empty or unreadable. |
+| `SCAN_YIELD_TO_STREAMS` | `true` | Slow the scan down while transfers run. |
+| `PLEX_DB` | not set | Plex database, read for film numbers. |
+| `JELLYFIN_DB` | not set | Jellyfin database, read for film numbers. |
+| `PROBE_TIMEOUT_SEC` | `20` | Time limit for one run of `ffprobe`, at least 1. |
+| `PROBE_FAIL_RETRY_SEC` | `600` | Wait before a film whose details could not be read is tried again, at least 30. |
+| `PROBE_CACHE_FLUSH_EVERY` | `25` | Films read between two saves during a scan, at least 1. |
+| `SUB_MIN_READ_MBYTES_PER_SEC` | `30` | Read speed in MB/s from which the time limit for subtitles is worked out, at least 1. |
+| `SUB_TIMEOUT_MAX_SEC` | `3600` | Longest time limit for subtitles, at least 90. |
+| `SUB_FAIL_RETRY_SEC` | `1800` | Wait before failed subtitles are tried again, at least 60. |
+| `CHILD_MEMORY_LIMIT_MB` | `512`; Compose: `320` | Memory limit for one run of `ffmpeg` or `ffprobe`, at least 64. |
+| `FFMPEG_PATH` | `/usr/local/bin/ffmpeg` | Full path of `ffmpeg`. |
+| `FFPROBE_PATH` | `/usr/local/bin/ffprobe` | Full path of `ffprobe`. |
+| `STATE_DIR` | `/state` | Folder for the list, the counters and the pause. |
+| `TMPDIR` | `/tmp` | Folder for temporary files and the status file. |
+| `PROBE_CACHE` | not set | Old setting. Its parent folder is used when `STATE_DIR` is not set. |
+| `ALLOWLIST_CACHE` | not set | Old setting. Ignored with a warning. |
+| `LANDLOCK` | `auto` | `auto`, `require` or `off`. |
+| `ALLOW_ROOT` | not set | `1` allows running as root. |
+| `ACCESS_LOG` | `true` | One log line per request. It is written at every `LOG_LEVEL`. |
+| `LOG_LEVEL` | `INFO` | `OFF`, `ERROR`, `WARN`, `INFO`, `DEBUG` or `TRACE`. Python's `CRITICAL`, `FATAL`, `WARNING` and `NOTSET` work too. |
 | `LOG_FORMAT` | `text` | `text` or `json`. |
-| `FFMPEG_PATH` | `/usr/local/bin/ffmpeg` | Absolute path to ffmpeg. |
-| `FFPROBE_PATH` | `/usr/local/bin/ffprobe` | Absolute path to ffprobe. |
-| `PROBE_TIMEOUT_SEC` | `20` seconds | ffprobe wall-clock timeout. |
-| `SUB_MIN_READ_MBYTES_PER_SEC` | `30` | Assumed minimum read speed used for subtitle timeouts. |
-| `SUB_TIMEOUT_MAX_SEC` | `3600` seconds | Maximum subtitle extraction timeout. |
-| `SCAN_YIELD_TO_STREAMS` | `true` | Yield scanning work while transfers are active. |
-| `ROOT_MISSING_GRACE_SEC` | `21600` seconds | Time to retain the last good entries for a missing or unreadable root. |
-| `HUB_CA_FILE` | Unset | Optional PEM CA file for a private hub CA. |
-| `LANDLOCK` | `auto` | `auto`, `off`, or `require`. |
-| `ALLOW_ROOT` | `false` | Permit running as UID 0. |
-| `CHILD_MEMORY_LIMIT_MB` | `512` (minimum 64) | Address-space limit for each ffmpeg or ffprobe child; this is separate from the container memory limit. |
-| `DAILY_LIMIT_GB` | `0` | Daily decimal-GB quota; `0` or unset means unlimited. |
-| `MONTHLY_LIMIT_GB` | `0` | Monthly decimal-GB quota; `0` or unset means unlimited. |
-| `ACTIVE_HOURS` | Empty | Comma-separated active windows; empty means always. |
-| `TZ` | `UTC` | IANA time zone used for quotas and active hours. |
-| `ACCESS_LOG` | `true` | Enable the per-request access log. |
-| `MOVIES_HOST_DIR` | `./media/movies` | Compose host directory mounted at `MOVIES_DIR`; Compose only. |
-| `TV_HOST_DIR` | `./media/tv` | Compose host directory mounted at `TV_DIR`; Compose only. |
 
-Booleans accept `1`/`0`, `true`/`false`, `yes`/`no`, and `on`/`off`, case-insensitively. Malformed typed values are configuration errors with exit code 2; values outside the supported numeric ranges are clamped with a warning where the parser supports clamping. `PLEDGED_MBPS` keeps Python's lenient leading-number parsing, including a comma decimal mark and ignored trailing text, and falls back to `300` when no number is found. The supplied Compose file sets `PLEDGED_MBPS` to `300` when it is empty, so use `PLEDGED_MBPS` with that file rather than relying on an alias to override it.
+`MOVIES_HOST_DIR` (`./media/movies`) and `TV_HOST_DIR` (`./media/tv`) belong to `compose.yaml`: the folders on your machine that are mounted. The agent does not read them.
 
 ## Check before you trust
 
-Run the owner checks without starting a hub connection:
+None of these commands needs the token or the network.
+
+- `check-config` shows the settings in use without the token, whether each media folder can be read and why not, whether `STATE_DIR` can be written, whether both media programs are there, and what Landlock support the kernel has. It exits with 1 when the agent would not start.
+- `scan` goes through the library once with the real rules. It prints every path that would be published with its size, then what is left out and why, then totals. It writes nothing to `STATE_DIR` and sends nothing.
+- `version` prints the version. `healthcheck` is for Docker. Without a command the agent runs. An unknown command or option exits with 2.
+
+To run `scan` with no network at all:
 
 ```sh
-docker compose run --rm kino-donor scan
-docker compose run --rm kino-donor check-config
+docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true --user 1000:1000 --mount type=bind,src=/srv/media/movies,dst=/media/movies,readonly --mount type=bind,src=/srv/media/tv,dst=/media/tv,readonly ghcr.io/nks/kino-donor:3 scan
 ```
 
-`scan` walks once with the real exclusion rules, lists each path that would be published with its size, then lists exclusions and totals. It writes nothing to `STATE_DIR`. `check-config` prints the effective configuration without the token, reports whether each media root is readable and why it is not, checks whether `STATE_DIR` is writable, finds both media tools, and reports the kernel's Landlock support. It exits 1 when the normal run would not start. Neither command needs the hub token or network access.
-
-With no command, the binary runs the agent. An unknown command or option prints usage to stderr and exits 2. `version` prints the version, and `healthcheck` is the command used by the container health check.
-
-Verify a release signature with cosign v4.1.4 and the release workflow identity. Replace `<release-digest>` with the digest from the signed GitHub release:
+Releases are built by the workflow `.github/workflows/release.yml` and signed there with cosign. The notes of each release hold the digest of the image. Check that this workflow built it from the tag you expect:
 
 ```sh
-cosign verify --certificate-identity 'https://github.com/Nks/kino-donor/.github/workflows/release.yml@refs/tags/v3.0.0' --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' 'ghcr.io/nks/kino-donor@sha256:<release-digest>'
+cosign verify --certificate-identity 'https://github.com/Nks/kino-donor/.github/workflows/release.yml@refs/tags/v3.0.0' --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' 'ghcr.io/nks/kino-donor@sha256:<digest>'
 ```
 
-For a pinned installation, use that same digest in `compose.yaml`:
+A tag such as `3` can point to a new image tomorrow; a digest cannot. To stay on the image that you checked, write the digest into `compose.yaml`:
 
 ```yaml
-image: ghcr.io/nks/kino-donor@sha256:<release-digest>
+image: ghcr.io/nks/kino-donor@sha256:<digest>
 ```
 
-A signature verifies the release identity; it does not replace checking your library permissions and configuration.
+You then have to change it by hand for every update. The signature says where the image was built, not that it is free of faults.
 
 ## Troubleshooting
 
-- **Unreadable library:** Check the host permissions and the UID/GID in `user:` or `--user`. The chosen user must be able to traverse the mount and read each file. `check-config` reports unreadable roots and `scan` shows what is excluded. An unreadable file is not published, and the agent does not use root as a fallback.
-- **State not writable:** Give the same UID/GID write access to `STATE_DIR`, normally the `kino-state` volume at `/state`. Do not mount the state directory read-only or point it at a media mount. `check-config` reports the problem; the agent does not silently choose another state directory.
-- **401 or 403:** Check that the token file is present, readable, and contains the current token. `DONOR_TOKEN_FILE` wins over `DONOR_TOKEN`. Authentication revocation can trigger the `AUTH_REVOKED_RETRY_SEC` backoff, whose default is 300 seconds. Never put the token in `HUB_URL` or a log message.
-- **Old NAS kernels without Landlock:** `LANDLOCK=auto` is the default and is best-effort where Landlock is unavailable. `LANDLOCK=require` refuses to continue if the required sandbox cannot be applied; `LANDLOCK=off` explicitly disables Landlock. `check-config` reports kernel support so you can choose deliberately.
+- **The library is empty or films are missing.** Run `check-config` and `scan`. Most often the user in `user:` cannot read the files or enter a folder. When a mounted folder disappears, the last list is kept for six hours (`ROOT_MISSING_GRACE_SEC`).
+- **The container restarts again and again and the log says that the application state could not be opened.** `STATE_DIR` must be writable for the user in `user:`. This happens when the state volume was used by another user before. Change its owner or use a new volume; a new volume means a new scan and counters at zero.
+- **The state becomes unwritable later**, for example on a full disk. With a quota set the agent goes offline until it can write again; `stats` names the reason.
+- **401 or 403.** The hub refuses the token. Check that `donor_token.txt` holds the current token and nothing else, and that `user:` can read it. After a change run `docker compose up -d --force-recreate`. The agent tries again by itself after about five minutes.
+- **An old NAS kernel without Landlock.** With `LANDLOCK=auto` the agent runs, and `check-config` and the `landlock:` line in the log show what is missing. The container's limits and seccomp stay. `LANDLOCK=require` does not start on such a kernel.
+- **Exit code 2 at the start.** A setting has a value that cannot be read; the message names the variable.
 
 ## Build it yourself
-
-The image is Linux-only and uses a multi-stage Dockerfile. Build the local image with:
 
 ```sh
 docker build --tag kino-donor:local .
 ```
 
-For a Rust build matching the Dockerfile's Rust 1.100.0 toolchain:
+The build uses Rust 1.100, compiles FFmpeg 9.1 from source. The base images and the FFmpeg source are pinned by checksum, the Rust packages by `Cargo.lock`. Put `kino-donor:local` into `compose.yaml` as `image:` to use the result.
+
+The checks that the project uses, in Docker:
 
 ```sh
-cargo +1.100.0 build --release --locked
+scripts/check.sh all
 ```
 
-`Cargo.lock` is committed, and the build uses `--locked`. The Dockerfile pins the base images and the FFmpeg source checksum. CI builds amd64 and arm64 images on native runners and produces SBOM and provenance before signing the release digest.
+Without Docker, `cargo build --release --locked` works on Linux with Rust 1.100. You then need your own `ffmpeg` and `ffprobe`, set with `FFMPEG_PATH` and `FFPROBE_PATH`.
 
-The checked-in `rust-toolchain.toml` and `scripts/check.Dockerfile` currently select Rust 1.88.0, while the Dockerfile selects 1.100.0. Align those local check files before treating the local check script as equivalent to the image build.
+## Licence and FFmpeg
 
-## Licence and FFmpeg notice
+`kino-donor` is under the MIT licence, see `LICENSE`. The image lists the Rust packages in it, with their licences, in `/licenses/third-party.txt`.
 
-The project is distributed under the MIT licence; see `LICENSE` in the release source. The image includes project and third-party notices under `/licenses/`.
+The image contains `ffmpeg` and `ffprobe` from FFmpeg 9.1, under the GNU Lesser General Public License, version 2.1 or later. They are separate programs, built without the GPL and non-free parts from the unchanged source at `https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz` (SHA-256 `1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433`). The licence text, the source address, the version and the build options are in `/licenses/ffmpeg/`. This project is not connected with FFmpeg or with the hub.
 
-FFmpeg 9.1 is included under the GNU LGPL v2.1 notice. The build uses the pinned source archive `https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz` with SHA-256 `1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433`. The image includes `/licenses/ffmpeg/COPYING.LGPLv2.1`, `SOURCE`, `VERSION`, and `CONFIGURE` with the source and build details. FFmpeg's GPL and nonfree components are disabled in this build.
+How to report a security fault is in `SECURITY.md`.
