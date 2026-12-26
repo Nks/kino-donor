@@ -200,6 +200,19 @@ fn wait_until(mut predicate: impl FnMut() -> bool) -> bool {
     predicate()
 }
 
+#[cfg(unix)]
+fn assert_alias_excluded(setup: impl FnOnce(&Path)) {
+    let (_temp, movies, _tv, _state) = fixture();
+    setup(&movies);
+    let root = MediaRoot::open(Kind::Movies, &movies).unwrap();
+    let found = walk(&root, &[]);
+    assert!(
+        found.files.iter().all(|file| file.rel != "alias.mkv"),
+        "published excluded symlink target: {:?}",
+        found.files
+    );
+}
+
 #[test]
 fn walk_finds_deep_files_and_skips_small_excluded_and_junk() {
     let (_temp, movies, tv, _state) = fixture();
@@ -225,6 +238,28 @@ fn walk_finds_deep_files_and_skips_small_excluded_and_junk() {
             .any(|dir| dir.rel == "Show/Season 1/.kinoignore")
     );
     assert!(found.dirs.iter().any(|dir| dir.rel.is_empty()));
+}
+
+#[test]
+fn walk_limits_nested_folder_depth() {
+    let (_temp, movies, _tv, _state) = fixture();
+    let mut deep = movies.clone();
+    for index in 0..80 {
+        deep.push(format!("level-{index}"));
+    }
+    write_sparse(&deep.join("ep.mkv"), BIG);
+    write_sparse(&movies.join("keep.mkv"), BIG);
+    let root = MediaRoot::open(Kind::Movies, &movies).unwrap();
+    let found = walk(&root, &[]);
+    assert_eq!(
+        found
+            .files
+            .iter()
+            .map(|file| file.rel.clone())
+            .collect::<Vec<_>>(),
+        vec!["keep.mkv"]
+    );
+    assert!(found.counts.excluded_dirs >= 1);
 }
 
 #[cfg(unix)]
@@ -256,6 +291,47 @@ fn walk_handles_symlinks_and_non_utf8_names() {
     assert_eq!(rels, vec!["alias.mkv", "real.mkv", "sub/inside.mkv"]);
     assert_eq!(found.counts.non_utf8, 1);
     assert!(found.counts.symlink_skipped >= 3);
+}
+
+#[cfg(unix)]
+#[test]
+fn walk_excludes_symlink_chain_target() {
+    use std::os::unix::fs::symlink;
+
+    assert_alias_excluded(|movies| {
+        write_sparse(&movies.join("hidden/x.mkv"), BIG);
+        write_text(&movies.join(".kinoignore"), "hidden\n");
+        symlink("hidden/x.mkv", movies.join("link2")).unwrap();
+        symlink("link2", movies.join("alias.mkv")).unwrap();
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn walk_excludes_symlinked_folder_target() {
+    use std::os::unix::fs::symlink;
+
+    assert_alias_excluded(|movies| {
+        write_sparse(&movies.join("hidden/x.mkv"), BIG);
+        write_text(&movies.join(".kinoignore"), "hidden\n");
+        symlink("hidden", movies.join("linkdir")).unwrap();
+        symlink("linkdir/x.mkv", movies.join("alias.mkv")).unwrap();
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn walk_excludes_symlink_parent_target() {
+    use std::os::unix::fs::symlink;
+
+    assert_alias_excluded(|movies| {
+        write_sparse(&movies.join("hidden/x.mkv"), BIG);
+        write_sparse(&movies.join("x.mkv"), BIG);
+        write_text(&movies.join(".kinoignore"), "hidden\n");
+        std::fs::create_dir(movies.join("hidden/nested")).unwrap();
+        symlink("hidden/nested", movies.join("linkdir")).unwrap();
+        symlink("linkdir/../x.mkv", movies.join("alias.mkv")).unwrap();
+    });
 }
 
 #[cfg(unix)]
@@ -297,6 +373,45 @@ fn walk_unreadable_dir_and_unreadable_kinoignore_hide_folder() {
         vec!["keep.mkv"]
     );
     assert!(found.unreadable_dirs.contains(&"Locked".to_owned()));
+}
+
+#[cfg(unix)]
+#[test]
+fn walk_hides_folder_with_oversized_kinoignore() {
+    let (_temp, movies, _tv, _state) = fixture();
+    write_sparse(&movies.join("keep.mkv"), BIG);
+    write_sparse(&movies.join("Large/ep.mkv"), BIG);
+    std::fs::write(movies.join("Large/.kinoignore"), vec![b'#'; 300 * 1024]).unwrap();
+    let root = MediaRoot::open(Kind::Movies, &movies).unwrap();
+    let found = walk(&root, &[]);
+    assert_eq!(
+        found
+            .files
+            .iter()
+            .map(|file| file.rel.clone())
+            .collect::<Vec<_>>(),
+        vec!["keep.mkv"]
+    );
+    assert!(found.counts.excluded_dirs >= 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn scan_finishes_with_fifo_kinoignore() {
+    let (_temp, movies, tv, state_path) = fixture();
+    write_sparse(&movies.join("keep.mkv"), BIG);
+    write_sparse(&movies.join("Pipe/ep.mkv"), BIG);
+    let pipe_dir = File::open(movies.join("Pipe")).unwrap();
+    rustix::fs::mkfifoat(
+        &pipe_dir,
+        ".kinoignore",
+        rustix::fs::Mode::from_bits_truncate(0o600),
+    )
+    .unwrap();
+    let (scanner, _counters, _stop) = build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
+    let summary = scanner.scan_once();
+    assert!(summary.published);
+    assert_eq!(published_paths(&state_path), vec!["keep.mkv"]);
 }
 
 #[test]
@@ -608,6 +723,7 @@ proptest! {
         let env_choices = ["", "hidden", "keep", "season", "*.mkv", "ep*"];
         let env_raw = rng.pick_str(&env_choices).to_owned();
         let mut dirs: Vec<PathBuf> = vec![movies.clone()];
+        let mut files: Vec<PathBuf> = Vec::new();
         let mut seen: HashSet<PathBuf> = HashSet::new();
         seen.insert(movies.clone());
         for _ in 0..24 {
@@ -628,11 +744,35 @@ proptest! {
                             _ => BIG,
                         };
                         write_sparse(&file, size);
+                        files.push(file);
                     }
                 }
                 _ => {
                     write_text(&parent.join(".kinoignore"), rng.pick_str(&ignore_contents));
                 }
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let mut link_id = 0;
+            for target in dirs.iter().skip(1).chain(files.iter()) {
+                let Some(parent) = target.parent() else {
+                    continue;
+                };
+                let Some(name) = target.file_name() else {
+                    continue;
+                };
+                let link_name = if target.is_dir() {
+                    format!("folder-link-{link_id}")
+                } else {
+                    format!("file-link-{link_id}.mkv")
+                };
+                let link = parent.join(link_name);
+                if seen.insert(link.clone()) {
+                    symlink(name, link).unwrap();
+                }
+                link_id += 1;
             }
         }
         let _ = std::fs::create_dir_all(&tv);
@@ -641,10 +781,19 @@ proptest! {
         let summary = scanner.scan_once();
         prop_assert!(summary.published);
         for rel in published_paths(&state_path) {
-            let target = movies.join(rel.as_str());
+            let alias = movies.join(rel.as_str());
             prop_assert!(
-                !target_excluded(&movies, &target, &env_raw, false),
-                "published excluded file {rel} env={env_raw:?}"
+                !target_excluded(&movies, &alias, &env_raw, false),
+                "published excluded alias {rel} env={env_raw:?}"
+            );
+            let resolved = std::fs::canonicalize(&alias).unwrap();
+            prop_assert!(
+                resolved.starts_with(&movies),
+                "published escaping symlink {rel} env={env_raw:?}"
+            );
+            prop_assert!(
+                !target_excluded(&movies, &resolved, &env_raw, false),
+                "published excluded symlink target {rel} env={env_raw:?}"
             );
         }
         prop_assert!(std::fs::read(state_path.join(PUBLISH_FILE)).is_ok());

@@ -2,11 +2,11 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
-use std::path::Component;
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use cap_std::fs::{MetadataExt, OpenOptions};
+use cap_std::fs::{MetadataExt, OpenOptions, OpenOptionsExt};
 use log::warn;
 
 use crate::catalog::ignore::{KinoIgnore, Rule, is_excluded, parse_env, parse_kinoignore};
@@ -18,6 +18,8 @@ use crate::shutdown::Stop;
 use crate::types::{Kind, ProbeOutcome, ProviderIds};
 
 const MIN_FILE_SIZE: u64 = 1_048_576;
+const MAX_IGNORE_BYTES: u64 = 256 * 1024;
+const MAX_WALK_DEPTH: usize = 64;
 const VIDEO_EXTENSIONS: [&str; 7] = ["mkv", "mp4", "m4v", "avi", "ts", "webm", "mov"];
 const MISSING_RETRY_SEC: u64 = 60;
 const YIELD_MAX_SEC: u64 = 30;
@@ -115,6 +117,7 @@ struct WalkState<'a> {
     unreadable_dirs: Vec<String>,
     counts: WalkCounts,
     ignore_cache: HashMap<String, IgnoreLoad>,
+    depth_warned: bool,
 }
 
 enum ProbeAttempt {
@@ -720,8 +723,11 @@ pub fn walk(root: &MediaRoot, env_rules: &[Rule]) -> Walk {
         unreadable_dirs: Vec::new(),
         counts: WalkCounts::default(),
         ignore_cache: HashMap::new(),
+        depth_warned: false,
     };
-    visit_dir(root, &mut state, "", &[], env_rules.to_vec());
+    let mut path = PathBuf::new();
+    let mut rules = env_rules.to_vec();
+    visit_dir(root, &mut state, &mut path, &mut rules, 0);
     state.counts.files = state.files.len();
     state.counts.dirs = state.dirs.len();
     state.counts.unreadable_dirs = state.unreadable_dirs.len();
@@ -736,20 +742,29 @@ pub fn walk(root: &MediaRoot, env_rules: &[Rule]) -> Walk {
 fn visit_dir(
     root: &MediaRoot,
     state: &mut WalkState<'_>,
-    rel: &str,
-    parts: &[String],
-    parent_rules: Vec<Rule>,
+    path: &mut PathBuf,
+    rules: &mut Vec<Rule>,
+    depth: usize,
 ) {
-    let dir_path = if rel.is_empty() { "." } else { rel };
+    if depth > MAX_WALK_DEPTH {
+        exclude_deep_dir(state, path);
+        return;
+    }
+    let rel = path.to_string_lossy().into_owned();
+    let dir_path = if path.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        path.as_path()
+    };
     let Ok(metadata) = root.dir().metadata(dir_path) else {
-        state.unreadable_dirs.push(rel.to_owned());
+        state.unreadable_dirs.push(rel);
         state.counts.scan_errors += 1;
         return;
     };
     let read_dir = match root.dir().read_dir(dir_path) {
         Ok(read_dir) => read_dir,
         Err(_) => {
-            state.unreadable_dirs.push(rel.to_owned());
+            state.unreadable_dirs.push(rel);
             state.counts.scan_errors += 1;
             return;
         }
@@ -766,79 +781,113 @@ fn visit_dir(
     }
     state.dirs.push(ScannedDir {
         kind: root.kind(),
-        rel: rel.to_owned(),
+        rel,
         mtime_ns: mtime_from(&metadata),
     });
-    let loaded = load_ignore(root, state, rel, parts);
+    let mut loaded = load_ignore(root, state, path);
     if loaded.unreadable {
         state.counts.excluded_dirs += 1;
         return;
     }
-    if loaded.ignore.skip_all && !rel.is_empty() {
+    if loaded.ignore.skip_all && !path.as_os_str().is_empty() {
         state.counts.excluded_dirs += 1;
         return;
     }
-    let mut active_rules = parent_rules;
-    active_rules.extend(loaded.ignore.rules.iter().cloned());
+    let rules_len = rules.len();
+    rules.append(&mut loaded.ignore.rules);
     names.sort_by(|left, right| left.as_bytes().cmp(right.as_bytes()));
     for name_os in names {
         let Ok(name) = name_os.into_string() else {
             state.counts.non_utf8 += 1;
             continue;
         };
-        let child_rel = if rel.is_empty() {
-            name.clone()
+        path.push(name.as_str());
+        visit_entry(root, state, path, rules, &name, depth);
+        path.pop();
+    }
+    rules.truncate(rules_len);
+}
+
+fn visit_entry(
+    root: &MediaRoot,
+    state: &mut WalkState<'_>,
+    path: &mut PathBuf,
+    rules: &mut Vec<Rule>,
+    name: &str,
+    depth: usize,
+) {
+    let Ok(metadata) = root.dir().symlink_metadata(path.as_path()) else {
+        state.counts.scan_errors += 1;
+        return;
+    };
+    let file_type = metadata.file_type();
+    if file_type.is_symlink() {
+        handle_symlink(root, state, path.as_path(), rules.as_slice(), name);
+    } else if file_type.is_dir() {
+        let excluded = {
+            let Some(parts) = path_part_refs(path.as_path()) else {
+                state.counts.non_utf8 += 1;
+                return;
+            };
+            is_excluded(&parts, rules.as_slice(), true, None)
+        };
+        if excluded {
+            state.counts.excluded_dirs += 1;
         } else {
-            format!("{rel}/{name}")
-        };
-        let mut child_parts: Vec<String> = parts.to_vec();
-        child_parts.push(name.clone());
-        let Ok(metadata) = root.dir().symlink_metadata(&child_rel) else {
-            state.counts.scan_errors += 1;
-            continue;
-        };
-        let file_type = metadata.file_type();
-        if file_type.is_symlink() {
-            handle_symlink(root, state, &child_rel, &child_parts, &active_rules, &name);
-        } else if file_type.is_dir() {
-            let part_refs: Vec<&str> = child_parts.iter().map(String::as_str).collect();
-            if is_excluded(&part_refs, &active_rules, true, None) {
-                state.counts.excluded_dirs += 1;
-                continue;
-            }
-            visit_dir(root, state, &child_rel, &child_parts, active_rules.clone());
-        } else if file_type.is_file() {
-            if !is_video_name(&name) {
-                continue;
-            }
-            let size = metadata.len();
-            if size < MIN_FILE_SIZE {
-                state.counts.too_small += 1;
-                continue;
-            }
-            let part_refs: Vec<&str> = child_parts.iter().map(String::as_str).collect();
-            if is_excluded(&part_refs, &active_rules, false, Some(size)) {
-                state.counts.excluded_files += 1;
-                continue;
-            }
-            state.files.push(WalkedFile {
-                rel: child_rel,
-                size,
-                mtime_ns: mtime_from(&metadata),
-            });
+            visit_dir(root, state, path, rules, depth + 1);
         }
+    } else if file_type.is_file() {
+        if !is_video_name(name) {
+            return;
+        }
+        let size = metadata.len();
+        if size < MIN_FILE_SIZE {
+            state.counts.too_small += 1;
+            return;
+        }
+        let Some(parts) = path_part_refs(path.as_path()) else {
+            state.counts.non_utf8 += 1;
+            return;
+        };
+        if is_excluded(&parts, rules.as_slice(), false, Some(size)) {
+            state.counts.excluded_files += 1;
+            return;
+        }
+        state.files.push(WalkedFile {
+            rel: path.to_string_lossy().into_owned(),
+            size,
+            mtime_ns: mtime_from(&metadata),
+        });
+    }
+}
+
+fn exclude_deep_dir(state: &mut WalkState<'_>, path: &Path) {
+    state.counts.excluded_dirs += 1;
+    if !state.depth_warned {
+        warn!(
+            "media walk exceeded maximum depth of {MAX_WALK_DEPTH} at {}",
+            path.display()
+        );
+        state.depth_warned = true;
     }
 }
 
 fn handle_symlink(
     root: &MediaRoot,
     state: &mut WalkState<'_>,
-    child_rel: &str,
-    child_parts: &[String],
+    child_path: &Path,
     active_rules: &[Rule],
     name: &str,
 ) {
-    let Ok(target_metadata) = root.dir().metadata(child_rel) else {
+    let Some(resolved_rel) = canonical_relative(root, child_path) else {
+        state.counts.symlink_skipped += 1;
+        return;
+    };
+    let Some(resolved_parts) = path_part_refs(&resolved_rel) else {
+        state.counts.symlink_skipped += 1;
+        return;
+    };
+    let Ok(target_metadata) = root.dir().metadata(&resolved_rel) else {
         state.counts.symlink_skipped += 1;
         return;
     };
@@ -849,193 +898,169 @@ fn handle_symlink(
     if !is_video_name(name) || !target_metadata.file_type().is_file() {
         return;
     }
-    let Ok(target) = root.dir().read_link(child_rel) else {
-        state.counts.symlink_skipped += 1;
-        return;
-    };
-    if target.is_absolute() {
-        state.counts.symlink_skipped += 1;
-        return;
-    }
-    let mut resolved_parts: Vec<String> = child_parts
-        .get(..child_parts.len().saturating_sub(1))
-        .map(|parent| parent.to_vec())
-        .unwrap_or_default();
-    let mut escaped = false;
-    for component in target.components() {
-        match component {
-            Component::Normal(part) => match part.to_str() {
-                Some(value) => resolved_parts.push(value.to_owned()),
-                None => {
-                    escaped = true;
-                    break;
-                }
-            },
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if resolved_parts.pop().is_none() {
-                    escaped = true;
-                    break;
-                }
-            }
-            Component::RootDir | Component::Prefix(_) => {
-                escaped = true;
-                break;
-            }
-        }
-    }
-    if escaped || resolved_parts.is_empty() {
-        state.counts.symlink_skipped += 1;
-        return;
-    }
-    let resolved_rel = resolved_parts.join("/");
-    let Ok(target_metadata) = root.dir().metadata(&resolved_rel) else {
-        state.counts.symlink_skipped += 1;
-        return;
-    };
-    if !target_metadata.file_type().is_file() {
-        state.counts.symlink_skipped += 1;
-        return;
-    }
     let size = target_metadata.len();
     if size < MIN_FILE_SIZE {
         state.counts.too_small += 1;
         return;
     }
-    let part_refs: Vec<&str> = child_parts.iter().map(String::as_str).collect();
-    if is_excluded(&part_refs, active_rules, false, Some(size)) {
+    let Some(child_parts) = path_part_refs(child_path) else {
+        state.counts.non_utf8 += 1;
+        return;
+    };
+    if is_excluded(&child_parts, active_rules, false, Some(size)) {
         state.counts.excluded_files += 1;
         return;
     }
-    if target_is_excluded(root, state, &resolved_parts, size) {
+    if target_is_excluded(root, state, &resolved_rel, &resolved_parts, size) {
         state.counts.excluded_files += 1;
         return;
     }
     state.files.push(WalkedFile {
-        rel: child_rel.to_owned(),
+        rel: child_path.to_string_lossy().into_owned(),
         size,
         mtime_ns: mtime_from(&target_metadata),
     });
 }
 
+fn canonical_relative(root: &MediaRoot, rel: &Path) -> Option<PathBuf> {
+    let resolved = root.dir().canonicalize(rel).ok()?;
+    if resolved.is_absolute() {
+        let root_path = root.dir().canonicalize(".").ok()?;
+        resolved.strip_prefix(root_path).ok().map(Path::to_path_buf)
+    } else {
+        Some(resolved)
+    }
+}
+
+fn path_part_refs(path: &Path) -> Option<Vec<&str>> {
+    let mut parts = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(part) => parts.push(part.to_str()?),
+            Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    Some(parts)
+}
+
 fn target_is_excluded(
     root: &MediaRoot,
     state: &mut WalkState<'_>,
-    resolved_parts: &[String],
+    resolved: &Path,
+    resolved_parts: &[&str],
     size: u64,
 ) -> bool {
-    let part_refs: Vec<&str> = resolved_parts.iter().map(String::as_str).collect();
     let mut rules: Vec<Rule> = state.env_rules.to_vec();
-    let root_load = load_ignore(root, state, "", &[]);
+    let mut root_load = load_ignore(root, state, Path::new(""));
     if root_load.unreadable {
         return true;
     }
-    rules.extend(root_load.ignore.rules.iter().cloned());
-    if is_excluded(&part_refs, &rules, false, Some(size)) {
+    rules.append(&mut root_load.ignore.rules);
+    if is_excluded(resolved_parts, &rules, false, Some(size)) {
         return true;
     }
-    let mut ancestor_parts: Vec<String> = Vec::new();
-    for (index, part) in resolved_parts.iter().enumerate() {
-        if index + 1 >= resolved_parts.len() {
-            break;
+    let Some(parent) = resolved.parent() else {
+        return false;
+    };
+    let mut ancestor = PathBuf::new();
+    for component in parent.components() {
+        match component {
+            Component::Normal(part) => ancestor.push(part),
+            Component::CurDir => {}
+            _ => return true,
         }
-        ancestor_parts.push(part.clone());
-        let ancestor_rel = ancestor_parts.join("/");
-        let loaded = load_ignore(root, state, &ancestor_rel, &ancestor_parts);
+        let mut loaded = load_ignore(root, state, &ancestor);
         if loaded.unreadable || loaded.ignore.skip_all {
             return true;
         }
-        rules.extend(loaded.ignore.rules.iter().cloned());
-        if is_excluded(&part_refs, &rules, false, Some(size)) {
+        rules.append(&mut loaded.ignore.rules);
+        if is_excluded(resolved_parts, &rules, false, Some(size)) {
             return true;
         }
     }
     false
 }
 
-fn load_ignore(
-    root: &MediaRoot,
-    state: &mut WalkState<'_>,
-    rel: &str,
-    parts: &[String],
-) -> IgnoreLoad {
-    if let Some(cached) = state.ignore_cache.get(rel) {
+fn load_ignore(root: &MediaRoot, state: &mut WalkState<'_>, path: &Path) -> IgnoreLoad {
+    let rel = path.to_string_lossy().into_owned();
+    if let Some(cached) = state.ignore_cache.get(&rel) {
         return IgnoreLoad {
             ignore: cached.ignore.clone(),
             unreadable: cached.unreadable,
         };
     }
-    let ignore_path = if rel.is_empty() {
-        ".kinoignore".to_owned()
-    } else {
-        format!("{rel}/.kinoignore")
-    };
-    let metadata = match root.dir().metadata(&ignore_path) {
-        Ok(metadata) => metadata,
+    let ignore_path = path.join(".kinoignore");
+    let mut options = OpenOptions::new();
+    options.read(true);
+    options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+    let file = match root.dir().open_with(&ignore_path, &options) {
+        Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let loaded = IgnoreLoad {
                 ignore: KinoIgnore::default(),
                 unreadable: false,
             };
-            return cache_load(state, rel, loaded);
+            return cache_load(state, &rel, loaded);
         }
-        Err(_) => {
-            let loaded = IgnoreLoad {
-                ignore: KinoIgnore::unreadable(),
-                unreadable: true,
-            };
-            return cache_load(state, rel, loaded);
-        }
+        Err(_) => return unreadable_ignore(state, &rel, &ignore_path),
+    };
+    let metadata = match file.metadata() {
+        Ok(metadata) => metadata,
+        Err(_) => return unreadable_ignore(state, &rel, &ignore_path),
     };
     if !metadata.file_type().is_file() {
-        let loaded = IgnoreLoad {
-            ignore: KinoIgnore::unreadable(),
-            unreadable: true,
-        };
-        return cache_load(state, rel, loaded);
+        return unreadable_ignore(state, &rel, &ignore_path);
     }
     state.dirs.push(ScannedDir {
         kind: root.kind(),
-        rel: ignore_path.clone(),
+        rel: ignore_path.to_string_lossy().into_owned(),
         mtime_ns: mtime_from(&metadata),
     });
-    let mut options = OpenOptions::new();
-    options.read(true);
-    let file = match root.dir().open_with(&ignore_path, &options) {
-        Ok(file) => file,
-        Err(_) => {
-            let loaded = IgnoreLoad {
-                ignore: KinoIgnore::unreadable(),
-                unreadable: true,
-            };
-            return cache_load(state, rel, loaded);
-        }
-    };
+    if metadata.len() > MAX_IGNORE_BYTES {
+        return unreadable_ignore(state, &rel, &ignore_path);
+    }
     let owned = match std::os::fd::AsFd::as_fd(&file).try_clone_to_owned() {
         Ok(owned) => owned,
-        Err(_) => {
-            let loaded = IgnoreLoad {
-                ignore: KinoIgnore::unreadable(),
-                unreadable: true,
-            };
-            return cache_load(state, rel, loaded);
-        }
+        Err(_) => return unreadable_ignore(state, &rel, &ignore_path),
     };
-    let mut std_file = File::from(owned);
+    let std_file = File::from(owned);
     let mut bytes: Vec<u8> = Vec::new();
-    if std_file.read_to_end(&mut bytes).is_err() {
-        let loaded = IgnoreLoad {
-            ignore: KinoIgnore::unreadable(),
-            unreadable: true,
-        };
-        return cache_load(state, rel, loaded);
+    if std_file
+        .take(MAX_IGNORE_BYTES)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return unreadable_ignore(state, &rel, &ignore_path);
     }
-    let scope: Vec<String> = parts.iter().map(|part| part.to_lowercase()).collect();
+    let Some(scope) = path_scope(path) else {
+        return unreadable_ignore(state, &rel, &ignore_path);
+    };
     let loaded = IgnoreLoad {
         ignore: parse_kinoignore(&bytes, &scope),
         unreadable: false,
     };
-    cache_load(state, rel, loaded)
+    cache_load(state, &rel, loaded)
+}
+
+fn unreadable_ignore(state: &mut WalkState<'_>, rel: &str, ignore_path: &Path) -> IgnoreLoad {
+    warn!(
+        "ignoring unusable .kinoignore at {}; hiding its folder",
+        ignore_path.display()
+    );
+    cache_load(
+        state,
+        rel,
+        IgnoreLoad {
+            ignore: KinoIgnore::unreadable(),
+            unreadable: true,
+        },
+    )
+}
+
+fn path_scope(path: &Path) -> Option<Vec<String>> {
+    let parts = path_part_refs(path)?;
+    Some(parts.iter().map(|part| part.to_lowercase()).collect())
 }
 
 fn cache_load(state: &mut WalkState<'_>, rel: &str, loaded: IgnoreLoad) -> IgnoreLoad {
