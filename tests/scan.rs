@@ -1680,6 +1680,55 @@ fn rule_added_while_probing_hides_its_films_before_the_list_is_written() {
 }
 
 #[test]
+fn rules_of_a_library_folder_replaced_during_the_scan_count() {
+    let (_temp, movies, tv, state_path) = fixture();
+    write_sparse(&movies.join("a.mkv"), BIG);
+    write_sparse(&movies.join("b.mkv"), BIG);
+    write_sparse(&tv.join("old.mkv"), BIG);
+    let (scanner, counters, _stop) = build_scanner(&movies, &tv, &state_path, ProbeMode::Slow, "");
+    assert!(scanner.scan_once().published);
+    write_sparse(&tv.join("new.mkv"), BIG);
+    let probes = counters.probe_calls.load(Ordering::SeqCst);
+    let handle = std::thread::spawn(move || scanner.scan_once());
+    assert!(wait_until(
+        || counters.probe_calls.load(Ordering::SeqCst) > probes
+    ));
+    std::fs::rename(&movies, movies.with_extension("old")).unwrap();
+    std::fs::create_dir(&movies).unwrap();
+    write_text(&movies.join(".kinoignore"), "a.mkv\n");
+    assert!(handle.join().unwrap().published);
+    assert_eq!(
+        published_paths(&state_path),
+        vec!["b.mkv", "new.mkv", "old.mkv"]
+    );
+}
+
+#[test]
+fn library_that_vanishes_before_its_files_are_opened_keeps_its_films() {
+    let (_temp, movies, tv, state_path) = fixture();
+    write_sparse(&movies.join("disk/a.mkv"), BIG);
+    write_sparse(&movies.join("disk/z.mkv"), BIG);
+    write_sparse(&tv.join("old.mkv"), BIG);
+    let (scanner, counters, _stop) = build_scanner(&movies, &tv, &state_path, ProbeMode::Slow, "");
+    assert!(scanner.scan_once().published);
+    write_sparse(&movies.join("disk/m.mkv"), BIG);
+    let probes = counters.probe_calls.load(Ordering::SeqCst);
+    let films = vec!["disk/a.mkv", "disk/m.mkv", "disk/z.mkv", "old.mkv"];
+    std::thread::scope(|scope| {
+        let pass = scope.spawn(|| scanner.scan_once());
+        assert!(wait_until(
+            || counters.probe_calls.load(Ordering::SeqCst) > probes
+        ));
+        std::fs::remove_dir_all(movies.join("disk")).unwrap();
+        let summary = pass.join().unwrap();
+        assert!(summary.completed && summary.published);
+    });
+    assert_eq!(published_paths(&state_path), films);
+    assert!(scanner.scan_once().completed);
+    assert_eq!(published_paths(&state_path), films);
+}
+
+#[test]
 fn rule_added_while_the_disk_vanishes_hides_only_its_own_films() {
     let (_temp, movies, tv, state_path) = fixture();
     write_sparse(&movies.join("disk/Old/x.mkv"), BIG);
