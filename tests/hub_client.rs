@@ -17,10 +17,12 @@ use std::time::{Duration, Instant};
 use kino_donor::catalog::state::Publish;
 use kino_donor::config::Config;
 use kino_donor::hub::http::{Heartbeat, HubClient, HubError};
+use kino_donor::hub::pool::{PoolHandle, Supervisor, SupervisorCtx, TunnelHandler};
 use kino_donor::hub::tunnel::{
     ConnectError, TlsSetup, connect, connect_with_deadline, connect_with_timeouts,
     load_ca_certificates,
 };
+use kino_donor::shutdown::Stop;
 
 const TOKEN: &str = "tok-secret-abc123";
 
@@ -331,6 +333,31 @@ fn start_plain_tunnel_server() -> (u16, CapturedList) {
     (port, captured)
 }
 
+fn start_closing_tunnel_server() -> (u16, CapturedList) {
+    let listener = TcpListener::bind(("127.0.0.1", 0u16)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let captured: CapturedList = Arc::new(Mutex::new(Vec::new()));
+    let captured_inner = Arc::clone(&captured);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else {
+                continue;
+            };
+            let head = read_head(&mut stream);
+            captured_inner.lock().unwrap().push(Captured {
+                head,
+                body: Vec::new(),
+            });
+            let _ = stream.write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: vas3k-donor\r\nConnection: Upgrade\r\n\r\n",
+            );
+            let _ = stream.flush();
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+    });
+    (port, captured)
+}
+
 enum HttpResponse {
     Json {
         paused: bool,
@@ -372,6 +399,7 @@ fn start_http_server_on(
             captured_inner.lock().unwrap().push(Captured { head, body });
             if request_line.contains("/bridge/health") {
                 if matches!(&response, HttpResponse::TrickleHealth) {
+                    std::thread::sleep(Duration::from_secs(5));
                     if tls
                         .write_all(
                             b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 200\r\n\r\n",
@@ -873,7 +901,7 @@ fn hub_health_request_has_global_deadline() {
     let elapsed = started.elapsed();
     assert!(matches!(error, HubError::Transport(_)));
     assert!(elapsed >= Duration::from_secs(7), "elapsed: {elapsed:?}");
-    assert!(elapsed < Duration::from_secs(15), "elapsed: {elapsed:?}");
+    assert!(elapsed < Duration::from_secs(11), "elapsed: {elapsed:?}");
 }
 
 #[test]
@@ -931,6 +959,66 @@ fn install_capture_logger() {
         let _ = log::set_logger(&LOGGER);
         log::set_max_level(log::LevelFilter::Debug);
     });
+}
+
+struct RunningPool {
+    handle: PoolHandle,
+    stop: Stop,
+}
+
+impl Drop for RunningPool {
+    fn drop(&mut self) {
+        self.stop.request();
+        self.handle.notify();
+        let _ = self.handle.wait_stopped(Duration::from_secs(5));
+    }
+}
+
+fn start_closing_pool() -> (RunningPool, CapturedList) {
+    let (port, captured) = start_closing_tunnel_server();
+    let mut config = make_http_config("127.0.0.1", port, None);
+    config.pool_size = 1;
+    config.pool_backoff_base = Duration::from_millis(100);
+    config.pool_backoff_max = Duration::from_secs(1);
+    let tls = tls_for(&config);
+    let stop = Stop::new();
+    let handler: TunnelHandler = Arc::new(|_, _| {});
+    let handle = Supervisor::run(SupervisorCtx::new(
+        Arc::new(config),
+        tls,
+        stop.clone(),
+        Arc::new(|| true),
+        Arc::new(|| false),
+        handler,
+    ));
+    (RunningPool { handle, stop }, captured)
+}
+
+#[test]
+fn hub_short_lived_failures_are_logged_once_per_series() {
+    install_capture_logger();
+    CAPTURED_LOGS.lock().unwrap().clear();
+    let (_pool, captured) = start_closing_pool();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline && captured.lock().unwrap().len() < 10 {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(captured.lock().unwrap().len() >= 10);
+    std::thread::sleep(Duration::from_millis(200));
+    let logs = CAPTURED_LOGS.lock().unwrap();
+    let warnings = logs
+        .iter()
+        .filter(|entry| {
+            entry.starts_with("WARN") && entry.contains("hub tunnel ended before a command")
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(warnings.len(), 1, "logs: {logs:?}");
+    assert!(warnings[0].contains("(count: 1)"));
+    assert!(
+        !logs
+            .iter()
+            .any(|entry| entry.contains("connected after recovery"))
+    );
 }
 
 #[test]

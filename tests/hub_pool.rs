@@ -62,10 +62,20 @@ fn pool_state_counts_a_batch_as_one_failure_and_probes_once() {
     let probe = state.try_start_connect(probe_time).unwrap();
     assert!(probe.is_probe());
     assert!(state.connect_succeeded(probe_time, probe));
+    assert_eq!(state.phase(probe_time), PoolPhase::Probing);
+    assert_eq!(state.failures(), 1);
+    assert_eq!(state.idle(), 1);
+    assert_eq!(state.wanted(probe_time), 0);
+    assert_eq!(
+        state.next_wake(probe_time),
+        Some(probe_time + Duration::from_secs(5))
+    );
+    state.command_received(probe_time);
     assert_eq!(state.phase(probe_time), PoolPhase::Healthy);
     assert_eq!(state.failures(), 0);
-    assert_eq!(state.idle(), 1);
-    assert_eq!(state.wanted(probe_time), 3);
+    assert_eq!(state.idle(), 0);
+    assert_eq!(state.active(), 1);
+    assert_eq!(state.wanted(probe_time), 4);
 }
 
 #[test]
@@ -104,6 +114,27 @@ fn pool_state_exponential_delay_is_capped_and_factor_is_applied() {
 }
 
 #[test]
+fn pool_state_short_lived_probes_keep_exponential_backoff() {
+    let started = Instant::now();
+    let mut state = PoolState::new(
+        1,
+        Duration::from_secs(1),
+        Duration::from_secs(60),
+        Duration::from_secs(5),
+    );
+    let mut now = started;
+    for expected in [1, 2, 4, 8, 16, 32, 60, 60] {
+        let attempt = state.try_start_connect(now).unwrap();
+        assert!(state.connect_succeeded(now, attempt));
+        state.idle_ended(now);
+        let delay = state.short_idle_failed(now, 1.0);
+        assert_eq!(delay, Duration::from_secs(expected));
+        now += delay;
+    }
+    assert_eq!(state.failures(), 8);
+}
+
+#[test]
 fn pool_state_auth_pause_requires_a_successful_probe() {
     let started = Instant::now();
     let mut state = PoolState::new(
@@ -129,9 +160,19 @@ fn pool_state_auth_pause_requires_a_successful_probe() {
     let probe = state.try_start_connect(resumed).unwrap();
     assert!(probe.is_probe());
     assert!(state.connect_succeeded(resumed, probe));
+    assert_eq!(state.phase(resumed), PoolPhase::Probing);
+    assert_eq!(state.failures(), 1);
+    assert_eq!(state.idle(), 1);
+    assert_eq!(state.wanted(resumed), 0);
+    assert_eq!(
+        state.next_wake(resumed),
+        Some(resumed + Duration::from_secs(5))
+    );
+    state.idle_ended(resumed + Duration::from_secs(5));
     assert_eq!(state.phase(resumed), PoolPhase::Healthy);
     assert_eq!(state.failures(), 0);
-    assert_eq!(state.wanted(resumed), 2);
+    assert_eq!(state.idle(), 0);
+    assert_eq!(state.wanted(resumed), 3);
 }
 
 #[test]
@@ -475,7 +516,7 @@ fn hub_restart_restores_full_pool_with_short_base() {
     let pool = start_pool(config, never_blocked(), no_handler());
     assert!(wait_until(
         || pool.handle.idle() == 4,
-        Duration::from_secs(5)
+        Duration::from_secs(1)
     ));
 
     hub.set_mode(MODE_DROP);
@@ -484,7 +525,7 @@ fn hub_restart_restores_full_pool_with_short_base() {
     hub.set_mode(MODE_HOLD);
     assert!(wait_until(
         || pool.handle.idle() == 4,
-        Duration::from_secs(5)
+        Duration::from_secs(10)
     ));
 }
 
@@ -494,7 +535,7 @@ fn hub_short_lived_tunnels_back_off_reconnects() {
     let hub = MockHub::start(&cert, MODE_CLOSE);
     let mut config = make_config(&cert, hub.port);
     config.pool_size = 1;
-    config.pool_backoff_base = Duration::from_secs(1);
+    config.pool_backoff_base = Duration::from_millis(100);
     config.pool_backoff_max = Duration::from_secs(1);
     let _pool = start_pool(config, never_blocked(), no_handler());
     assert!(wait_until(
@@ -601,7 +642,7 @@ fn hub_auth_rejection_pauses_connects_until_auth_ok() {
     pool.handle.auth_ok();
     assert!(wait_until(
         || pool.handle.idle() == 2,
-        Duration::from_secs(5)
+        Duration::from_secs(10)
     ));
 }
 
