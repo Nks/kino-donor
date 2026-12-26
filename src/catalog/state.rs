@@ -171,6 +171,10 @@ impl StateDir {
         Some(index)
     }
 
+    pub(crate) fn has_list(&self) -> bool {
+        lock(&self.shared).publish.is_some()
+    }
+
     pub fn publish(&self) -> Option<Publish> {
         self.publish_at(Instant::now())
     }
@@ -548,6 +552,10 @@ impl CatalogWriter {
             generation,
             failed: false,
         })
+    }
+
+    pub(crate) fn index(&self) -> &Index {
+        &self.index
     }
 
     pub fn push(&mut self, record: &Record) -> io::Result<u64> {

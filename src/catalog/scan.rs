@@ -16,7 +16,7 @@ use crate::catalog::ignore::{
 use crate::catalog::index::{Entry, Index, SharedIndex};
 use crate::catalog::state::{CatalogWriter, Journal, JournalMap, Record, StateDir};
 use crate::config::Config;
-use crate::fsroot::{MediaRoot, Roots};
+use crate::fsroot::{FsError, MediaRoot, Roots};
 use crate::shutdown::Stop;
 use crate::types::{Kind, ProbeOutcome, ProviderIds, VIDEO_EXTENSIONS};
 
@@ -83,6 +83,7 @@ pub struct ScanSummary {
     pub published: bool,
     pub completed: bool,
     pub changed_meanwhile: bool,
+    pub newly_excluded: bool,
     pub aborted: bool,
 }
 
@@ -102,13 +103,7 @@ pub struct ScanCtx {
     pub end_pass: Box<dyn Fn(bool) + Send + Sync>,
 }
 
-#[derive(Clone, Copy, Debug)]
-enum FailedAt {
-    Unix(u64),
-    Monotonic(Instant),
-}
-
-type FailedMap = HashMap<(Kind, String), FailedAt>;
+type FailedMap = HashMap<(Kind, String), Instant>;
 
 #[derive(Debug, Default)]
 struct ScannerState {
@@ -152,6 +147,9 @@ struct Pass {
     set_aside: JournalMap,
     set_aside_grew: bool,
     failed: FailedMap,
+    failed_now: Vec<(Kind, String)>,
+    failed_before: Vec<(Kind, String)>,
+    last_failed_before: Option<Instant>,
     summary: ScanSummary,
 }
 
@@ -161,6 +159,15 @@ impl Pass {
             .extend(self.journal_map.extract_if(|(journaled, _, _, _), probe| {
                 *journaled == kind && matches!(probe, ProbeOutcome::Ok(_))
             }));
+    }
+
+    fn take_failed(&mut self) -> FailedMap {
+        let now = Instant::now();
+        let before = self.last_failed_before.unwrap_or(now);
+        let mut failed = std::mem::take(&mut self.failed);
+        failed.extend(self.failed_before.drain(..).map(|key| (key, before)));
+        failed.extend(self.failed_now.drain(..).map(|key| (key, now)));
+        failed
     }
 }
 
@@ -230,8 +237,23 @@ impl<'a> CatalogPlan<'a> {
         }
     }
 
+    fn any(&self, previous: &Index, mut test: impl FnMut(Kind, &str, u64) -> bool) -> bool {
+        if self.changed {
+            return self.writer.as_ref().is_ok_and(|writer| {
+                writer
+                    .index()
+                    .iter()
+                    .any(|((kind, rel), entry)| test(*kind, rel, entry.size))
+            });
+        }
+        let planned: HashSet<u64> = self.unwritten.iter().copied().collect();
+        previous.iter().any(|((kind, rel), entry)| {
+            planned.contains(&entry.offset) && test(*kind, rel, entry.size)
+        })
+    }
+
     fn finish(mut self, previous_len: usize, had_catalog: bool) -> std::io::Result<Option<Index>> {
-        if !self.changed && self.items == previous_len && had_catalog {
+        if !self.changed && self.items == previous_len && had_catalog && self.state.has_list() {
             return Ok(None);
         }
         self.start_writing();
@@ -376,7 +398,13 @@ impl Scanner {
             };
         }
         let started = Instant::now();
-        let summary = self.run_pass(|pass| self.scan_library(pass));
+        let summary = loop {
+            let summary = self.run_pass(|pass| self.scan_library(pass));
+            if !summary.newly_excluded {
+                break summary;
+            }
+            info!("Exclusion rules changed during the scan; scanning again");
+        };
         if summary.completed {
             if summary.excluded_dirs > 0 {
                 info!(
@@ -467,7 +495,7 @@ impl Scanner {
                     if entry.probe_failed
                         && let Some(record) = self.previous_record(entry)
                     {
-                        self.carry_failed(&mut pass.failed, &record);
+                        self.carry_failed(&mut pass, &record);
                     }
                     plan.keep(entry.offset);
                 }
@@ -491,7 +519,7 @@ impl Scanner {
                             && old.mtime_ns == file.mtime_ns
                             && !pass.journal_map.contains_key(&key) =>
                     {
-                        if read_refused(root, &key.1) {
+                        if read_refused(root, &key.1) && open_refused(root, &key.1) {
                             Checked::Unopened(key.1)
                         } else {
                             pass.summary.reused += 1;
@@ -499,7 +527,7 @@ impl Scanner {
                                 ids: (self.ctx.provider_ids)(root, &key.1, file.size),
                                 ..old.clone()
                             };
-                            self.carry_failed(&mut pass.failed, &record);
+                            self.carry_failed(&mut pass, &record);
                             Checked::Record(record)
                         }
                     }
@@ -536,7 +564,12 @@ impl Scanner {
             pass.summary.roots_failed = Kind::ALL.to_vec();
             return pass.summary;
         }
-        pass.summary.changed_meanwhile = !completed && self.dirs_changed(&dirs);
+        let changed = self.dirs_changed(&dirs);
+        if changed && self.hides_planned(&plan, &previous_index, &env_rules) {
+            pass.summary.newly_excluded = true;
+            return pass.summary;
+        }
+        pass.summary.changed_meanwhile = !completed && changed;
         let unsaved = lock(&self.state).saved_dirs != dirs;
         if unsaved && let Err(error) = self.ctx.state.save_dirs(&dirs) {
             warn!("cannot save the scanned folders: {error}");
@@ -562,7 +595,11 @@ impl Scanner {
                 ..ScanSummary::default()
             };
         }
-        self.run_pass(|pass| self.retry_files(pass, started))
+        let summary = self.run_pass(|pass| self.retry_files(pass, started));
+        if summary.newly_excluded {
+            return self.scan_once();
+        }
+        summary
     }
 
     fn retry_files(&self, mut pass: Pass, started: Instant) -> ScanSummary {
@@ -589,7 +626,7 @@ impl Scanner {
             let key = (kind, rel.to_owned());
             let known = lock(&self.state).failed.get(&key).copied();
             if let Some(at) = known
-                && failed_due(at, self.ctx.config.probe_fail_retry) > started
+                && at + self.ctx.config.probe_fail_retry > started
             {
                 pass.summary.reused += 1;
                 pass.failed.insert(key, at);
@@ -600,11 +637,11 @@ impl Scanner {
             let root = self.ctx.roots.get(kind);
             let Some(root) = root.filter(|root| root.dir().read_dir(".").is_ok()) else {
                 pass.summary.preserved += 1;
-                note_attempt(&mut pass.failed, key);
+                pass.failed_now.push(key);
                 plan.keep(entry.offset);
                 continue;
             };
-            if retry_path_excluded(&root, &env_rules, rel, entry.size) {
+            if path_excluded(&root, &mut new_walk_state(&env_rules), rel, entry.size) {
                 if let Some(parent) = Path::new(rel).parent().and_then(Path::to_str)
                     && !parent.is_empty()
                     && root.dir().read_dir(parent).is_err()
@@ -621,7 +658,7 @@ impl Scanner {
                 }
                 Checked::Unopened(_) => {
                     pass.summary.preserved += 1;
-                    note_attempt(&mut pass.failed, key);
+                    pass.failed_now.push(key);
                     plan.keep(entry.offset);
                 }
                 Checked::Record(record) if is_unchanged(old.as_ref(), &record) => {
@@ -629,6 +666,10 @@ impl Scanner {
                 }
                 Checked::Record(record) => plan.put(&record),
             }
+        }
+        if self.mtime_changed() && self.hides_planned(&plan, &previous_index, &env_rules) {
+            pass.summary.newly_excluded = true;
+            return pass.summary;
         }
         self.finish_pass(pass, plan, previous_index.len(), had_catalog, |state| {
             for key in locked_dirs {
@@ -662,7 +703,7 @@ impl Scanner {
         }
         {
             let mut guard = lock(&self.state);
-            guard.failed = std::mem::take(&mut pass.failed);
+            guard.failed = pass.take_failed();
             update(&mut guard);
         }
         if (pass.journal.is_some() || !pass.journal_map.is_empty() || pass.set_aside_grew)
@@ -704,6 +745,9 @@ impl Scanner {
                 (self.ctx.probe)(opened.file)
             }
         };
+        if fresh && matches!(probe, ProbeOutcome::Failed { .. }) && self.ctx.stop.is_set() {
+            return Checked::Aborted;
+        }
         let (kind, path, size, mtime_ns) = key;
         let ids = (self.ctx.provider_ids)(root, &path, size);
         let record = Record {
@@ -716,7 +760,7 @@ impl Scanner {
         };
         if matches!(&record.probe, ProbeOutcome::Failed { .. }) {
             pass.summary.probe_failures += 1;
-            note_attempt(&mut pass.failed, (record.kind, record.path.clone()));
+            pass.failed_now.push((record.kind, record.path.clone()));
         }
         if fresh
             && !is_unchanged(old, &record)
@@ -954,11 +998,34 @@ impl Scanner {
         }
     }
 
-    fn carry_failed(&self, failed: &mut FailedMap, record: &Record) {
+    fn hides_planned(&self, plan: &CatalogPlan<'_>, previous: &Index, env_rules: &[Rule]) -> bool {
+        let mut roots = HashMap::new();
+        for kind in Kind::ALL {
+            if let Some(root) = self.ctx.roots.get(kind) {
+                roots.insert(kind, (root, new_walk_state(env_rules)));
+            }
+        }
+        plan.any(previous, |kind, rel, size| {
+            roots
+                .get_mut(&kind)
+                .is_some_and(|(root, state)| path_excluded(root, state, rel, size))
+        })
+    }
+
+    fn carry_failed(&self, pass: &mut Pass, record: &Record) {
         if let ProbeOutcome::Failed { at_unix } = &record.probe {
             let key = (record.kind, record.path.clone());
             let known = lock(&self.state).failed.get(&key).copied();
-            failed.insert(key, known.unwrap_or(FailedAt::Unix(*at_unix)));
+            match known {
+                Some(at) => {
+                    pass.failed.insert(key, at);
+                }
+                None => {
+                    let at = saved_attempt(*at_unix, self.ctx.config.probe_fail_retry);
+                    pass.last_failed_before = pass.last_failed_before.max(Some(at));
+                    pass.failed_before.push(key);
+                }
+            }
         }
     }
 
@@ -996,7 +1063,7 @@ impl Scanner {
     fn failed_due_instant(&self) -> Option<Instant> {
         let retry = self.ctx.config.probe_fail_retry;
         let guard = lock(&self.state);
-        guard.failed.values().map(|at| failed_due(*at, retry)).min()
+        guard.failed.values().map(|at| *at + retry).min()
     }
 }
 
@@ -1426,6 +1493,13 @@ fn read_refused(root: &MediaRoot, rel: &str) -> bool {
     )
 }
 
+fn open_refused(root: &MediaRoot, rel: &str) -> bool {
+    matches!(
+        root.open_file(rel),
+        Err(FsError::NotFound | FsError::NotAllowed)
+    )
+}
+
 fn path_changed(root: &MediaRoot, rel: &str, saved: i64) -> bool {
     let path = Path::new(if rel.is_empty() { "." } else { rel });
     if saved == UNREADABLE_MTIME {
@@ -1609,11 +1683,10 @@ fn kept_path_excluded(
     target_is_excluded(root, state, known, &parts, size)
 }
 
-fn retry_path_excluded(root: &MediaRoot, env_rules: &[Rule], rel: &str, size: u64) -> bool {
-    let mut state = new_walk_state(env_rules);
+fn path_excluded(root: &MediaRoot, state: &mut WalkState<'_>, rel: &str, size: u64) -> bool {
     let mut excluded = |path: &Path| {
         path_part_refs(path)
-            .is_some_and(|parts| target_is_excluded(root, &mut state, path, &parts, size))
+            .is_some_and(|parts| target_is_excluded(root, state, path, &parts, size))
     };
     let rel = Path::new(rel);
     excluded(rel)
@@ -1621,26 +1694,13 @@ fn retry_path_excluded(root: &MediaRoot, env_rules: &[Rule], rel: &str, size: u6
             .is_some_and(|resolved| resolved != rel && excluded(&resolved))
 }
 
-fn note_attempt(failed: &mut FailedMap, key: (Kind, String)) {
-    failed.insert(key, FailedAt::Monotonic(Instant::now()));
-}
-
-fn failed_due(at: FailedAt, retry: Duration) -> Instant {
-    match at {
-        FailedAt::Unix(at_unix) => unix_due(at_unix, retry),
-        FailedAt::Monotonic(last) => last + retry,
-    }
-}
-
-fn unix_due(at_unix: u64, retry: Duration) -> Instant {
-    let due = UNIX_EPOCH
-        .checked_add(Duration::from_secs(at_unix))
-        .and_then(|base| base.checked_add(retry));
+fn saved_attempt(at_unix: u64, retry: Duration) -> Instant {
+    let since = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .saturating_sub(Duration::from_secs(at_unix));
     let now = Instant::now();
-    match due.map(|due| due.duration_since(SystemTime::now())) {
-        Some(Ok(remaining)) => now + remaining.min(retry),
-        _ => now.checked_sub(Duration::from_secs(1)).unwrap_or(now),
-    }
+    now.checked_sub(since.min(retry)).unwrap_or(now)
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
