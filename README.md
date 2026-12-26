@@ -4,7 +4,6 @@
 
 - **Small.** The agent needs about 7 MB of memory when idle and 11 MB with 8 streams. Reading film details and subtitles needs more for a short time.
 - **Locked down.** It only reads your library. It runs as a normal user in a read-only container.
-- **Your limits.** You set the speed, the number of streams, the traffic per day and month, and the hours.
 - **No surprises.** The command `scan` shows every file name before you publish it.
 
 ## Install
@@ -21,7 +20,7 @@ You need Linux (amd64 or arm64), Docker with Compose, and a donor token.
    nano donor_token.txt
    ```
 
-2. Change the two folders and the speed, then paste this:
+2. Change the two folders and the speed (in Mbps), then paste this:
 
    ```sh
    cat > .env <<'END'
@@ -63,25 +62,7 @@ If there is no released image yet, [build it yourself](#build-it-yourself).
 - The old cache is not used. The first scan reads the details of every film again.
 - Plex and Jellyfin databases are read only if you [set their path](docs/settings.md#library).
 
-## Your limits
-
-| Setting | What it does | Default | Example |
-| --- | --- | --- | --- |
-| `PLEDGED_MBPS` | Speed limit for all streams together, in Mbps. `0` means no limit. | `300` | `100` |
-| `MAX_ACTIVE_TRANSFERS` | Video streams at the same time. | `8` | `3` |
-| `DAILY_LIMIT_GB` | Traffic per day. `0` means no limit. | `0` | `50` |
-| `MONTHLY_LIMIT_GB` | Traffic per calendar month. `0` means no limit. | `0` | `500` |
-| `ACTIVE_HOURS` | Hours when it may run. Empty means always. | empty | `22:00-24:00,01:00-08:00` |
-| `TZ` | Your time zone, for the hours and the traffic. | `UTC` | `Europe/Berlin` |
-| `EXCLUDE_DIRS` | Folders or names that are never published. | empty | `Private,/Family/Videos` |
-
-Write them into `.env`. Only `EXCLUDE_DIRS` goes under `environment:` in `compose.yaml`, like all other settings. Then run `docker compose up -d` again.
-
-When a traffic limit is reached or the hours are over, the agent stops all streams and goes offline. It comes back by itself.
-
-All settings are in [docs/settings.md](docs/settings.md).
-
-### Commands
+## Commands
 
 ```sh
 docker compose exec kino-donor /kino-donor pause    # go offline, also after a restart
@@ -90,7 +71,9 @@ docker compose exec kino-donor /kino-donor stats    # state, traffic, speed, num
 docker compose exec kino-donor /kino-donor scan     # what is published, what is not, and why
 ```
 
-### Hide files with .kinoignore
+The speed, the traffic per day and month, the hours and all other settings, and how to change them, are in [docs/settings.md](docs/settings.md).
+
+## Hide files with .kinoignore
 
 Put a file named `.kinoignore` into any folder of the library. Its rules work for that folder and everything below.
 
@@ -101,7 +84,7 @@ Put a file named `.kinoignore` into any folder of the library. Its rules work fo
 
 This hides the folder `Private` and all files that end with `.private.mkv`. An empty `.kinoignore` hides its whole folder, but not at the top of the library. Write `*` there to hide everything.
 
-New requests for the file are refused at once. The name leaves the hub's list at the next check, normally within an hour.
+A new rule works at once: the agent refuses every new request for a hidden file. The name of a hidden file leaves the hub's list at the next check, normally within an hour.
 
 ## Security
 
@@ -116,7 +99,7 @@ New requests for the file are refused at once. The name leaves the hub's list at
 
 ### What this does not protect against
 
-- **The hub.** Its operator can download every listed file in full, within your limits.
+- **The hub.** Its operator can download every listed file in full.
 - **Your own mistakes.** Everything in the two folders that you do not exclude is published. A name that was sent cannot be taken back.
 - **A fault in the agent.** It could use your token and read the whole library, also hidden files. Its outgoing network is open: it could reach the Docker host and your home network. Landlock limits the TCP ports, but UDP stays open on most kernels.
 - **A full disk.** `/state` has no size limit. A fault could fill the disk behind it.
@@ -133,7 +116,7 @@ First look at the log: `docker compose logs kino-donor`.
 - **The container restarts all the time.** The log names the wrong setting, or says that the state cannot be opened. Then `/state` must be writable for `user:`.
 - **401 or 403.** The hub refuses the token. Correct `donor_token.txt`, then run `docker compose up -d --force-recreate`.
 - **`not_connected` in `stats`.** The hub cannot be reached. The agent keeps trying by itself.
-- **`offline` in `stats`.** You or one of your limits stopped it. The [reason](docs/settings.md#states-in-stats) stands beside it.
+- **`offline` in `stats`.** You paused it, or a setting stopped it. The [reason](docs/settings.md#states-in-stats) stands beside it.
 
 ## Build it yourself
 

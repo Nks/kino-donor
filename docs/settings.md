@@ -1,6 +1,6 @@
 # Settings
 
-This is the complete list. Most owners need only the settings in the [README](../README.md#your-limits).
+This is the complete list. You need only the token and your two folders; the rest has good defaults.
 
 `compose.yaml` takes these from `.env`: `MOVIES_HOST_DIR`, `TV_HOST_DIR`, `PLEDGED_MBPS`, `MAX_ACTIVE_TRANSFERS`, `DAILY_LIMIT_GB`, `MONTHLY_LIMIT_GB`, `ACTIVE_HOURS` and `TZ`. Add every other setting under `environment:` in `compose.yaml`. Run `docker compose up -d` after a change.
 
@@ -16,7 +16,7 @@ This is the complete list. Most owners need only the settings in the [README](..
 | --- | --- | --- |
 | `DONOR_TOKEN_FILE` | none; Compose: `/run/secrets/donor_token` | File with the token. It wins over `DONOR_TOKEN`. |
 | `DONOR_TOKEN` | none | The token itself. The file is safer: everybody who can inspect the container sees this value. |
-| `HUB_URL` | `https://kino.vas3k.cloud` | Address of the hub. |
+| `HUB_URL` | `https://kino.vas3k.cloud` | Address of the hub. Another hub can move the agent to the default address until the next restart, unless `HUB_CA_FILE` is set. |
 | `HUB_CA_FILE` | none | PEM file with your own certificate authorities for the hub. It replaces the built-in ones. |
 | `ALLOW_INSECURE_HTTP` | `false` | Allows an `http://` hub, for tests. The token is then sent without encryption. |
 
@@ -33,9 +33,11 @@ This is the complete list. Most owners need only the settings in the [README](..
 | `DAILY_LIMIT_GB` | `0` | Traffic per day in GB (10^9 bytes). `0` means no limit. |
 | `MONTHLY_LIMIT_GB` | `0` | Traffic per calendar month in GB. `0` means no limit. |
 | `ACTIVE_HOURS` | empty | Times such as `22:00-24:00,01:00-08:00`. The end is not included. A time can go over midnight. |
-| `TZ` | `UTC` | Time zone for the hours and the traffic. |
+| `TZ` | `UTC` | Time zone for the hours and the traffic, such as `Europe/London`. |
 
 Video, subtitles and error replies count as traffic. The film list and the regular status messages do not.
+
+When a traffic limit is reached or the hours end, the agent stops all streams and goes offline. It comes back by itself, up to a minute after the limit has ended.
 
 ## Library
 
@@ -45,7 +47,7 @@ Video, subtitles and error replies count as traffic. The film list and the regul
 | `TV_HOST_DIR` | `./media/tv` | Folder with series on your machine. Only `compose.yaml` reads it. |
 | `MOVIES_DIR` | `/media/movies` | Folder with films inside the container. |
 | `TV_DIR` | `/media/tv` | Folder with series inside the container. |
-| `EXCLUDE_DIRS` | empty | Names or paths that are not published, separated by commas. Capital letters do not matter. |
+| `EXCLUDE_DIRS` | empty | Names or paths that are not published, separated by commas, such as `Private,/Family/Videos`. Capital letters do not matter. |
 | `ROOT_MISSING_GRACE_SEC` | `21600` | How long the last list is kept when a media folder disappears while the agent runs. If the folder is missing at the start, its films leave the list. |
 | `PLEX_DB` | none | Plex database, read to find film numbers. |
 | `JELLYFIN_DB` | none | Jellyfin database, read to find film numbers. |
@@ -57,7 +59,7 @@ To use a database, mount its folder read-only and name the file:
       PLEX_DB: /plex/com.plexapp.plugins.library.db
     volumes:
       - type: bind
-        source: /srv/plex/databases
+        source: /srv/media/plex
         target: /plex
         read_only: true
 ```
@@ -85,6 +87,8 @@ Never published: files smaller than 1 MiB, hidden files, samples, extras and tra
 | `PROBE_CACHE_FLUSH_EVERY` | `25` | Number of films between two saves during a scan, at least 1. |
 | `CATALOG_REFRESH_INTERVAL_SEC` | `86400` | Time after which an unchanged list is sent again, at least 300. |
 | `PAUSED_CATALOG_RETRY_SEC` | `600` | Wait before the list is offered again when the hub does not take it, at least 60. |
+
+If the log says `media process ... is still there after the kill`, a disk does not answer. No other film is read until it does, so check the disk.
 
 ## Subtitles
 
