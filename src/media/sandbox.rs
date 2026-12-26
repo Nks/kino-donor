@@ -1,6 +1,6 @@
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::Read;
 use std::os::fd::AsFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -10,7 +10,6 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use landlock::{Access, Compatible, RulesetAttr, RulesetCreatedAttr};
 use rustix::process::{Resource, Rlimit, setrlimit};
 
 use crate::config::LandlockMode;
@@ -58,6 +57,8 @@ pub enum ChildError {
     OutputTooLarge,
 }
 
+static MEDIA_CHILD_LOCK: Mutex<()> = Mutex::new(());
+
 pub fn run(spec: ChildSpec) -> Result<ChildOutput, ChildError> {
     run_with_landlock(spec, LandlockMode::Auto)
 }
@@ -66,6 +67,10 @@ pub fn run_with_landlock(
     spec: ChildSpec,
     landlock: LandlockMode,
 ) -> Result<ChildOutput, ChildError> {
+    let _child_guard = match MEDIA_CHILD_LOCK.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
     let deadline = Instant::now()
         .checked_add(spec.timeout)
         .unwrap_or_else(Instant::now);
@@ -180,51 +185,6 @@ pub fn run_with_landlock(
 
 pub fn hide_from_children() {
     let _ = rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable);
-}
-
-pub fn landlock_abi() -> Option<u32> {
-    if !landlock_probe_fs() {
-        return None;
-    }
-    if landlock_probe_net() {
-        if landlock_probe_scope() {
-            Some(6)
-        } else {
-            Some(4)
-        }
-    } else {
-        Some(1)
-    }
-}
-
-fn landlock_probe_fs() -> bool {
-    landlock::Ruleset::default()
-        .set_compatibility(landlock::CompatLevel::HardRequirement)
-        .handle_access(landlock::AccessFs::ReadFile)
-        .map(|ruleset| ruleset.create().is_ok())
-        .unwrap_or(false)
-}
-
-fn landlock_probe_net() -> bool {
-    landlock::Ruleset::default()
-        .set_compatibility(landlock::CompatLevel::HardRequirement)
-        .handle_access(landlock::AccessFs::ReadFile)
-        .and_then(|ruleset| ruleset.handle_access(landlock::AccessNet::ConnectTcp))
-        .map(|ruleset| ruleset.create().is_ok())
-        .unwrap_or(false)
-}
-
-fn landlock_probe_scope() -> bool {
-    landlock::Ruleset::default()
-        .set_compatibility(landlock::CompatLevel::HardRequirement)
-        .handle_access(landlock::AccessFs::ReadFile)
-        .and_then(|ruleset| {
-            ruleset.scope(landlock::BitFlags::from(
-                landlock::Scope::AbstractUnixSocket,
-            ))
-        })
-        .map(|ruleset| ruleset.create().is_ok())
-        .unwrap_or(false)
 }
 
 #[doc(hidden)]
@@ -439,198 +399,18 @@ fn apply_landlock(
     out_dir: Option<&Path>,
     mode: LandlockMode,
 ) -> Result<(), String> {
-    if mode == LandlockMode::Off {
-        return Ok(());
-    }
-    let Some(abi_id) = landlock_abi() else {
-        if mode == LandlockMode::Auto {
-            return Ok(());
-        }
-        return Err("sandbox-exec: landlock is not supported by the kernel".to_owned());
+    let libraries = ["/lib", "/usr/lib", "/lib64", "/usr/lib64"].map(PathBuf::from);
+    let mut execute = vec![program.to_path_buf()];
+    execute.extend(libraries.iter().cloned());
+    let policy = crate::landlock::Policy {
+        read: libraries.to_vec(),
+        execute,
+        write: out_dir.map(Path::to_path_buf).into_iter().collect(),
+        ..Default::default()
     };
-    let mut scope_flags = landlock::BitFlags::<landlock::Scope>::EMPTY;
-    if abi_id >= 4 {
-        scope_flags |= landlock::BitFlags::from(landlock::Scope::Signal);
-    }
-    if abi_id >= 6 {
-        scope_flags |= landlock::BitFlags::from(landlock::Scope::AbstractUnixSocket);
-    }
-    let scope = if scope_flags.is_empty() {
-        None
-    } else {
-        Some(scope_flags)
-    };
-    let abi = match abi_id {
-        1 => landlock::ABI::V1,
-        4 => landlock::ABI::V4,
-        _ => landlock::ABI::V6,
-    };
-    let mut attempts: Vec<(bool, Option<landlock::BitFlags<landlock::Scope>>)> = Vec::new();
-    if scope.is_some() {
-        attempts.push((abi_id >= 4, scope));
-    }
-    attempts.push((abi_id >= 4, None));
-    attempts.push((false, None));
-    for (with_net, attempt_scope) in attempts {
-        if try_restrict(program, out_dir, abi, with_net, attempt_scope).is_ok() {
-            return Ok(());
-        }
-    }
-    Err("sandbox-exec: landlock ruleset could not be enforced".to_owned())
-}
-
-fn try_restrict(
-    program: &Path,
-    out_dir: Option<&Path>,
-    abi: landlock::ABI,
-    with_net: bool,
-    scope: Option<landlock::BitFlags<landlock::Scope>>,
-) -> Result<(), ()> {
-    let mut ruleset = landlock::Ruleset::default()
-        .handle_access(landlock::AccessFs::from_all(abi))
-        .map_err(|_| ())?;
-    if with_net {
-        ruleset = ruleset
-            .handle_access(landlock::AccessNet::from_all(abi))
-            .map_err(|_| ())?;
-    }
-    if let Some(scope) = scope {
-        ruleset = ruleset.scope(scope).map_err(|_| ())?;
-    }
-    let mut ruleset = ruleset.create().map_err(|_| ())?;
-    ruleset = add_rule(
-        ruleset,
-        program,
-        landlock::AccessFs::ReadFile | landlock::AccessFs::Execute,
-    )
-    .map_err(|_| ())?;
-    if has_interp(program) {
-        for dir in ["/lib", "/usr/lib", "/lib64", "/usr/lib64"] {
-            if std::fs::metadata(dir).is_ok() {
-                ruleset = add_rule(
-                    ruleset,
-                    Path::new(dir),
-                    landlock::AccessFs::ReadFile
-                        | landlock::AccessFs::ReadDir
-                        | landlock::AccessFs::Execute,
-                )
-                .map_err(|_| ())?;
-            }
-        }
-    }
-    if let Some(dir) = out_dir {
-        ruleset = add_rule(
-            ruleset,
-            dir,
-            landlock::AccessFs::ReadFile
-                | landlock::AccessFs::ReadDir
-                | landlock::AccessFs::WriteFile
-                | landlock::AccessFs::Truncate
-                | landlock::AccessFs::MakeReg,
-        )
-        .map_err(|_| ())?;
-    }
-    let status = ruleset.restrict_self().map_err(|_| ())?;
-    if status.ruleset != landlock::RulesetStatus::FullyEnforced {
-        return Err(());
-    }
-    Ok(())
-}
-
-fn has_interp(program: &Path) -> bool {
-    let Ok(mut file) = File::open(program) else {
-        return false;
-    };
-    let mut head = [0u8; 64];
-    if file.read_exact(&mut head).is_err() {
-        return false;
-    }
-    if head.first() != Some(&0x7f)
-        || head.get(1) != Some(&b'E')
-        || head.get(2) != Some(&b'L')
-        || head.get(3) != Some(&b'F')
-    {
-        return false;
-    }
-    let is_64 = head.get(4) == Some(&2);
-    let is_32 = head.get(4) == Some(&1);
-    if !is_64 && !is_32 {
-        return false;
-    }
-    let (phoff, phentsize, phnum) = if is_64 {
-        let Some(phoff) = u64_at(&head, 32) else {
-            return false;
-        };
-        let Some(phentsize) = u16_at(&head, 54) else {
-            return false;
-        };
-        let Some(phnum) = u16_at(&head, 56) else {
-            return false;
-        };
-        (phoff, u64::from(phentsize), usize::from(phnum))
-    } else {
-        let Some(phoff) = u32_at(&head, 28) else {
-            return false;
-        };
-        let Some(phentsize) = u16_at(&head, 42) else {
-            return false;
-        };
-        let Some(phnum) = u16_at(&head, 44) else {
-            return false;
-        };
-        (u64::from(phoff), u64::from(phentsize), usize::from(phnum))
-    };
-    if !(32..=256).contains(&phentsize) || !(1..=256).contains(&phnum) {
-        return false;
-    }
-    for index in 0..phnum {
-        let mut entry = vec![0u8; phentsize as usize];
-        if file
-            .seek(SeekFrom::Start(phoff + u64::from(index as u32) * phentsize))
-            .is_err()
-        {
-            return false;
-        }
-        if file.read_exact(&mut entry).is_err() {
-            return false;
-        }
-        if u32_at(&entry, 0) == Some(3) {
-            return true;
-        }
-    }
-    false
-}
-
-fn u16_at(bytes: &[u8], offset: usize) -> Option<u16> {
-    let slice = bytes.get(offset..offset.checked_add(2)?)?;
-    let mut arr = [0u8; 2];
-    arr.copy_from_slice(slice);
-    Some(u16::from_le_bytes(arr))
-}
-
-fn u32_at(bytes: &[u8], offset: usize) -> Option<u32> {
-    let slice = bytes.get(offset..offset.checked_add(4)?)?;
-    let mut arr = [0u8; 4];
-    arr.copy_from_slice(slice);
-    Some(u32::from_le_bytes(arr))
-}
-
-fn u64_at(bytes: &[u8], offset: usize) -> Option<u64> {
-    let slice = bytes.get(offset..offset.checked_add(8)?)?;
-    let mut arr = [0u8; 8];
-    arr.copy_from_slice(slice);
-    Some(u64::from_le_bytes(arr))
-}
-
-fn add_rule(
-    ruleset: landlock::RulesetCreated,
-    path: &Path,
-    access: landlock::BitFlags<landlock::AccessFs>,
-) -> Result<landlock::RulesetCreated, ()> {
-    let fd = landlock::PathFd::new(path).map_err(|_| ())?;
-    ruleset
-        .add_rule(landlock::PathBeneath::new(fd, access))
-        .map_err(|_| ())
+    crate::landlock::enforce(&policy, mode)
+        .map(|_| ())
+        .map_err(|error| format!("sandbox-exec: {error}"))
 }
 
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]

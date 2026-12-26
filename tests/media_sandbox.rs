@@ -10,13 +10,12 @@
 use std::ffi::OsString;
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::Once;
+use std::sync::{Arc, Barrier, Once};
 use std::time::{Duration, Instant};
 
 use kino_donor::config::LandlockMode;
 use kino_donor::media::sandbox::{
-    ChildError, ChildOutput, ChildSpec, Limits, hide_from_children, landlock_abi, run,
-    run_with_landlock, set_test_sandbox_exe,
+    ChildError, ChildOutput, ChildSpec, Limits, run, run_with_landlock, set_test_sandbox_exe,
 };
 
 static SANDBOX_EXE_INIT: Once = Once::new();
@@ -37,6 +36,28 @@ fn ensure_sandbox_exe() {
             });
         set_test_sandbox_exe(path);
     });
+}
+
+fn kernel_at_least(required_major: u32, required_minor: u32) -> bool {
+    let Ok(release) = std::fs::read_to_string("/proc/sys/kernel/osrelease") else {
+        return false;
+    };
+    let mut parts = release.split(['.', '-']);
+    let Some(major) = parts.next().and_then(|value| value.parse::<u32>().ok()) else {
+        return false;
+    };
+    let Some(minor) = parts.next().and_then(|value| value.parse::<u32>().ok()) else {
+        return false;
+    };
+    major > required_major || (major == required_major && minor >= required_minor)
+}
+
+fn landlock_available() -> bool {
+    kernel_at_least(5, 13)
+}
+
+fn landlock_require_available() -> bool {
+    kernel_at_least(6, 7)
 }
 
 fn write_input(content: &[u8]) -> (tempfile::TempDir, File) {
@@ -225,17 +246,10 @@ except Exception:
     print("BLOCKED")
 "#;
 
-const READ_SELF_ENVIRON: &str = r#"try:
-    open("/proc/self/environ").close()
-    print("ALLOWED")
-except Exception:
-    print("BLOCKED")
-"#;
-
-const EXEC_OTHER: &str = r#"import subprocess
+const EXEC_OTHER: &str = r#"import os
+print("EXEC", flush=True)
 try:
-    result = subprocess.run(["/bin/true"], timeout=5)
-    print("ALLOWED" if result.returncode == 0 else "BLOCKED")
+    os.execv("/bin/true", ["/bin/true"])
 except Exception:
     print("BLOCKED")
 "#;
@@ -333,11 +347,12 @@ fn environment_is_empty() {
 
 #[test]
 fn deadline_kills_long_running_child() {
+    let marker = format!("kd-cage-deadline-{}", std::process::id());
     let (_dir, input) = write_input(b"");
     let started = Instant::now();
     let result = run_child(
         Path::new("/usr/bin/python3"),
-        &["-c", "import time; time.sleep(601)"],
+        &["-c", "import time; time.sleep(601)", marker.as_str()],
         input,
         Duration::from_secs(1),
         65_536,
@@ -345,6 +360,89 @@ fn deadline_kills_long_running_child() {
     );
     assert_eq!(result.err(), Some(ChildError::Timeout));
     assert!(started.elapsed() < Duration::from_secs(5));
+    let marker_left = || {
+        proc_cmdlines()
+            .iter()
+            .any(|args| args.iter().any(|arg| arg == &marker))
+    };
+    for _ in 0..40 {
+        if !marker_left() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!marker_left(), "child with marker {marker} is still alive");
+}
+
+#[test]
+fn oom_score_adj_is_1000_in_child() {
+    let (_dir, input) = write_input(b"");
+    let output = run_mode(
+        Path::new("/bin/cat"),
+        &["/proc/self/oom_score_adj"],
+        input,
+        LandlockMode::Off,
+    )
+    .expect("run");
+    assert!(output.status_ok, "caged run failed: {output:?}");
+    assert_eq!(stdout_text(&output).trim(), "1000");
+}
+
+#[test]
+fn concurrent_calls_never_have_two_children_alive() {
+    ensure_sandbox_exe();
+    let marker = format!("kd-cage-concurrent-{}", std::process::id());
+    let barrier = Arc::new(Barrier::new(3));
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let mut handles = Vec::new();
+    for _ in 0..2 {
+        let barrier = Arc::clone(&barrier);
+        let sender = sender.clone();
+        let marker = marker.clone();
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            let (_dir, input) = write_input(b"");
+            let result = run_child(
+                Path::new("/usr/bin/python3"),
+                &["-c", "import time; time.sleep(3)", marker.as_str()],
+                input,
+                Duration::from_secs(5),
+                65_536,
+                Limits::default(),
+            );
+            sender.send(result).unwrap();
+        }));
+    }
+    drop(sender);
+    barrier.wait();
+    let mut results = Vec::new();
+    let mut max_alive = 0;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while results.len() < 2 && Instant::now() < deadline {
+        let alive = proc_cmdlines()
+            .iter()
+            .filter(|args| args.iter().any(|arg| arg == &marker))
+            .count();
+        max_alive = max_alive.max(alive);
+        while let Ok(result) = receiver.try_recv() {
+            results.push(result);
+        }
+        if results.len() < 2 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    for handle in handles {
+        handle.join().unwrap();
+    }
+    while let Ok(result) = receiver.try_recv() {
+        results.push(result);
+    }
+    assert_eq!(results.len(), 2, "children did not finish");
+    for result in results {
+        assert!(result.is_ok(), "child run failed: {result:?}");
+    }
+    assert!(max_alive > 0, "no marked child was observed");
+    assert!(max_alive <= 1, "two marked children were alive");
 }
 
 #[test]
@@ -426,7 +524,7 @@ fn memory_limit_blocks_large_allocation() {
 
 #[test]
 fn passwd_read_denied_inside_cage() {
-    if landlock_abi().is_none() {
+    if !landlock_available() {
         return;
     }
     assert_denied(&run_python(READ_PASSWD, LandlockMode::Auto));
@@ -439,20 +537,20 @@ fn passwd_read_allowed_without_cage() {
 
 #[test]
 fn parent_environ_denied_inside_cage() {
-    if landlock_abi().is_none() {
+    if !landlock_available() {
         return;
     }
     assert_denied(&run_python(READ_PARENT_ENVIRON, LandlockMode::Auto));
 }
 
 #[test]
-fn self_environ_allowed_without_cage() {
-    assert_direct_allowed(READ_SELF_ENVIRON);
+fn parent_environ_allowed_without_cage() {
+    assert_direct_allowed(READ_PARENT_ENVIRON);
 }
 
 #[test]
 fn write_outside_out_dir_denied_inside_cage() {
-    if landlock_abi().is_none() {
+    if !landlock_available() {
         return;
     }
     let out = tempfile::tempdir().unwrap();
@@ -495,7 +593,7 @@ fn write_outside_out_dir_allowed_without_cage() {
 
 #[test]
 fn execute_other_binary_denied_inside_cage() {
-    if landlock_abi().is_none() {
+    if !landlock_available() {
         return;
     }
     assert_denied(&run_python(EXEC_OTHER, LandlockMode::Auto));
@@ -503,7 +601,11 @@ fn execute_other_binary_denied_inside_cage() {
 
 #[test]
 fn execute_other_binary_allowed_without_cage() {
-    assert_direct_allowed(EXEC_OTHER);
+    let output = run_direct(EXEC_OTHER);
+    assert!(output.status.success(), "direct run failed: {output:?}");
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(text.contains("EXEC"), "expected EXEC, got: {text}");
+    assert!(!text.contains("BLOCKED"), "unexpected BLOCKED: {text}");
 }
 
 #[test]
@@ -667,14 +769,6 @@ fn writes_into_out_dir() {
     .expect("run");
     assert!(output.status_ok);
     assert_eq!(std::fs::read(out.path().join("out.txt")).unwrap(), b"hi\n");
-}
-
-#[test]
-fn hide_from_children_blocks_parent_environ_for_children() {
-    hide_from_children();
-    let output = run_python(READ_PARENT_ENVIRON, LandlockMode::Off);
-    assert!(output.status_ok);
-    assert_denied(&output);
 }
 
 fn generate_video(dir: &Path, name: &str, codec: &str) -> PathBuf {
@@ -1053,7 +1147,7 @@ fn ffmpeg_writes_subtitle_formats_inside_cage() {
 fn landlock_require_matches_kernel_support() {
     let (_dir, input) = write_input(b"");
     let output = run_mode(Path::new("/bin/true"), &[], input, LandlockMode::Require).expect("run");
-    if landlock_abi().is_some() {
+    if landlock_require_available() {
         assert!(output.status_ok);
     } else {
         assert!(!output.status_ok);

@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 
 fn main() -> std::process::ExitCode {
-    kino_donor::media::sandbox::hide_from_children();
     let mut args = std::env::args_os();
     let _ = args.next();
     if args
@@ -10,6 +9,7 @@ fn main() -> std::process::ExitCode {
     {
         return kino_donor::media::sandbox::exec_main(&args.collect::<Vec<_>>());
     }
+    kino_donor::media::sandbox::hide_from_children();
     println!("{}", env!("CARGO_PKG_VERSION"));
     std::process::ExitCode::SUCCESS
 }
