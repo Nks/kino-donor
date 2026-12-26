@@ -1,14 +1,14 @@
 use std::cell::Cell;
-use std::collections::VecDeque;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Component, Path};
 use std::sync::Arc;
 use std::time::Instant;
 
 use crate::app::App;
 use crate::catalog::ignore::is_excluded as excluded_by_rules;
+use crate::catalog::scan::read_ignore;
 use crate::fsroot::{FsError, MediaRoot, OpenFile, normalize_rel};
-use crate::media::subs::{self, SubsCtx, SubsReply};
+use crate::media::subs::{self, SubsCtx, SubsError, SubsReply};
 use crate::serve::command::{Command, WireError};
 use crate::serve::range::{RangeCtx, serve_file};
 use crate::types::Kind;
@@ -17,6 +17,10 @@ pub mod command;
 pub mod permits;
 pub mod range;
 pub mod ratelimit;
+
+const REPLY_BUFFER_BYTES: usize = 16 * 1024;
+const VIDEO_EXTENSIONS: [&str; 7] = ["mkv", "mp4", "m4v", "avi", "ts", "webm", "mov"];
+const SUBTITLE_EXTENSIONS: [&str; 4] = ["srt", "ass", "ssa", "vtt"];
 
 pub fn handle_line(app: &App, out: &mut dyn Write, line: &[u8]) -> io::Result<()> {
     let parsed = command::parse(line);
@@ -72,15 +76,8 @@ struct Prepared {
 }
 
 fn prepare(app: &App, kind: Kind, path: &str) -> Result<Prepared, WireError> {
-    let normalized = normalize_rel(path).ok_or(WireError::NotAllowed)?;
-    if app.index.load().get(kind, &normalized).is_none() {
-        return Err(WireError::NotAllowed);
-    }
     let root = app.roots.get(kind).ok_or(WireError::NotFound)?;
-    let resolved = resolve_path(&root, &normalized)?;
-    if path_excluded(app, &normalized) || path_excluded(app, &resolved) {
-        return Err(WireError::NotAllowed);
-    }
+    let resolved = authorize_path(app, root.as_ref(), kind, path, PathMode::Video, false, true)?;
     let opened = root.open_file(&resolved).map_err(fs_error)?;
     Ok(Prepared {
         root,
@@ -103,9 +100,19 @@ fn handle_range(
     path: &str,
     range: Result<(u64, u64), WireError>,
 ) -> io::Result<()> {
+    if inactive(app) {
+        return Ok(());
+    }
     let prepared = match prepare(app, kind, path) {
         Ok(prepared) => prepared,
-        Err(error) => return write_app_error(app, out, error),
+        Err(error) => {
+            let start = match range.as_ref() {
+                Ok(range) => range.0,
+                Err(_) => 0,
+            };
+            let mut access = AccessLog::new(app, kind, path, start);
+            return write_runtime_error(app, out, &mut access, error);
+        }
     };
     let range = match range {
         Ok(range) => range,
@@ -114,104 +121,85 @@ fn handle_range(
     if inactive(app) {
         return Ok(());
     }
-    let start = range.0;
-    let mut access = AccessLog::new(app, kind, path, start);
+    let mut access = AccessLog::new(app, kind, path, range.0);
+    let (range, header) = match plan_range(range, prepared.opened.size) {
+        Ok(plan) => plan,
+        Err(error) => return write_runtime_error(app, out, &mut access, error),
+    };
     let Some(_permit) = app.transfers.acquire(app.cfg.transfer_semaphore_timeout) else {
-        access.result = "busy".to_owned();
-        return write_app_error(app, out, WireError::Busy);
+        return write_runtime_error(app, out, &mut access, WireError::Busy);
     };
     if inactive(app) {
         access.result = "stopped".to_owned();
         return Ok(());
     }
     let written = Cell::new(0_u64);
-    match plan_range(range, prepared.opened.size) {
-        RangePlan::Error(error) => {
-            access.result = error.as_str().to_owned();
-            let line = error_line(error);
-            write_counted_reply(app, out, line.as_bytes(), &mut access)
+    let _ = app.limiter.consume(header.len(), &app.stop);
+    if inactive(app) {
+        access.result = "stopped".to_owned();
+        return Ok(());
+    }
+    let is_blocked = || app.usage.is_blocked();
+    let on_bytes = |_| {};
+    let ctx = RangeCtx {
+        limiter: &app.limiter,
+        throughput: &app.throughput,
+        stop: &app.stop,
+        is_blocked: &is_blocked,
+        on_bytes: &on_bytes,
+    };
+    let mut writer = RangeWriter {
+        app,
+        out,
+        written: &written,
+    };
+    let result = serve_file(
+        &prepared.opened.file,
+        prepared.opened.size,
+        range,
+        &mut writer,
+        &ctx,
+    );
+    access.bytes = written.get();
+    match result {
+        Ok(outcome) => {
+            let result = if outcome.complete {
+                "ok"
+            } else if inactive(app) {
+                "stopped"
+            } else {
+                "incomplete"
+            };
+            access.result = result.to_owned();
+            Ok(())
         }
-        RangePlan::Serve { range, header } => {
-            if inactive(app) {
-                access.result = "stopped".to_owned();
-                return Ok(());
-            }
-            let _ = app.limiter.consume(header.len(), &app.stop);
-            if inactive(app) {
-                access.result = "stopped".to_owned();
-                return Ok(());
-            }
-            let is_blocked = || app.usage.is_blocked();
-            let on_bytes = |_| {};
-            let ctx = RangeCtx {
-                limiter: &app.limiter,
-                throughput: &app.throughput,
-                stop: &app.stop,
-                is_blocked: &is_blocked,
-                on_bytes: &on_bytes,
-            };
-            let mut writer = RangeWriter {
-                app,
-                out,
-                written: &written,
-            };
-            let result = serve_file(
-                &prepared.opened.file,
-                prepared.opened.size,
-                range,
-                &mut writer,
-                &ctx,
-            );
-            access.bytes = written.get();
-            match result {
-                Ok(outcome) => {
-                    let result = if outcome.complete {
-                        "ok"
-                    } else if inactive(app) {
-                        "stopped"
-                    } else {
-                        "incomplete"
-                    };
-                    access.result = result.to_owned();
-                    Ok(())
-                }
-                Err(error) => {
-                    access.result = "io_error".to_owned();
-                    Err(error)
-                }
-            }
+        Err(error) => {
+            access.result = "io_error".to_owned();
+            Err(error)
         }
     }
 }
 
-enum RangePlan {
-    Serve { range: (u64, u64), header: String },
-    Error(WireError),
-}
-
-fn plan_range(range: (u64, u64), size: u64) -> RangePlan {
+fn plan_range(range: (u64, u64), size: u64) -> Result<((u64, u64), String), WireError> {
     let (start, end) = range;
     if end < start {
-        return RangePlan::Error(WireError::InvalidRange);
+        return Err(WireError::InvalidRange);
     }
     if size == 0 {
-        return RangePlan::Error(WireError::EmptyFile);
+        return Err(WireError::EmptyFile);
     }
     if start >= size {
-        return RangePlan::Error(WireError::RangeOutOfBounds);
+        return Err(WireError::RangeOutOfBounds);
     }
     let end = end.min(size - 1);
     let Some(length) = end
         .checked_sub(start)
         .and_then(|value| value.checked_add(1))
     else {
-        return RangePlan::Error(WireError::InvalidRange);
+        return Err(WireError::InvalidRange);
     };
     let header = format!("{{\"ok\": true, \"length\": {length}, \"total\": {size}}}\n");
-    RangePlan::Serve {
-        range: (start, end),
-        header,
-    }
+    Ok(((start, end), header))
 }
 
 struct RangeWriter<'a, 'b, 'c> {
@@ -241,49 +229,6 @@ impl Write for RangeWriter<'_, '_, '_> {
     }
 }
 
-struct CurrentSubs;
-struct AppSubs;
-
-trait CallSubs<C, R> {
-    fn call(self, app: &App, root: &MediaRoot, rel: &str, max_bytes: usize) -> R;
-}
-
-impl<F, R> CallSubs<CurrentSubs, R> for F
-where
-    F: for<'a, 'b, 'c, 'd> Fn(&'a SubsCtx<'b>, &'c MediaRoot, &'d str, usize) -> R,
-{
-    fn call(self, app: &App, root: &MediaRoot, rel: &str, max_bytes: usize) -> R {
-        let rules = &app.events.rules;
-        let is_excluded = |rel: &str, is_dir: bool| {
-            let parts = rel.split('/').collect::<Vec<_>>();
-            excluded_by_rules(&parts, rules, is_dir, None)
-        };
-        let ctx = SubsCtx {
-            config: &app.cfg,
-            stop: &app.stop,
-            failures: &app.events.failures,
-            is_excluded: &is_excluded,
-        };
-        (self)(&ctx, root, rel, max_bytes)
-    }
-}
-
-impl<F, R> CallSubs<AppSubs, R> for F
-where
-    F: for<'a, 'b, 'c> Fn(&'a App, &'b MediaRoot, &'c str, usize) -> R,
-{
-    fn call(self, app: &App, root: &MediaRoot, rel: &str, max_bytes: usize) -> R {
-        (self)(app, root, rel, max_bytes)
-    }
-}
-
-fn call_subs<F, C, R>(extract: F, app: &App, root: &MediaRoot, rel: &str, max_bytes: usize) -> R
-where
-    F: CallSubs<C, R>,
-{
-    extract.call(app, root, rel, max_bytes)
-}
-
 fn handle_subs(
     app: &App,
     out: &mut dyn Write,
@@ -291,9 +236,15 @@ fn handle_subs(
     path: &str,
     max_bytes: Result<usize, WireError>,
 ) -> io::Result<()> {
+    if inactive(app) {
+        return Ok(());
+    }
     let prepared = match prepare(app, kind, path) {
         Ok(prepared) => prepared,
-        Err(error) => return write_app_error(app, out, error),
+        Err(error) => {
+            let mut access = AccessLog::new(app, kind, path, 0);
+            return write_runtime_error(app, out, &mut access, error);
+        }
     };
     let max_bytes = match max_bytes {
         Ok(max_bytes) => max_bytes,
@@ -304,8 +255,7 @@ fn handle_subs(
     }
     let mut access = AccessLog::new(app, kind, path, 0);
     let Some(_permit) = app.subs.acquire(app.cfg.transfer_semaphore_timeout) else {
-        access.result = "busy".to_owned();
-        return write_app_error(app, out, WireError::Busy);
+        return write_runtime_error(app, out, &mut access, WireError::Busy);
     };
     if inactive(app) {
         access.result = "stopped".to_owned();
@@ -313,76 +263,113 @@ fn handle_subs(
     }
     let Prepared { root, path, opened } = prepared;
     drop(opened);
-    let outcome = call_subs(subs::extract, app, &root, &path, max_bytes).into_outcome();
-    match outcome {
-        SubsOutcome::Stopped => {
+    let is_excluded = |rel: &str, is_dir: bool| {
+        let mode = if is_dir {
+            PathMode::Any
+        } else if has_extension(rel, PathMode::Subtitle) {
+            PathMode::Subtitle
+        } else if has_extension(rel, PathMode::Video) {
+            PathMode::Video
+        } else {
+            PathMode::Any
+        };
+        authorize_path(app, root.as_ref(), kind, rel, mode, is_dir, false).is_err()
+    };
+    let ctx = SubsCtx {
+        config: &app.cfg,
+        stop: &app.stop,
+        failures: &app.failures,
+        is_excluded: &is_excluded,
+    };
+    match subs::extract(&ctx, root.as_ref(), &path, max_bytes) {
+        Err(SubsError::Stopped) => {
             access.result = "stopped".to_owned();
             Ok(())
         }
-        SubsOutcome::Error(error) => {
-            access.result = error.clone();
-            let encoded_error = match serde_json::to_string(&error) {
-                Ok(encoded) => encoded,
-                Err(error) => {
-                    access.result = "io_error".to_owned();
-                    return Err(io::Error::other(error));
-                }
-            };
-            let line = format!("{{\"ok\": false, \"error\": {encoded_error}}}\n");
-            write_counted_reply(app, out, line.as_bytes(), &mut access)
-        }
-        SubsOutcome::Reply(reply) => {
+        Ok(reply) => {
+            if reply.error == Some("stopped") {
+                access.result = "stopped".to_owned();
+                return Ok(());
+            }
             access.result = match reply.error {
                 Some(error) => error.to_owned(),
                 None => "ok".to_owned(),
             };
-            let mut encoded = Vec::new();
-            if let Err(error) = reply.write_json(&mut encoded) {
-                access.result = "io_error".to_owned();
-                return Err(error);
+            write_subs_reply(app, out, &mut access, &reply)
+        }
+    }
+}
+
+fn write_subs_reply(
+    app: &App,
+    out: &mut dyn Write,
+    access: &mut AccessLog<'_>,
+    reply: &SubsReply,
+) -> io::Result<()> {
+    let written = Cell::new(0_u64);
+    let complete = Cell::new(true);
+    let result = {
+        let mut writer = CountedWriter {
+            app,
+            out,
+            written: &written,
+            complete: &complete,
+        };
+        let mut buffered = io::BufWriter::with_capacity(REPLY_BUFFER_BYTES, &mut writer);
+        let result = reply.write_json(&mut buffered);
+        result.and_then(|_| buffered.flush())
+    };
+    access.bytes = written.get();
+    finish_counted(access, complete.get(), result)
+}
+
+struct CountedWriter<'a, 'b, 'c> {
+    app: &'a App,
+    out: &'b mut dyn Write,
+    written: &'c Cell<u64>,
+    complete: &'c Cell<bool>,
+}
+
+impl Write for CountedWriter<'_, '_, '_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.write_all(buf)?;
+        Ok(buf.len())
+    }
+
+    fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+        let chunk_size = self.app.limiter.chunk_size().max(1);
+        for chunk in buf.chunks(chunk_size) {
+            if inactive(self.app) {
+                self.complete.set(false);
+                return Ok(());
             }
-            write_counted_reply(app, out, &encoded, &mut access)
-        }
-    }
-}
-
-enum SubsOutcome {
-    Reply(SubsReply),
-    Stopped,
-    Error(String),
-}
-
-trait IntoSubsOutcome {
-    fn into_outcome(self) -> SubsOutcome;
-}
-
-impl IntoSubsOutcome for SubsReply {
-    fn into_outcome(self) -> SubsOutcome {
-        if self.error == Some("stopped") {
-            SubsOutcome::Stopped
-        } else {
-            SubsOutcome::Reply(self)
-        }
-    }
-}
-
-impl<E> IntoSubsOutcome for Result<SubsReply, E>
-where
-    E: std::fmt::Display,
-{
-    fn into_outcome(self) -> SubsOutcome {
-        match self {
-            Ok(reply) => reply.into_outcome(),
-            Err(error) => {
-                let error = error.to_string();
-                if error == "stopped" {
-                    SubsOutcome::Stopped
-                } else {
-                    SubsOutcome::Error(error)
-                }
+            let count = u64::try_from(chunk.len()).map_err(io::Error::other)?;
+            let _ = self.app.limiter.consume(chunk.len(), &self.app.stop);
+            if inactive(self.app) {
+                self.complete.set(false);
+                return Ok(());
             }
+            self.app.usage.add(count);
+            self.written.set(self.written.get().saturating_add(count));
+            self.out.write_all(chunk)?;
         }
+        Ok(())
     }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.out.flush()
+    }
+}
+
+fn write_runtime_error(
+    app: &App,
+    out: &mut dyn Write,
+    access: &mut AccessLog<'_>,
+    error: WireError,
+) -> io::Result<()> {
+    access.result = error.as_str().to_owned();
+    let line = error_line(error);
+    write_counted_reply(app, out, line.as_bytes(), access)
 }
 
 fn write_counted_reply(
@@ -392,46 +379,36 @@ fn write_counted_reply(
     access: &mut AccessLog<'_>,
 ) -> io::Result<()> {
     let written = Cell::new(0_u64);
-    let result = write_counted(app, out, bytes, &written);
+    let complete = Cell::new(true);
+    let result = {
+        let mut writer = CountedWriter {
+            app,
+            out,
+            written: &written,
+            complete: &complete,
+        };
+        writer.write_all(bytes).and_then(|_| writer.flush())
+    };
     access.bytes = written.get();
+    finish_counted(access, complete.get(), result)
+}
+
+fn finish_counted(
+    access: &mut AccessLog<'_>,
+    complete: bool,
+    result: io::Result<()>,
+) -> io::Result<()> {
+    if !complete {
+        access.result = "stopped".to_owned();
+        return Ok(());
+    }
     match result {
-        Ok(true) => Ok(()),
-        Ok(false) => {
-            access.result = "stopped".to_owned();
-            Ok(())
-        }
+        Ok(()) => Ok(()),
         Err(error) => {
             access.result = "io_error".to_owned();
             Err(error)
         }
     }
-}
-
-fn write_counted(
-    app: &App,
-    out: &mut dyn Write,
-    bytes: &[u8],
-    written: &Cell<u64>,
-) -> io::Result<bool> {
-    let chunk_size = app.limiter.chunk_size().max(1);
-    let mut complete = true;
-    for chunk in bytes.chunks(chunk_size) {
-        if inactive(app) {
-            complete = false;
-            break;
-        }
-        let count = u64::try_from(chunk.len()).map_err(io::Error::other)?;
-        let _ = app.limiter.consume(chunk.len(), &app.stop);
-        if inactive(app) {
-            complete = false;
-            break;
-        }
-        app.usage.add(count);
-        written.set(written.get().saturating_add(count));
-        out.write_all(chunk)?;
-    }
-    out.flush()?;
-    Ok(complete)
 }
 
 struct AccessLog<'a> {
@@ -449,7 +426,7 @@ impl<'a> AccessLog<'a> {
         Self {
             app,
             kind,
-            path: escape_log(path),
+            path: json_string(path),
             start,
             bytes: 0,
             started: Instant::now(),
@@ -460,7 +437,7 @@ impl<'a> AccessLog<'a> {
 
 impl Drop for AccessLog<'_> {
     fn drop(&mut self) {
-        if !self.app.access_log || !self.app.cfg.access_log {
+        if !self.app.cfg.access_log {
             return;
         }
         let duration = self.started.elapsed();
@@ -483,6 +460,13 @@ impl Drop for AccessLog<'_> {
     }
 }
 
+fn json_string(value: &str) -> String {
+    match serde_json::to_string(value) {
+        Ok(encoded) => encoded,
+        Err(_) => "\"\"".to_owned(),
+    }
+}
+
 fn escape_log(value: &str) -> String {
     let mut escaped = String::with_capacity(value.len());
     for character in value.chars() {
@@ -501,59 +485,175 @@ fn escape_log(value: &str) -> String {
     escaped
 }
 
-fn path_excluded(app: &App, path: &str) -> bool {
-    let parts = path.split('/').collect::<Vec<_>>();
-    excluded_by_rules(&parts, &app.events.rules, false, None)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PathMode {
+    Video,
+    Subtitle,
+    Any,
 }
 
-fn resolve_path(root: &MediaRoot, rel: &str) -> Result<String, WireError> {
-    let mut pending = rel.split('/').map(str::to_owned).collect::<VecDeque<_>>();
-    let mut parts = Vec::<String>::new();
-    let mut links = 0_usize;
-    while let Some(component) = pending.pop_front() {
-        match component.as_str() {
-            "" | "." => {}
-            ".." => {
-                parts.pop().ok_or(WireError::NotAllowed)?;
-            }
-            _ => {
-                let candidate = join_parts(&parts, &component);
-                let metadata = root
-                    .dir()
-                    .symlink_metadata(Path::new(&candidate))
-                    .map_err(resolve_error)?;
-                if metadata.file_type().is_symlink() {
-                    links += 1;
-                    if links > 40 {
-                        return Err(WireError::NotAllowed);
-                    }
-                    let target = root
-                        .dir()
-                        .read_link(Path::new(&candidate))
-                        .map_err(resolve_error)?;
-                    if target.is_absolute() {
-                        return Err(WireError::NotAllowed);
-                    }
-                    let target = target
-                        .into_os_string()
-                        .into_string()
-                        .map_err(|_| WireError::NotAllowed)?;
-                    let mut replacement = target
-                        .split('/')
-                        .map(str::to_owned)
-                        .collect::<VecDeque<_>>();
-                    replacement.append(&mut pending);
-                    pending = replacement;
-                } else {
-                    parts.push(component);
-                }
-            }
+fn authorize_path(
+    app: &App,
+    root: &MediaRoot,
+    kind: Kind,
+    requested: &str,
+    mode: PathMode,
+    is_dir: bool,
+    require_index: bool,
+) -> Result<String, WireError> {
+    let normalized = if requested.is_empty() || requested == "." {
+        if is_dir && mode == PathMode::Any {
+            String::new()
+        } else {
+            return Err(WireError::NotAllowed);
         }
+    } else {
+        normalize_rel(requested).ok_or(WireError::NotAllowed)?
+    };
+    let index = app.index.load();
+    if require_index && index.get(kind, &normalized).is_none() {
+        return Err(WireError::NotAllowed);
     }
-    if parts.is_empty() {
+    let resolved = canonical_relative(root, &normalized)?;
+    if resolved.contains('\\') {
+        return Err(WireError::NotAllowed);
+    }
+    if require_index && index.get(kind, &resolved).is_none() {
+        return Err(WireError::NotAllowed);
+    }
+    if !is_dir && (!has_extension(&normalized, mode) || !has_extension(&resolved, mode)) {
+        return Err(WireError::NotAllowed);
+    }
+    let requested_metadata = root
+        .dir()
+        .metadata(path_or_root(&normalized))
+        .map_err(resolve_error)?;
+    let resolved_metadata = root
+        .dir()
+        .metadata(path_or_root(&resolved))
+        .map_err(resolve_error)?;
+    let requested_type = requested_metadata.file_type();
+    let resolved_type = resolved_metadata.file_type();
+    if is_dir {
+        if !requested_type.is_dir() || !resolved_type.is_dir() {
+            return Err(WireError::NotFound);
+        }
+    } else if !requested_type.is_file() || !resolved_type.is_file() {
         return Err(WireError::NotFound);
     }
+    let size = resolved_metadata.len();
+    if path_excluded(app, root, &normalized, is_dir, size)
+        || path_excluded(app, root, &resolved, is_dir, size)
+    {
+        return Err(WireError::NotAllowed);
+    }
+    Ok(resolved)
+}
+
+fn canonical_relative(root: &MediaRoot, rel: &str) -> Result<String, WireError> {
+    let resolved = root
+        .dir()
+        .canonicalize(path_or_root(rel))
+        .map_err(resolve_error)?;
+    let root_path = root
+        .dir()
+        .canonicalize(Path::new("."))
+        .map_err(resolve_error)?;
+    let relative = if resolved.is_absolute() {
+        resolved
+            .strip_prefix(&root_path)
+            .map_err(|_| WireError::NotAllowed)?
+    } else {
+        resolved.as_path()
+    };
+    let mut parts = Vec::new();
+    for component in relative.components() {
+        match component {
+            Component::Normal(part) => {
+                let part = part.to_str().ok_or(WireError::NotAllowed)?;
+                if part.contains('\\') {
+                    return Err(WireError::NotAllowed);
+                }
+                parts.push(part);
+            }
+            Component::CurDir => {}
+            _ => return Err(WireError::NotAllowed),
+        }
+    }
     Ok(parts.join("/"))
+}
+
+fn path_or_root(path: &str) -> &Path {
+    if path.is_empty() {
+        Path::new(".")
+    } else {
+        Path::new(path)
+    }
+}
+
+fn path_parts(path: &str) -> Option<Vec<&str>> {
+    let mut parts = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => return None,
+            _ if part.contains('\\') || part.contains('\0') => return None,
+            _ => parts.push(part),
+        }
+    }
+    Some(parts)
+}
+
+fn ignore_folders(path: &str, is_dir: bool) -> Vec<String> {
+    let mut folders = vec![String::new()];
+    let mut current = String::new();
+    let mut parts = path.split('/').peekable();
+    while let Some(part) = parts.next() {
+        if part.is_empty() {
+            continue;
+        }
+        if !is_dir && parts.peek().is_none() {
+            break;
+        }
+        if !current.is_empty() {
+            current.push('/');
+        }
+        current.push_str(part);
+        folders.push(current.clone());
+    }
+    folders
+}
+
+fn path_excluded(app: &App, root: &MediaRoot, path: &str, is_dir: bool, size: u64) -> bool {
+    let Some(parts) = path_parts(path) else {
+        return true;
+    };
+    let mut rules = app.rules.clone();
+    for folder in ignore_folders(path, is_dir) {
+        let (mut loaded, _) = read_ignore(root, Path::new(&folder));
+        if loaded.unreadable {
+            return true;
+        }
+        if !folder.is_empty() && loaded.ignore.skip_all {
+            return true;
+        }
+        rules.append(&mut loaded.ignore.rules);
+    }
+    excluded_by_rules(&parts, &rules, is_dir, Some(size))
+}
+
+fn has_extension(path: &str, mode: PathMode) -> bool {
+    let extensions: &[&str] = match mode {
+        PathMode::Video => &VIDEO_EXTENSIONS,
+        PathMode::Subtitle => &SUBTITLE_EXTENSIONS,
+        PathMode::Any => return true,
+    };
+    let Some(extension) = Path::new(path).extension().and_then(|value| value.to_str()) else {
+        return false;
+    };
+    extensions
+        .iter()
+        .any(|candidate| candidate.eq_ignore_ascii_case(extension))
 }
 
 fn resolve_error(error: io::Error) -> WireError {
@@ -562,13 +662,4 @@ fn resolve_error(error: io::Error) -> WireError {
     } else {
         WireError::NotAllowed
     }
-}
-
-fn join_parts(parts: &[String], name: &str) -> String {
-    let mut result = parts.join("/");
-    if !result.is_empty() {
-        result.push('/');
-    }
-    result.push_str(name);
-    result
 }

@@ -303,7 +303,7 @@ fn dispatch_blocked_usage_stops_at_the_next_range_chunk() {
 }
 
 #[test]
-fn dispatch_busy_and_stop_do_not_count_or_write_payload() {
+fn dispatch_busy_is_counted_and_stop_does_not_write_payload() {
     let temp = tempfile::tempdir().unwrap();
     let app = single_file_app(&temp, "movie.mkv", b"abcdef".to_vec(), false, None);
     let permit = app.transfers.acquire(Duration::ZERO).unwrap();
@@ -311,13 +311,111 @@ fn dispatch_busy_and_stop_do_not_count_or_write_payload() {
     let mut output = Vec::new();
     handle_line(&app, &mut output, &range_command("movie.mkv", 0, 2)).unwrap();
     assert_eq!(output, b"{\"ok\": false, \"error\": \"busy\"}\n");
-    assert_eq!(app.usage.snapshot().day_bytes, before);
+    let busy_bytes = u64::try_from(output.len()).unwrap();
+    assert_eq!(app.usage.snapshot().day_bytes - before, busy_bytes);
     drop(permit);
+    let before = app.usage.snapshot().day_bytes;
     app.stop.request();
     let mut stopped = Vec::new();
     handle_line(&app, &mut stopped, &range_command("movie.mkv", 0, 2)).unwrap();
     assert!(stopped.is_empty());
     assert_eq!(app.usage.snapshot().day_bytes, before);
+}
+
+#[test]
+fn dispatch_published_link_must_resolve_to_indexed_video() {
+    let temp = tempfile::tempdir().unwrap();
+    let app = single_file_app(&temp, "movie.mkv", b"abcdef".to_vec(), false, None);
+    let movies = temp.path().join("movies");
+    fs::write(movies.join("private.mkv"), b"private").unwrap();
+    fs::remove_file(movies.join("movie.mkv")).unwrap();
+    std::os::unix::fs::symlink("private.mkv", movies.join("movie.mkv")).unwrap();
+    for command in [range_command("movie.mkv", 0, 2), subs_command("movie.mkv")] {
+        let mut output = Vec::new();
+        handle_line(&app, &mut output, &command).unwrap();
+        assert_eq!(output, b"{\"ok\": false, \"error\": \"not_allowed\"}\n");
+    }
+}
+
+#[test]
+fn dispatch_published_link_cannot_change_video_extension() {
+    let temp = tempfile::tempdir().unwrap();
+    let app = single_file_app(&temp, "movie.mkv", b"abcdef".to_vec(), false, None);
+    let movies = temp.path().join("movies");
+    fs::write(movies.join("notes.txt"), b"notes").unwrap();
+    fs::remove_file(movies.join("movie.mkv")).unwrap();
+    std::os::unix::fs::symlink("notes.txt", movies.join("movie.mkv")).unwrap();
+    let mut index = Index::new();
+    index.insert(
+        Kind::Movies,
+        "movie.mkv",
+        Entry {
+            size: 6,
+            mtime_ns: 0,
+            offset: 0,
+            probe_failed: false,
+        },
+    );
+    index.insert(
+        Kind::Movies,
+        "notes.txt",
+        Entry {
+            size: 5,
+            mtime_ns: 0,
+            offset: 0,
+            probe_failed: false,
+        },
+    );
+    app.index.store(index);
+    let mut output = Vec::new();
+    handle_line(&app, &mut output, &range_command("movie.mkv", 0, 2)).unwrap();
+    assert_eq!(output, b"{\"ok\": false, \"error\": \"not_allowed\"}\n");
+}
+
+#[test]
+fn dispatch_kinoignore_is_rechecked_for_range_and_subs() {
+    let temp = tempfile::tempdir().unwrap();
+    let app = single_file_app(&temp, "movie.mkv", b"abcdef".to_vec(), false, None);
+    fs::write(
+        temp.path().join("movies/.kinoignore"),
+        b"movie.mkv\n",
+    )
+    .unwrap();
+    for command in [range_command("movie.mkv", 0, 2), subs_command("movie.mkv")] {
+        let mut output = Vec::new();
+        handle_line(&app, &mut output, &command).unwrap();
+        assert_eq!(output, b"{\"ok\": false, \"error\": \"not_allowed\"}\n");
+    }
+}
+
+#[test]
+fn dispatch_kinoignore_filters_sidecars_after_index_load() {
+    let temp = tempfile::tempdir().unwrap();
+    let app = single_file_app(&temp, "movie.mkv", b"abcdef".to_vec(), false, None);
+    let movies = temp.path().join("movies");
+    fs::write(
+        movies.join("movie.en.srt"),
+        b"1\n00:00:00,000 --> 00:00:01,000\nHello\n",
+    )
+    .unwrap();
+    let mut before = Vec::new();
+    handle_line(&app, &mut before, &subs_command("movie.mkv")).unwrap();
+    assert!(String::from_utf8_lossy(&before).contains("\"source\": \"external\""));
+    fs::write(movies.join(".kinoignore"), b"movie.en.srt\n").unwrap();
+    let mut after = Vec::new();
+    handle_line(&app, &mut after, &subs_command("movie.mkv")).unwrap();
+    assert!(!String::from_utf8_lossy(&after).contains("\"source\": \"external\""));
+}
+
+#[test]
+fn dispatch_empty_file_is_planned_before_permits() {
+    let temp = tempfile::tempdir().unwrap();
+    let app = single_file_app(&temp, "empty.mkv", Vec::new(), false, None);
+    let _transfer_permit = app.transfers.acquire(Duration::ZERO).unwrap();
+    let _sub_permit = app.subs.acquire(Duration::ZERO).unwrap();
+    let mut output = Vec::new();
+    handle_line(&app, &mut output, &range_command("empty.mkv", 0, 0)).unwrap();
+    assert_eq!(output, b"{\"ok\": false, \"error\": \"empty_file\"}\n");
 }
 
 struct CaptureLogger {
@@ -328,6 +426,7 @@ static CAPTURE_LOGGER: CaptureLogger = CaptureLogger {
     records: Mutex::new(Vec::new()),
 };
 static LOGGER_ONCE: Once = Once::new();
+static ACCESS_LOG_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 impl log::Log for CaptureLogger {
     fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
@@ -370,6 +469,7 @@ fn take_access_records() -> Vec<String> {
 
 #[test]
 fn dispatch_access_log_escapes_newlines_and_honors_the_switch() {
+    let _guard = ACCESS_LOG_TEST_LOCK.lock().unwrap();
     install_capture_logger();
     take_access_records();
     let temp = tempfile::tempdir().unwrap();
@@ -385,4 +485,32 @@ fn dispatch_access_log_escapes_newlines_and_honors_the_switch() {
     let mut output = Vec::new();
     handle_line(&app, &mut output, &range_command("bad\nname.mkv", 0, 2)).unwrap();
     assert!(take_access_records().is_empty());
+}
+
+#[test]
+fn dispatch_access_log_quotes_paths_with_spaces() {
+    let _guard = ACCESS_LOG_TEST_LOCK.lock().unwrap();
+    install_capture_logger();
+    take_access_records();
+    let temp = tempfile::tempdir().unwrap();
+    let app = single_file_app(
+        &temp,
+        "x bytes=0 result=busy.mkv",
+        b"abcdef".to_vec(),
+        true,
+        None,
+    );
+    let _permit = app.transfers.acquire(Duration::ZERO).unwrap();
+    let mut output = Vec::new();
+    handle_line(
+        &app,
+        &mut output,
+        &range_command("x bytes=0 result=busy.mkv", 0, 2),
+    )
+    .unwrap();
+    assert_eq!(output, b"{\"ok\": false, \"error\": \"busy\"}\n");
+    let records = take_access_records();
+    assert_eq!(records.len(), 1);
+    assert!(records[0].contains("path=\"x bytes=0 result=busy.mkv\""));
+    assert!(records[0].contains("result=busy"));
 }

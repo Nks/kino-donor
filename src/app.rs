@@ -11,12 +11,6 @@ use crate::serve::ratelimit::{RateLimiter, Throughput};
 use crate::shutdown::Stop;
 use crate::usage::Usage;
 
-#[derive(Debug, Default)]
-pub struct Events {
-    pub failures: FailureMemory,
-    pub rules: Vec<Rule>,
-}
-
 pub struct App {
     pub cfg: Config,
     pub roots: Roots,
@@ -27,9 +21,9 @@ pub struct App {
     pub transfers: Permits,
     pub subs: Permits,
     pub stop: Stop,
-    pub events: Events,
+    pub failures: FailureMemory,
+    pub rules: Vec<Rule>,
     pub usage: Usage,
-    pub access_log: bool,
 }
 
 impl App {
@@ -40,11 +34,8 @@ impl App {
         if let Some(loaded) = state.load_index() {
             index.store(loaded);
         }
-        let events = Events {
-            failures: FailureMemory::new(),
-            rules: parse_env(&cfg.exclude_dirs),
-        };
-        let access_log = cfg.access_log;
+        let failures = FailureMemory::new();
+        let rules = parse_env(&cfg.exclude_dirs);
         let roots = Roots::open(&cfg);
         let limiter = RateLimiter::new(cfg.pledged_mbps, cfg.rate_limit_enabled);
         let throughput = Throughput::new();
@@ -61,9 +52,9 @@ impl App {
             transfers,
             subs,
             stop,
-            events,
+            failures,
+            rules,
             usage,
-            access_log,
         })
     }
 }
