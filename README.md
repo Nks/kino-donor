@@ -56,7 +56,7 @@ These variables keep their names and their meaning:
 
 What changes:
 
-- **Old cache files are not imported.** The first scan reads the details of every film again. `ALLOWLIST_CACHE` is ignored with a warning. `PROBE_CACHE` only names a folder: its parent is the state folder when `STATE_DIR` is not set.
+- **Old cache files are not imported.** The first scan reads the details of every film again. `ALLOWLIST_CACHE` is ignored with a warning. `PROBE_CACHE` only names a folder: its parent is the state folder when `STATE_DIR` is not set. A file directly in `/` then stops the start.
 - **Plex and Jellyfin databases are not searched for.** They are read only when `PLEX_DB` or `JELLYFIN_DB` names the file and you mount it, see below. They are read again with every scan.
 - **Wrong settings stop the start.** The Python agent used the default instead.
 - **The process is not root any more.** The image runs as 65532:65532 and `compose.yaml` as 1000:1000. As root the agent refuses to start, unless you set `ALLOW_ROOT=1`.
@@ -180,7 +180,7 @@ A `.kinoignore` file has one rule per line:
 ```
 
 - A rule without `/` is compared with every name in the folder and below. A rule with `/` at the start or in the middle is a path that begins at the folder of the file. A rule that ends with `/` counts only for folders.
-- `*` stands for any text, `?` for one character. Capital letters do not matter.
+- `*` stands for any text, `?` for one character, `[abc]` for one of these characters. Capital letters do not matter.
 - A line with only `*` hides everything in the folder.
 - An empty file hides its folder. In `MOVIES_DIR` or `TV_DIR` itself an empty file has no effect; use `*` there.
 - A file that cannot be used hides its folder, with a warning in the log. In `MOVIES_DIR` or `TV_DIR` itself it hides all of that library. This happens when the file cannot be read, is not UTF-8 text but UTF-16, is larger than 256 KB, has more than 1,000 rules, or has a rule longer than 1,024 characters, or when all rules in use need more than 32 MB of memory. `scan` then shows `unusable .kinoignore`. A byte order mark at the start of a UTF-8 file does no harm.
@@ -216,7 +216,7 @@ After a lost connection the agent always waits before it connects again, and the
 ### What leaves your machine
 
 - **The list:** for each film or episode whether it is a film or a series, the path inside the library folder, size, resolution, duration, bitrate, a flag if the details could not be read, IMDb, TMDB and TVDB numbers, and a fixed set of text tags from the file, such as title, comment, description and encoder. `scan` shows the paths; the tags you have to look at with a tool of your own.
-- **The heartbeat:** version, pledged and measured speed, response time and whether a scan is running. The token goes with every contact.
+- **The heartbeat:** version, pledged and measured speed, response time and whether a scan is running. The token goes with every heartbeat and every tunnel connection. Before each heartbeat a request without the token measures the response time.
 - **On request:** any part of any file on the list, and the text subtitles in the film or beside it.
 - **Always:** your IP address, and the times at which you are online.
 
@@ -244,8 +244,9 @@ Landlock is a part of the Linux kernel with which a program gives up rights for 
 | 5.13 and later | Files. Reading: the media folders, the folders of `PLEX_DB`, `JELLYFIN_DB` and `PROBE_CACHE` (only the file when it is directly in `/`), `HUB_CA_FILE`, `/etc/hosts` and `/etc/resolv.conf`. Writing: `STATE_DIR`, `TMPDIR`, `/dev/null` and existing files in `/proc`. Running: `ffmpeg`, `ffprobe` and itself. |
 | 6.7 and later | Also TCP: connections only to the port of the hub, port 53 and, unless `HUB_CA_FILE` is set, port 443; no listening. The limit is on the port, not on the address. |
 | 6.12 and later | Also signals and abstract sockets to processes outside. |
+| Those that show `abi=10` in the log | Also UDP: sending only to port 53. |
 
-`LANDLOCK=auto` takes what the kernel offers and continues without the rest. `LANDLOCK=require` refuses to start when the limits for files and TCP are not both there. `LANDLOCK=off` switches it off, also for `ffmpeg` and `ffprobe`. The line that begins with `landlock:` in the log shows what is in force. Landlock can also be missing on a new kernel, when it is not built in or not enabled, or when the container runtime blocks its system calls.
+`LANDLOCK=auto` takes what the kernel offers and continues without the rest. `LANDLOCK=require` refuses to start when the limits for files and TCP are not both there. `LANDLOCK=off` switches it off, also for `ffmpeg` and `ffprobe`. The line with `landlock:` in the log shows what is in force. Landlock can also be missing on a new kernel, when it is not built in or not enabled, or when the container runtime blocks its system calls.
 
 ### ffmpeg and ffprobe
 
@@ -263,13 +264,13 @@ Landlock is a part of the Linux kernel with which a program gives up rights for 
 - **The hub's operator** sees the list and your IP address, can ask for every listed file in full, and can use all the bandwidth and quota that you allow.
 - **Listing the wrong thing.** Whatever is in the two folders and not excluded is published. What was sent once cannot be taken back.
 - **A fault in the kernel or in Docker.** All of the above depends on them.
-- **A fault in the agent itself.** The agent holds the token and can read the whole media folders, also excluded files, and the databases you mount. It could also reach the services of the Docker host itself and other machines on your network: over TCP on the ports in the table above where Landlock limits them, else on every port; over UDP on every port, because these kernels do not limit UDP.
+- **A fault in the agent itself.** The agent holds the token and can read the whole media folders, also excluded files, and the databases you mount. It could also reach the services of the Docker host itself and other machines on your network: over TCP on the ports in the table above where Landlock limits them, else on every port; over UDP on port 53 where the log shows `abi=10`, else on every port.
 - **A full disk.** `/state` has no size limit. The agent needs little space there, but a fault in it could fill the disk that holds the volume. Put the volume where a full disk does no harm, or on a file system with a quota.
 - **Someone with access to Docker on your machine**, who can read the token and change every setting.
 
 ## All variables
 
-An empty value means the default. Times are in seconds. A value that cannot be read stops the start with exit code 2; a number outside its range is moved to the nearest limit, with a warning. No folder or file setting can be `/` itself; this also stops the start. Switches take `1`/`0`, `true`/`false`, `yes`/`no` and `on`/`off`.
+An empty value means the default. Times are in seconds. A value that cannot be read stops the start with exit code 2, and so does a negative speed or quota. Any other number outside its range is moved to the nearest limit, with a warning; no time can be longer than 366 days. No folder or file setting can be `/` itself; this also stops the start. Switches take `1`/`0`, `true`/`false`, `yes`/`no` and `on`/`off`.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
@@ -300,7 +301,7 @@ An empty value means the default. Times are in seconds. A value that cannot be r
 | `MTIME_CHECK_INTERVAL_SEC` | `3600` | Time between quick checks for changed folders, at least 30. |
 | `CATALOG_REFRESH_INTERVAL_SEC` | `86400` | Time after which an unchanged list is sent again, at least 300. |
 | `PAUSED_CATALOG_RETRY_SEC` | `600` | Wait before the list is offered again while the hub has the donor paused, at least 60. |
-| `ROOT_MISSING_GRACE_SEC` | `21600` | How long the last list is kept when `MOVIES_DIR` or `TV_DIR` is missing, unreadable or without any video. Only while the agent runs: after a restart nothing of such a folder is sent. |
+| `ROOT_MISSING_GRACE_SEC` | `21600` | How long the last list is kept when `MOVIES_DIR` or `TV_DIR` is missing, unreadable or without any video. Only for a folder in which the agent has found a video since its start; of any other such folder nothing is sent. |
 | `SCAN_YIELD_TO_STREAMS` | `true` | Slow the scan down while transfers run. |
 | `PLEX_DB` | not set | Plex database, read for film numbers with every scan. |
 | `JELLYFIN_DB` | not set | Jellyfin database, read for film numbers with every scan. |
@@ -315,7 +316,7 @@ An empty value means the default. Times are in seconds. A value that cannot be r
 | `FFPROBE_PATH` | `/usr/local/bin/ffprobe` | Full path of `ffprobe`. |
 | `STATE_DIR` | `/state` | Folder for the list, the counters and the pause. |
 | `TMPDIR` | `/tmp` | Folder for temporary files and the status file. |
-| `PROBE_CACHE` | not set | Old setting. Its parent folder is used when `STATE_DIR` is not set. |
+| `PROBE_CACHE` | not set | Old setting. Its parent folder is used when `STATE_DIR` is not set; that folder must not be `/`. |
 | `ALLOWLIST_CACHE` | not set | Old setting. Ignored with a warning. |
 | `LANDLOCK` | `auto` | `auto`, `require` or `off`. |
 | `ALLOW_ROOT` | `false` | Allow running as root. |
@@ -420,10 +421,11 @@ You then have to change it by hand for every update. The signature says where th
 ## Troubleshooting
 
 - **Is the list sent?** After each scan the log has a line such as `Catalog scan finished: 8 media files in 12.3s`, and after a new list has reached the hub `Published catalog (8 files, RTT 41.2 ms)`. The first scan of a large library takes long, because it reads the details of every film; until it ends there is no list to send. `Hub paused catalog ingest` means that the hub does not take the list now; the agent offers it again later.
-- **The library is empty or films are missing.** Look at the number of files in `Catalog scan finished`, and run `check-config` and `scan`. The log also names what is wrong: `no media root is mounted yet`, `media root movies missing or empty`, `unreadable media path` or `ignoring unusable .kinoignore`. Most often the user in `user:` cannot read the files or enter a folder, or the disk was mounted after the container had started; then restart the container. When a folder disappears while the agent runs, its last list is kept for six hours (`ROOT_MISSING_GRACE_SEC`). After a restart nothing of a missing folder is sent, so its films leave the hub's list until the folder is back.
+- **The library is empty or films are missing.** Look at the number of files in `Catalog scan finished`, and run `check-config` and `scan`. The log also names what is wrong: `no media root is mounted yet`, `media root movies missing or empty`, `unreadable media path` or `ignoring unusable .kinoignore`. Most often the user in `user:` cannot read the files or enter a folder, or the disk was mounted after the container had started; then restart the container. When a folder disappears after the agent has found videos in it, its last list is kept for six hours (`ROOT_MISSING_GRACE_SEC`). When it is already missing or empty at the start, its films leave the hub's list until it is back, and the log has a line such as `no video found in media root movies since the start; leaving out its 812 saved files`. When neither folder can be opened at the start, the agent sends no list at all and tries again within about a minute.
 - **The container restarts again and again and the log says that the application state could not be opened.** `STATE_DIR` must be writable for the user in `user:`. This happens when the state volume was used by another user before. Change its owner or use a new volume; a new volume means a new scan and counters at zero.
 - **The state becomes unwritable later**, for example on a full disk. With a quota set the agent goes offline until it can write again; `stats` names the reason.
 - **`stats` says `not_connected`.** The log says why: `Heartbeat failed` and `hub tunnel connect failed` give the error, for example when the hub is down or its name cannot be found. The agent keeps trying; `hub tunnel connected after recovery` shows that it is back. `hub authentication rejected` is the next point.
+- **`media process ... is still there after the kill`.** A disk does not answer, and `ffmpeg` or `ffprobe` hangs in it. Until that process ends no other film is read: new films are listed without details and tried again later, and requests for subtitles inside films are answered as busy. Check the disk or the network share.
 - **401 or 403.** The hub refuses the token. Check that `donor_token.txt` holds the current token and nothing else, and that `user:` can read it. After a change run `docker compose up -d --force-recreate`. The agent tries again by itself after about five minutes.
 - **An old NAS kernel without Landlock.** With `LANDLOCK=auto` the agent runs, and `check-config` and the `landlock:` line in the log show what is missing. The container's limits and seccomp stay. `LANDLOCK=require` does not start on such a kernel.
 - **Exit code 2 at the start.** A setting has a value that cannot be read or is not allowed; the message names the variable and the reason.
