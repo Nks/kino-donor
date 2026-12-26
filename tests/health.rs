@@ -130,6 +130,7 @@ fn status_names_a_reason_as_the_text_output_does() {
         PauseReason::MonthlyQuota,
         PauseReason::OutsideHours,
         PauseReason::StateUnwritable,
+        PauseReason::Returning,
     ] {
         assert_eq!(serde_json::to_value(reason).unwrap(), reason.as_str());
     }

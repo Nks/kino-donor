@@ -13,7 +13,7 @@ use crate::fsroot::{FileId, FsError, MediaRoot, OpenFile, normalize_rel};
 use crate::media::subs::{self, SubsCtx, SubsError, SubsReply};
 use crate::serve::command::{Command, WireError};
 use crate::serve::range::{RangeCtx, RangeOutcome, serve_file};
-use crate::types::{Kind, VIDEO_EXTENSIONS};
+use crate::types::{Kind, VIDEO_EXTENSIONS, Verdict};
 
 pub mod command;
 pub mod permits;
@@ -27,7 +27,7 @@ pub fn handle_line(
     app: &App,
     out: &mut dyn Write,
     line: &[u8],
-    accepted: &dyn Fn(),
+    judge: &dyn Fn(Verdict),
 ) -> io::Result<()> {
     let parsed = command::parse(line);
     if inactive(app) {
@@ -35,25 +35,23 @@ pub fn handle_line(
     }
     let command = match parsed {
         Ok(command) => command,
-        Err(error) => return write_app_error(app, out, error),
+        Err(error) => return write_app_error(app, out, error, judge),
     };
     match command {
         Command::Ping => {
             if inactive(app) {
                 return Ok(());
             }
-            accepted();
+            judge(Verdict::Accepted);
             out.write_all(b"{\"ok\": true, \"pong\": true}\n")?;
             out.flush()
         }
-        Command::Range { kind, path, range } => {
-            handle_range(app, out, kind, &path, range, accepted)
-        }
+        Command::Range { kind, path, range } => handle_range(app, out, kind, &path, range, judge),
         Command::ExtractSubs {
             kind,
             path,
             max_bytes,
-        } => handle_subs(app, out, kind, &path, max_bytes, accepted),
+        } => handle_subs(app, out, kind, &path, max_bytes, judge),
     }
 }
 
@@ -61,10 +59,16 @@ fn inactive(app: &App) -> bool {
     app.stop.is_set() || app.usage.blocked().is_some()
 }
 
-fn write_app_error(app: &App, out: &mut dyn Write, error: WireError) -> io::Result<()> {
+fn write_app_error(
+    app: &App,
+    out: &mut dyn Write,
+    error: WireError,
+    judge: &dyn Fn(Verdict),
+) -> io::Result<()> {
     if inactive(app) {
         return Ok(());
     }
+    judge(error.verdict());
     write_error(out, error)
 }
 
@@ -116,7 +120,7 @@ fn handle_range(
     kind: Kind,
     path: &str,
     range: Result<(u64, u64), WireError>,
-    accepted: &dyn Fn(),
+    judge: &dyn Fn(Verdict),
 ) -> io::Result<()> {
     if inactive(app) {
         return Ok(());
@@ -129,12 +133,13 @@ fn handle_range(
                 Err(_) => 0,
             };
             let mut access = AccessLog::new(app, kind, path, start);
+            judge(error.verdict());
             return write_runtime_error(app, out, &mut access, error);
         }
     };
     let range = match range {
         Ok(range) => range,
-        Err(error) => return write_app_error(app, out, error),
+        Err(error) => return write_app_error(app, out, error, judge),
     };
     if inactive(app) {
         return Ok(());
@@ -142,9 +147,12 @@ fn handle_range(
     let mut access = AccessLog::new(app, kind, path, range.0);
     let (range, header) = match plan_range(range, prepared.opened.size) {
         Ok(plan) => plan,
-        Err(error) => return write_runtime_error(app, out, &mut access, error),
+        Err(error) => {
+            judge(error.verdict());
+            return write_runtime_error(app, out, &mut access, error);
+        }
     };
-    accepted();
+    judge(Verdict::Accepted);
     let Some(_permit) = app.transfers.acquire(app.cfg.transfer_semaphore_timeout) else {
         return write_runtime_error(app, out, &mut access, WireError::Busy);
     };
@@ -269,7 +277,7 @@ fn handle_subs(
     kind: Kind,
     path: &str,
     max_bytes: Result<usize, WireError>,
-    accepted: &dyn Fn(),
+    judge: &dyn Fn(Verdict),
 ) -> io::Result<()> {
     if inactive(app) {
         return Ok(());
@@ -278,18 +286,19 @@ fn handle_subs(
         Ok(prepared) => prepared,
         Err(error) => {
             let mut access = AccessLog::new(app, kind, path, 0);
+            judge(error.verdict());
             return write_runtime_error(app, out, &mut access, error);
         }
     };
     let max_bytes = match max_bytes {
         Ok(max_bytes) => max_bytes,
-        Err(error) => return write_app_error(app, out, error),
+        Err(error) => return write_app_error(app, out, error, judge),
     };
     if inactive(app) {
         return Ok(());
     }
     let mut access = AccessLog::new(app, kind, path, 0);
-    accepted();
+    judge(Verdict::Accepted);
     let Some(_permit) = app.subs.acquire(app.cfg.transfer_semaphore_timeout) else {
         return write_runtime_error(app, out, &mut access, WireError::Busy);
     };

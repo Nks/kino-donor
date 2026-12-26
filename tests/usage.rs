@@ -563,3 +563,83 @@ fn only_the_newest_sixty_four_days_are_kept() {
     assert_eq!(object_after.len(), 64);
     assert!(object_after.contains_key("2025-12-01"));
 }
+
+fn reasons_after(usage: &Usage, clock: &ManualClock, seconds: u64) -> Vec<PauseReason> {
+    clock.advance(Duration::from_secs(seconds));
+    usage.tick();
+    usage.reasons()
+}
+
+fn usage_at_the_end_of_a_block(directory: &Path, random: f64) -> (Usage, ManualClock) {
+    let config = config(directory, &[("ACTIVE_HOURS", "08:00-10:00")]);
+    let clock = ManualClock::new(ts("2026-01-01T07:59:59Z"));
+    clock.set_random(random);
+    let usage = open_at(&config, &clock);
+    assert_eq!(usage.blocked(), Some(PauseReason::OutsideHours));
+    clock.set(ts("2026-01-01T08:00:00Z"));
+    (usage, clock)
+}
+
+#[test]
+fn the_return_after_the_active_hours_begin_is_spread_over_a_minute() {
+    for (random, wait) in [(0.25, 15), (1.0, 60)] {
+        let directory = tempdir().expect("temporary directory");
+        let (usage, clock) = usage_at_the_end_of_a_block(directory.path(), random);
+        assert_eq!(reasons_after(&usage, &clock, 0), [PauseReason::Returning]);
+        clock.set_random(0.0);
+        assert_eq!(
+            reasons_after(&usage, &clock, wait - 1),
+            [PauseReason::Returning]
+        );
+        assert!(usage.is_blocked());
+        assert_eq!(reasons_after(&usage, &clock, 1), []);
+        clock.set_random(1.0);
+        assert_eq!(reasons_after(&usage, &clock, 1), []);
+    }
+}
+
+#[test]
+fn the_return_after_a_quota_is_spread_too() {
+    for (name, next) in [
+        ("DAILY_LIMIT_GB", "2026-01-02T00:00:00Z"),
+        ("MONTHLY_LIMIT_GB", "2026-02-01T00:00:00Z"),
+    ] {
+        let directory = tempdir().expect("temporary directory");
+        let config = config(directory.path(), &[(name, "1")]);
+        let clock = ManualClock::new(ts("2026-01-01T12:00:00Z"));
+        clock.set_random(0.5);
+        let usage = open_at(&config, &clock);
+        usage.add(1_000_000_000);
+        assert!(usage.is_blocked());
+        clock.set(ts(next));
+        assert_eq!(reasons_after(&usage, &clock, 29), [PauseReason::Returning]);
+        assert_eq!(reasons_after(&usage, &clock, 30), []);
+    }
+}
+
+#[test]
+fn the_owners_resume_is_never_delayed() {
+    let directory = tempdir().expect("temporary directory");
+    let (usage, clock) = usage_at_the_end_of_a_block(directory.path(), 1.0);
+    assert_eq!(reasons_after(&usage, &clock, 0), [PauseReason::Returning]);
+    fs::write(pause_path(directory.path()), b"").expect("pause");
+    assert_eq!(reasons_after(&usage, &clock, 1), [PauseReason::Owner]);
+    fs::remove_file(pause_path(directory.path())).expect("resume");
+    assert_eq!(reasons_after(&usage, &clock, 1), []);
+}
+
+#[test]
+fn a_new_block_during_the_return_starts_a_new_wait() {
+    let directory = tempdir().expect("temporary directory");
+    let (usage, clock) = usage_at_the_end_of_a_block(directory.path(), 1.0);
+    assert_eq!(reasons_after(&usage, &clock, 0), [PauseReason::Returning]);
+    clock.set(ts("2026-01-01T10:00:00Z"));
+    assert_eq!(
+        reasons_after(&usage, &clock, 59),
+        [PauseReason::OutsideHours]
+    );
+    clock.set(ts("2026-01-02T08:00:00Z"));
+    assert_eq!(reasons_after(&usage, &clock, 2), [PauseReason::Returning]);
+    assert_eq!(reasons_after(&usage, &clock, 59), [PauseReason::Returning]);
+    assert_eq!(reasons_after(&usage, &clock, 1), []);
+}

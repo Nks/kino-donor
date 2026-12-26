@@ -24,6 +24,7 @@ use kino_donor::hub::tunnel::{
     load_ca_certificates, public_roots,
 };
 use kino_donor::shutdown::Stop;
+use kino_donor::types::Verdict;
 use rcgen::DnType;
 use rustls::pki_types::{CertificateDer, UnixTime};
 
@@ -1451,7 +1452,7 @@ fn start_closing_pool() -> (RunningPool, CapturedList) {
     config.pool_backoff_max = Duration::from_secs(1);
     let tls = tls_for(&config);
     let stop = Stop::new();
-    let handler: TunnelHandler = Arc::new(|_, _, accepted| accepted());
+    let handler: TunnelHandler = Arc::new(|_, _, judge| judge(Verdict::Accepted));
     let handle = Supervisor::run(SupervisorCtx::new(
         Arc::new(config),
         tls,

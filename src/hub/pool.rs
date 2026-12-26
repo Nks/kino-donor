@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use crate::config::Config;
 use crate::hub::tunnel::{ConnectError, RefusedCommand, TlsSetup, Tunnel, TunnelCloser, connect};
 use crate::shutdown::Stop;
+use crate::types::Verdict;
 
 const WORKER_STACK_SIZE: usize = 256 * 1024;
 const CONNECT_GAP: Duration = Duration::from_millis(30);
@@ -83,7 +84,8 @@ pub struct PoolState {
     losses: u32,
     loss_warning: Option<Duration>,
     recovered_at: Option<Instant>,
-    refused_at: Option<Instant>,
+    malformed_at: Option<Instant>,
+    unavailable_at: Option<Instant>,
     recovery: u64,
     next_attempt: u64,
     attempts: HashMap<u64, ConnectAttempt>,
@@ -122,7 +124,8 @@ impl PoolState {
             losses: 0,
             loss_warning: None,
             recovered_at: None,
-            refused_at: None,
+            malformed_at: None,
+            unavailable_at: None,
             recovery: 0,
             next_attempt: 0,
             attempts: HashMap::new(),
@@ -462,11 +465,7 @@ impl PoolState {
         if self.losses == 1 && bound > LOSS_WAIT_MAX {
             self.loss_warning = Some(bound);
         }
-        let delay = random_duration(Duration::ZERO, bound, random);
-        self.loss_wait_until = Some(match now.checked_add(delay) {
-            Some(until) => until,
-            None => now,
-        });
+        self.wait_after_loss(now, bound, random);
     }
 
     pub fn take_loss_warning(&mut self) -> Option<Duration> {
@@ -516,43 +515,77 @@ impl PoolState {
         proven
     }
 
-    fn is_refusing(&self, now: Instant) -> bool {
-        self.refused_at
-            .is_some_and(|at| now.saturating_duration_since(at) < LOSS_QUIET_TIME)
-    }
-
     pub fn hold_for_answer(&mut self, now: Instant) -> bool {
-        let hold = self.is_refusing(now);
+        let limit = if is_recent(self.malformed_at, now) {
+            self.pool_size
+        } else if is_recent(self.unavailable_at, now) {
+            self.pool_size / 2
+        } else {
+            0
+        };
+        let hold = self.held < limit;
         if hold {
             self.hold_one();
         }
         hold
     }
 
-    pub fn command_accepted(&mut self, now: Instant, held: bool) {
-        if held {
-            self.held = self.held.saturating_sub(1);
-        }
-        if self.is_refusing(now) {
-            self.losses = 0;
-            self.clear_loss();
-        }
-        self.refused_at = None;
-    }
-
-    pub fn command_refused(&mut self, now: Instant, held: bool, lived: Duration, random: f64) {
+    pub fn command_judged(
+        &mut self,
+        now: Instant,
+        verdict: Verdict,
+        held: bool,
+        lived: Duration,
+        random: f64,
+    ) {
         self.refresh(now);
         if held {
             self.held = self.held.saturating_sub(1);
         }
-        if lived >= self.young_lifetime {
+        let young = lived < self.young_lifetime;
+        match verdict {
+            Verdict::Accepted => {
+                if is_recent(self.malformed_at, now) || is_recent(self.unavailable_at, now) {
+                    self.losses = 0;
+                    self.clear_loss();
+                }
+                self.malformed_at = None;
+                self.unavailable_at = None;
+            }
+            Verdict::Unavailable => {
+                if is_recent(self.malformed_at.take(), now) {
+                    self.losses = 0;
+                    self.clear_loss();
+                }
+                if young && is_recent(self.unavailable_at.replace(now), now) {
+                    self.begin_short_wait(now, random);
+                }
+            }
+            Verdict::Malformed => {
+                if young && is_recent(self.malformed_at.replace(now), now) {
+                    self.begin_loss(now, lived, random);
+                }
+            }
+        }
+    }
+
+    fn begin_short_wait(&mut self, now: Instant, random: f64) {
+        if self.phase != PoolPhase::Healthy || self.failures > 0 || self.held >= self.pool_size / 2
+        {
             return;
         }
-        let refusing = self.is_refusing(now);
-        self.refused_at = Some(now);
-        if refusing {
-            self.begin_loss(now, lived, random);
+        self.hold_one();
+        if self.held > 0 && self.loss_wait_until.is_none() {
+            self.wait_after_loss(now, LOSS_WAIT_MAX, random);
         }
+    }
+
+    fn wait_after_loss(&mut self, now: Instant, bound: Duration, random: f64) {
+        let delay = random_duration(Duration::ZERO, bound, random);
+        self.loss_wait_until = Some(match now.checked_add(delay) {
+            Some(until) => until,
+            None => now,
+        });
     }
 
     fn account_command(&mut self) {
@@ -699,6 +732,10 @@ impl PoolState {
     }
 }
 
+fn is_recent(at: Option<Instant>, now: Instant) -> bool {
+    at.is_some_and(|at| now.saturating_duration_since(at) < LOSS_QUIET_TIME)
+}
+
 fn random_fraction(random: f64) -> f64 {
     if random.is_finite() {
         random.clamp(0.0, 1.0)
@@ -716,7 +753,7 @@ fn auth_pause_duration(base: Duration, random: f64) -> Duration {
 }
 
 pub type BoolCallback = Arc<dyn Fn() -> bool + Send + Sync>;
-pub type TunnelHandler = Arc<dyn Fn(&mut Tunnel, &[u8], &dyn Fn()) + Send + Sync>;
+pub type TunnelHandler = Arc<dyn Fn(&mut Tunnel, &[u8], &dyn Fn(Verdict)) + Send + Sync>;
 
 pub struct SupervisorCtx {
     pub config: Arc<Config>,
@@ -1422,30 +1459,25 @@ fn worker_main(worker: WorkerCtx) {
             log::info!("hub tunnel connected after recovery");
         }
         let _active_guard = ActiveGuard::new(&shared);
-        let accepted = Cell::new(false);
-        (handle)(&mut tunnel, &bytes, &|| {
-            if !accepted.replace(true) {
+        let judged = Cell::new(false);
+        (handle)(&mut tunnel, &bytes, &|verdict| {
+            if judged.replace(true) {
+                return;
+            }
+            let warning = {
                 let mut inner = lock(&shared.inner);
-                inner.pool.command_accepted(Instant::now(), held);
+                inner
+                    .pool
+                    .command_judged(Instant::now(), verdict, held, lived, random_unit());
                 shared.notify_change(&mut inner);
+                inner.pool.take_loss_warning()
+            };
+            if let Some(bound) = warning {
+                log::warn!(
+                    "hub keeps sending invalid commands; waiting up to {bound:?} before the next connect"
+                );
             }
         });
-        if accepted.get() || stop.is_set() || (blocked)() {
-            return;
-        }
-        let refusal_warning = {
-            let mut inner = lock(&shared.inner);
-            inner
-                .pool
-                .command_refused(Instant::now(), held, lived, random_unit());
-            shared.notify_change(&mut inner);
-            inner.pool.take_loss_warning()
-        };
-        if let Some(bound) = refusal_warning {
-            log::warn!(
-                "hub keeps sending commands that are refused; waiting up to {bound:?} before the next connect"
-            );
-        }
     } else {
         let proven = if lost {
             inner
