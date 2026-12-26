@@ -294,7 +294,11 @@ fn sandbox_that_cannot_start_is_one_warn_line() {
     assert!(SANDBOX_LINES.lock().unwrap().is_empty());
 
     let liar = dir.path().join("liar");
-    std::fs::write(&liar, "#!/bin/sh\necho 'sandbox-exec: a lie' >&2\nexit 1\n").unwrap();
+    std::fs::write(
+        &liar,
+        "#!/bin/sh\necho 'sandbox-exec: a lie' >&2\nexit 125\n",
+    )
+    .unwrap();
     std::fs::set_permissions(&liar, Permissions::from_mode(0o700)).unwrap();
     config.ffprobe_path = liar;
     config.landlock = LandlockMode::Off;

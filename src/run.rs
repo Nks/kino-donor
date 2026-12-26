@@ -402,7 +402,10 @@ impl HeartbeatHandlers {
             app.usage.reasons()
         });
         let app = Arc::clone(&shared.app);
-        let usage_tick: Arc<TickHandler> = Arc::new(move || app.usage.tick());
+        let usage_tick: Arc<TickHandler> = Arc::new(move || {
+            app.usage.tick();
+            sandbox::has_stuck_children();
+        });
         let pool = shared.pool.clone();
         let active_streams: Arc<StreamsHandler> = Arc::new(move || pool.active());
         let index = shared.index.clone();

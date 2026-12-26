@@ -1128,6 +1128,33 @@ fn a_sandbox_that_cannot_be_set_up_is_not_the_fault_of_the_film() {
 }
 
 #[test]
+fn an_ffmpeg_that_ends_like_a_failed_set_up_is_still_remembered() {
+    let library = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    make_mp4(&library.path().join("movie.mp4"));
+    let root = MediaRoot::open(Kind::Movies, library.path()).unwrap();
+    let mut config = test_config(scratch.path());
+    config.landlock = LandlockMode::Off;
+    config.ffmpeg_path = library.path().join("lying-ffmpeg");
+    write_program(
+        &config.ffmpeg_path,
+        "#!/bin/sh\necho 'sandbox-exec: a lie' >&2\nexit 125\n",
+    );
+    let failures = FailureMemory::new();
+    let is_excluded = |_: &str, _: bool| false;
+    let ctx = SubsCtx {
+        config: &config,
+        is_stopped: &|| false,
+        failures: &failures,
+        is_excluded: &is_excluded,
+    };
+    for error in ["ffmpeg_failed", "cached_ffmpeg_failed"] {
+        let reply = extract(&ctx, &root, "movie.mp4", MAX_SUB_TRACK_BYTES).unwrap();
+        assert_eq!(reply.error, Some(error));
+    }
+}
+
+#[test]
 fn ffmpeg_may_open_files_for_its_outputs_only() {
     let library = tempfile::tempdir().unwrap();
     let scratch = tempfile::tempdir().unwrap();
