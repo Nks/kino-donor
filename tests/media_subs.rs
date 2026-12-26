@@ -7,10 +7,11 @@
     clippy::unimplemented
 )]
 
-use std::path::{Path, PathBuf};
+use std::ffi::OsString;
+use std::path::Path;
 use std::time::Duration;
 
-use kino_donor::config::{Config, HubUrl, Secret};
+use kino_donor::config::Config;
 use kino_donor::fsroot::MediaRoot;
 use kino_donor::media::subs::{
     FailureMemory, MAX_SUB_TRACK_BYTES, SubsCtx, SubsReply, extract, guess_lang,
@@ -19,55 +20,17 @@ use kino_donor::shutdown::Stop;
 use kino_donor::types::{Kind, SubTrack};
 
 fn test_config(tmpdir: &Path) -> Config {
-    Config {
-        hub: HubUrl {
-            https: true,
-            host: "localhost".to_owned(),
-            port: 443,
-            base: String::new(),
-        },
-        token: Secret::from("test-token"),
-        allow_insecure_http: false,
-        pledged_mbps: 300.0,
-        rate_limit_enabled: true,
-        pool_size: 8,
-        max_active_transfers: 8,
-        max_sub_extractions: 2,
-        transfer_semaphore_timeout: Duration::from_secs(2),
-        heartbeat_interval: Duration::from_secs(60),
-        rescan_interval: Duration::from_secs(86_400),
-        mtime_check_interval: Duration::from_secs(3_600),
-        catalog_refresh_interval: Duration::from_secs(86_400),
-        paused_catalog_retry: Duration::from_secs(600),
-        probe_cache_flush_every: 25,
-        probe_fail_retry: Duration::from_secs(600),
-        sub_fail_retry: Duration::from_secs(1_800),
-        pool_backoff_base: Duration::from_secs(1),
-        pool_backoff_max: Duration::from_secs(60),
-        auth_revoked_retry: Duration::from_secs(300),
-        movies_dir: PathBuf::from("/tmp/movies"),
-        tv_dir: PathBuf::from("/tmp/tv"),
-        exclude_dirs: String::new(),
-        plex_db: None,
-        jellyfin_db: None,
-        probe_cache: None,
-        allowlist_cache: None,
-        log_level: log::LevelFilter::Info,
-        state_dir: PathBuf::from("/tmp/state"),
-        tmpdir: tmpdir.to_path_buf(),
-        log_format: "text".to_owned(),
-        ffmpeg_path: PathBuf::from("/usr/bin/ffmpeg"),
-        ffprobe_path: PathBuf::from("/usr/bin/ffprobe"),
-        probe_timeout: Duration::from_secs(10),
-        sub_min_read_mbytes_per_sec: 30.0,
-        sub_timeout_max: Duration::from_secs(300),
-        scan_yield_to_streams: false,
-        root_missing_grace: Duration::from_secs(60),
-        hub_ca_file: None,
-        landlock: "auto".to_owned(),
-        allow_root: false,
-        child_memory_limit_mb: 512,
-    }
+    Config::from_lookup(&|name| match name {
+        "DONOR_TOKEN" => Some(OsString::from("test-token")),
+        "TMPDIR" => Some(tmpdir.as_os_str().to_owned()),
+        "FFMPEG_PATH" => Some(OsString::from("/usr/bin/ffmpeg")),
+        "FFPROBE_PATH" => Some(OsString::from("/usr/bin/ffprobe")),
+        "PROBE_TIMEOUT_SEC" => Some(OsString::from("10")),
+        "SUB_TIMEOUT_MAX_SEC" => Some(OsString::from("300")),
+        _ => None,
+    })
+    .unwrap()
+    .0
 }
 
 fn write_srt(path: &Path) {

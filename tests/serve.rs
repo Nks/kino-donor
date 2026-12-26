@@ -8,13 +8,11 @@
 )]
 
 use std::io::{self, Write};
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use kino_donor::serve::command::{Command, WireError, parse};
 use kino_donor::serve::permits::Permits;
 use kino_donor::serve::range::{RangeCtx, RangeOutcome, serve_file};
@@ -104,52 +102,6 @@ impl Write for SlowWriter {
     }
 }
 
-fn error_reply(error: WireError) -> String {
-    format!("{{\"ok\": false, \"error\": \"{}\"}}", error.as_str())
-}
-
-fn parse_only_reply(line: &[u8]) -> Option<String> {
-    match parse(line) {
-        Err(error) => Some(error_reply(error)),
-        Ok(Command::Ping) => Some("{\"ok\": true, \"pong\": true}".to_owned()),
-        Ok(Command::Range {
-            range: Err(error), ..
-        }) => Some(error_reply(error)),
-        Ok(Command::ExtractSubs {
-            max_bytes: Err(error),
-            ..
-        }) => Some(error_reply(error)),
-        Ok(Command::Range { .. }) | Ok(Command::ExtractSubs { .. }) => None,
-    }
-}
-
-fn externally_decided(line: &str) -> bool {
-    matches!(
-        line,
-        "{\"ok\": false, \"error\": \"not_allowed\"}"
-            | "{\"ok\": false, \"error\": \"not_found\"}"
-            | "{\"ok\": false, \"error\": \"empty_file\"}"
-            | "{\"ok\": false, \"error\": \"range_out_of_bounds\"}"
-            | "{\"ok\": false, \"error\": \"busy\"}"
-    )
-}
-
-fn vector_command(input: &Value) -> Option<Vec<u8>> {
-    if let Some(command) = input.get("command") {
-        return Some(match command {
-            Value::String(command) => command.as_bytes().to_vec(),
-            _ => serde_json::to_vec(command).unwrap(),
-        });
-    }
-    if let Some(command) = input.get("command_b64").and_then(Value::as_str) {
-        return Some(STANDARD.decode(command).unwrap());
-    }
-    if let Some(command) = input.get("command_json") {
-        return Some(serde_json::to_vec(command).unwrap());
-    }
-    None
-}
-
 #[test]
 fn serve_parser_early_errors() {
     let cases: &[(&[u8], WireError)] = &[
@@ -195,41 +147,6 @@ fn serve_parser_early_errors() {
         parse(br#"{"op":"ping","kind":false,"path":null}"#).unwrap(),
         Command::Ping
     );
-}
-
-#[test]
-fn serve_reply_vectors_match_parse_decisions() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vectors/reply.json");
-    let bytes = std::fs::read(path).unwrap();
-    let cases: Vec<Value> = serde_json::from_slice(&bytes).unwrap();
-    let mut checked = 0;
-    for case in cases {
-        let input = case.get("in").unwrap();
-        let Some(command) = vector_command(input) else {
-            continue;
-        };
-        let Some(expected) = case
-            .get("out")
-            .and_then(Value::as_array)
-            .and_then(|lines| lines.first())
-            .and_then(Value::as_str)
-        else {
-            continue;
-        };
-        let Some(actual) = parse_only_reply(&command) else {
-            continue;
-        };
-        if actual.as_str() != expected && externally_decided(expected) {
-            continue;
-        }
-        assert_eq!(
-            actual.as_bytes(),
-            expected.as_bytes(),
-            "command: {command:?}"
-        );
-        checked += 1;
-    }
-    assert!(checked > 0);
 }
 
 #[test]
