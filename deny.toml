@@ -5,31 +5,22 @@ yanked = "deny"
 [licenses]
 # These permissive licenses cover the crate set, including its TLS stack.
 allow = [
-    "0BSD",
     "Apache-2.0",
-    "BSL-1.0",
-    "BSD-2-Clause",
+    "Apache-2.0 WITH LLVM-exception",
     "BSD-3-Clause",
-    "CC0-1.0",
+    "CDLA-Permissive-2.0",
     "ISC",
     "MIT",
-    "MIT-0",
-    "MPL-2.0",
-    "OpenSSL",
-    "PSF-2.0",
-    "Python-2.0",
     "Unicode-3.0",
-    "Unicode-DFS-2016",
     "Unlicense",
-    "X11",
     "Zlib",
 ]
-# ring uses OpenSSL; webpki-roots uses MPL-2.0; rustls uses MIT/Apache-2.0.
+# webpki-roots uses CDLA-Permissive-2.0; winx uses Apache-2.0 WITH LLVM-exception; rustls uses MIT/Apache-2.0.
 
 [bans]
 # Duplicate versions are reported without making unrelated releases fail.
 multiple-versions = "warn"
 
 [sources]
-unknown-registries = "deny"
+unknown-registry = "deny"
 unknown-git = "deny"

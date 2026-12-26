@@ -24,3 +24,11 @@ updates:
       docker:
         patterns:
           - "*"
+  - package-ecosystem: docker
+    directory: "/scripts"
+    schedule:
+      interval: weekly
+    groups:
+      docker-scripts:
+        patterns:
+          - "*"

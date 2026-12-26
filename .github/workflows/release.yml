@@ -8,7 +8,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}
   cancel-in-progress: false
 
 jobs:
@@ -142,6 +142,11 @@ jobs:
       packages: write
       id-token: write
     steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
       - name: Set up Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Log in to GHCR
@@ -173,12 +178,40 @@ jobs:
           done
           major_minor="${VERSION%.*}"
           major="${VERSION%%.*}"
+          highest_minor=1
+          highest_major=1
+          highest_latest=1
+          while IFS= read -r existing_tag; do
+            [[ -n "$existing_tag" ]] || continue
+            existing_version="${existing_tag#v}"
+            if [[ ! "$existing_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ || "$existing_version" == "$VERSION" ]]; then
+              continue
+            fi
+            higher="$(printf '%s\n%s\n' "$VERSION" "$existing_version" | sort -V | tail -n 1)"
+            if [[ "$higher" != "$existing_version" ]]; then
+              continue
+            fi
+            highest_latest=0
+            if [[ "${existing_version%%.*}" == "$major" ]]; then
+              highest_major=0
+            fi
+            if [[ "${existing_version%.*}" == "$major_minor" ]]; then
+              highest_minor=0
+            fi
+          done < <(git tag --list 'v*.*.*' --sort=-v:refname)
+          tags=(--tag "$IMAGE_NAME:$VERSION")
+          if [[ "$highest_minor" == 1 ]]; then
+            tags+=(--tag "$IMAGE_NAME:$major_minor")
+          fi
+          if [[ "$highest_major" == 1 ]]; then
+            tags+=(--tag "$IMAGE_NAME:$major")
+          fi
+          if [[ "$highest_latest" == 1 ]]; then
+            tags+=(--tag "$IMAGE_NAME:latest")
+          fi
           metadata="$RUNNER_TEMP/imagetools.json"
           docker buildx imagetools create \
-            --tag "$IMAGE_NAME:$VERSION" \
-            --tag "$IMAGE_NAME:$major_minor" \
-            --tag "$IMAGE_NAME:$major" \
-            --tag "$IMAGE_NAME:latest" \
+            "${tags[@]}" \
             --metadata-file "$metadata" \
             "$IMAGE_NAME@$AMD64_DIGEST" \
             "$IMAGE_NAME@$ARM64_DIGEST"
@@ -206,7 +239,7 @@ jobs:
           notes="$RUNNER_TEMP/release-notes.md"
           {
             printf "Image digest: \`%s@%s\`\n\n" "$IMAGE_NAME" "$DIGEST"
-            printf "Verify the signature with:\n\n\`\`\`sh\n"
+            printf "Verify the signature with cosign v4.1.4:\n\n\`\`\`sh\n"
             printf "cosign verify --certificate-identity '%s' --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' '%s@%s'\n" "$identity" "$IMAGE_NAME" "$DIGEST"
             printf "\`\`\`\n"
           } > "$notes"
