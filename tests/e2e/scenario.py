@@ -34,15 +34,17 @@ def safe_detail(value) -> str:
 
 
 class Checks:
+    label = ""
+
     def __init__(self) -> None:
         self.failed = False
 
     def ok(self, name: str) -> None:
-        print(f"ok {name}", flush=True)
+        print(f"ok {self.label}{name}", flush=True)
 
     def fail(self, name: str, detail) -> None:
         self.failed = True
-        print(f"FAIL {name}: {safe_detail(detail)}", flush=True)
+        print(f"FAIL {self.label}{name}: {safe_detail(detail)}", flush=True)
 
     def status(self) -> int:
         return 1 if self.failed else 0
@@ -153,10 +155,14 @@ class HubClient:
             connection.close()
 
 
+EXTRA_ITEMS: list[dict] = []
+
+
 def load_manifest(path: str) -> dict:
     value = json.loads(Path(path).read_text(encoding="utf-8"))
     if not isinstance(value, dict) or not isinstance(value.get("catalog"), list):
         raise ValueError("invalid media manifest")
+    value["catalog"].extend(EXTRA_ITEMS)
     return value
 
 
@@ -310,7 +316,7 @@ def catalog_difference(state: dict, manifest: dict) -> str | None:
     for key, wanted in expected.items():
         for item in items:
             if isinstance(item, dict) and (item.get("kind"), item.get("rel_path")) == key:
-                if item.get("size") != wanted.get("size"):
+                if "size" in wanted and item.get("size") != wanted["size"]:
                     problems.append(f"size differs for {key}")
                 break
     return "; ".join(problems) if problems else None
@@ -448,7 +454,7 @@ def restart_check(args, name: str) -> int:
         wait_for(
             client,
             lambda state: state.get("heartbeat_count", 0) > 0 and state.get("idle_tunnels", 0) >= 1,
-            75,
+            args.wait,
         )
         return range_error(
             client.command(
@@ -655,6 +661,28 @@ def log(args) -> int:
     return checks.status()
 
 
+def unseen(args) -> int:
+    checks = Checks()
+    client = HubClient(args.hub, args.ca)
+
+    def check():
+        entries = client.json("GET", "/e2e/records").get("records")
+        if not isinstance(entries, list):
+            return "hub returned an invalid request record list"
+        for entry in entries:
+            path = str(entry.get("path", ""))
+            agent = str((entry.get("headers") or {}).get("User-Agent", ""))
+            own = path.startswith("/e2e/") or (
+                path == "/bridge/health" and agent.startswith("Python-urllib/")
+            )
+            if not own:
+                return f"hub received {entry.get('method')} {path}"
+        return None
+
+    run_check(checks, "hub sees no request", check)
+    return checks.status()
+
+
 def token(args) -> int:
     client = HubClient(args.hub, args.ca)
     try:
@@ -789,7 +817,7 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("command", choices=(
         "initial", "restart", "pause", "resume", "early", "readonly", "quota",
-        "ready", "soak", "stats", "log", "token", "transfer",
+        "ready", "soak", "stats", "log", "unseen", "token", "transfer",
     ))
     parser.add_argument("--hub", default="https://hub:8443")
     parser.add_argument("--ca", default="/certs/ca.crt")
@@ -797,6 +825,9 @@ def main() -> int:
     parser.add_argument("--fixtures", default="/fixtures")
     parser.add_argument("--duration", type=float, default=300.0)
     parser.add_argument("--streams", type=int, default=8)
+    parser.add_argument("--label", default="")
+    parser.add_argument("--extra", action="append", default=[])
+    parser.add_argument("--wait", type=float, default=75.0)
     parser.add_argument("--library", type=int, default=0)
     parser.add_argument("--live", action="store_true")
     parser.add_argument("--stats-json", default="")
@@ -808,6 +839,10 @@ def main() -> int:
     parser.add_argument("--quota-limit", type=int, default=100000000)
     parser.add_argument("--prior-day-bytes-file", default="")
     args = parser.parse_args()
+    Checks.label = args.label
+    for item in args.extra:
+        kind, _, rel_path = item.partition("/")
+        EXTRA_ITEMS.append({"kind": kind, "rel_path": rel_path})
     try:
         if args.command == "initial":
             return initial(args)
@@ -829,6 +864,8 @@ def main() -> int:
             return stats(args)
         if args.command == "log":
             return log(args)
+        if args.command == "unseen":
+            return unseen(args)
         if args.command == "token":
             return token(args)
         if args.command == "transfer":

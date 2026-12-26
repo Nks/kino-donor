@@ -40,6 +40,14 @@ TOOLS_IMAGE="$BASE-tools"
 CGROUP_HELPER="$BASE-cgroup-helper"
 FD_HELPER="$BASE-fd-helper"
 DELAY_HELPER="$BASE-delay-helper"
+DEFAULTS_AGENT="$BASE-defaults-agent"
+DEFAULTS_STATE_VOL="$BASE-defaults-state"
+STRANGER_AGENT="$BASE-stranger-agent"
+STRANGER_STATE_VOL="$BASE-stranger-state"
+STRANGER_HUB="$BASE-stranger-hub"
+STRANGER_CERT_VOL="$BASE-stranger-certs"
+SECRET_HELPER="$BASE-secret-helper"
+SECRET_VOL="$BASE-secret"
 TOKEN="e2e-${RUN_ID}-token"
 DONOR_AGENT=${DONOR_AGENT:-${E2E_DONOR_AGENT:-}}
 RESULT=0
@@ -116,6 +124,10 @@ cleanup() {
     remove_container "$FD_HELPER"
     remove_container "$CGROUP_HELPER"
     remove_container "$DELAY_HELPER"
+    remove_container "$SECRET_HELPER"
+    remove_container "$DEFAULTS_AGENT"
+    remove_container "$STRANGER_AGENT"
+    remove_container "$STRANGER_HUB"
     remove_container "$AGENT"
     remove_container "$RUNNER"
     remove_container "$HUB"
@@ -125,6 +137,10 @@ cleanup() {
     remove_volume "$STATE_VOL"
     remove_volume "$FIX_VOL"
     remove_volume "$OUTSIDE_VOL"
+    remove_volume "$DEFAULTS_STATE_VOL"
+    remove_volume "$STRANGER_STATE_VOL"
+    remove_volume "$STRANGER_CERT_VOL"
+    remove_volume "$SECRET_VOL"
     remove_network "$NET"
     remove_image "$TOOLS_IMAGE"
     return 0
@@ -147,9 +163,10 @@ scenario() {
 }
 
 wait_hub() {
+    hub=${1:-$HUB}
     count=0
     while [ "$count" -lt 90 ]; do
-        if docker_cmd exec "$HUB" python3 /hub.py --healthcheck >/dev/null 2>&1; then
+        if docker_cmd exec "$hub" python3 /hub.py --healthcheck >/dev/null 2>&1; then
             return 0
         fi
         sleep 1
@@ -291,7 +308,8 @@ check_stats() {
     name=$1
     expected=$2
     output=${3:-}
-    running=$(docker_cmd inspect --format '{{.State.Running}}' "$AGENT" 2>/dev/null || true)
+    target=${4:-$AGENT}
+    running=$(docker_cmd inspect --format '{{.State.Running}}' "$target" 2>/dev/null || true)
     if [ "$running" != true ]; then
         printf 'FAIL %s: agent is not running\n' "$name"
         RESULT=1
@@ -304,7 +322,7 @@ check_stats() {
     fi
     deadline=$(($(date +%s) + 45))
     while :; do
-        if stats_json=$(docker_cmd exec "$AGENT" /kino-donor stats --json 2>"$SCRATCH/stats-error.log"); then
+        if stats_json=$(docker_cmd exec "$target" /kino-donor stats --json 2>"$SCRATCH/stats-error.log"); then
             if stats_result=$(docker_cmd exec "$RUNNER" python3 /scenario.py stats \
                 --stats-json "$stats_json" --expect "$expected" --name "$name" "$@"); then
                 printf '%s\n' "$stats_result"
@@ -376,7 +394,7 @@ create_agent() {
             --cap-drop ALL \
             --security-opt no-new-privileges \
             --user 1000:1000 \
-            --tmpfs /tmp:size=96m,noexec,nosuid,nodev \
+            --tmpfs /tmp:size=96m,nr_inodes=1024,noexec,nosuid,nodev \
             --memory 448m \
             --memory-swap 448m \
             --cpus 2.0 \
@@ -399,6 +417,145 @@ create_agent() {
             --entrypoint /kino-donor "$IMAGE" run >/dev/null || return 1
     fi
     docker_cmd start "$AGENT" >/dev/null || return 1
+}
+
+read_compose() {
+    COMPOSE_ARGS=$(env -u PLEDGED_MBPS -u MAX_ACTIVE_TRANSFERS -u DAILY_LIMIT_GB \
+        -u MONTHLY_LIMIT_GB -u ACTIVE_HOURS -u TZ \
+        docker compose --env-file /dev/null -f "$SCRIPT_DIR/../../compose.yaml" config --format json \
+        | docker_cmd exec -i "$RUNNER" python3 /compose_args.py) || return 1
+    [ -n "$COMPOSE_ARGS" ]
+}
+
+make_secret() {
+    docker_cmd volume create "$SECRET_VOL" >/dev/null || return 1
+    docker_cmd run --rm --name "$SECRET_HELPER" --network none \
+        --volume "$SECRET_VOL:/secret" -e E2E_DONOR_TOKEN="$TOKEN" --entrypoint sh "$TOOLS_IMAGE" \
+        -c 'umask 077; printf "%s\n" "$E2E_DONOR_TOKEN" > /secret/donor_token; chown 1000:1000 /secret/donor_token; chmod 0400 /secret/donor_token'
+}
+
+create_compose_agent() {
+    name=$1
+    state=$2
+    shift 2
+    while IFS= read -r argument; do
+        set -- "$@" "$argument"
+    done <<EOF
+$COMPOSE_ARGS
+EOF
+    docker_cmd volume create "$state" >/dev/null || return 1
+    docker_cmd create --name "$name" --network "$NET" "$@" \
+        --mount "type=volume,source=$MEDIA_VOL,target=/media/movies,volume-subpath=movies,readonly" \
+        --mount "type=volume,source=$MEDIA_VOL,target=/media/tv,volume-subpath=tv,readonly" \
+        --volume "$state:/state" --volume "$SECRET_VOL:/run/secrets:ro" \
+        "$IMAGE" >/dev/null || return 1
+    docker_cmd start "$name" >/dev/null
+}
+
+process_of() {
+    docker_cmd inspect --format '{{.State.Pid}} {{.State.StartedAt}}' "$1" 2>/dev/null
+}
+
+check_same_process() {
+    age=$(($(date +%s) - $4))
+    if [ "$age" -lt 30 ]; then
+        sleep $((30 - age))
+    fi
+    restarts=$(docker_cmd inspect --format '{{.RestartCount}}' "$2" 2>/dev/null || true)
+    running=$(docker_cmd inspect --format '{{.State.Running}}' "$2" 2>/dev/null || true)
+    if [ "$running" = true ] && [ "$restarts" = 0 ] && [ "$(process_of "$2")" = "$3" ]; then
+        printf 'ok %s\n' "$1"
+    else
+        printf 'FAIL %s: running=%s restarts=%s last exit=%s\n' "$1" "$running" "$restarts" \
+            "$(docker_cmd inspect --format '{{.State.ExitCode}}' "$2" 2>/dev/null || true)"
+        RESULT=1
+    fi
+    return 0
+}
+
+check_clean_stop() {
+    docker_cmd stop -t 10 "$2" >/dev/null 2>&1 || true
+    export_logs "$2" "$3"
+    code=$(docker_cmd inspect --format '{{.State.ExitCode}}' "$2" 2>/dev/null || true)
+    if [ "$code" = 0 ] && tail -n 1 "$SCRATCH/$3.log" | grep -q 'Donor agent stopped cleanly$'; then
+        printf 'ok %s\n' "$1"
+    else
+        printf 'FAIL %s: exit code %s\n' "$1" "$code"
+        RESULT=1
+    fi
+    if ! logs_have_token "$2"; then
+        printf 'FAIL token absent from %s logs: token found or unreadable\n' "$3"
+        RESULT=1
+    fi
+    return 0
+}
+
+start_stranger() {
+    docker_cmd create --name "$STRANGER_HUB" --network "$NET" --network-alias stranger \
+        --volume "$STRANGER_CERT_VOL:/certs" \
+        -e E2E_DONOR_TOKEN="$TOKEN" -e E2E_CERT_DIR=/certs -e E2E_HUB_HOST=stranger \
+        --entrypoint python3 "$TOOLS_IMAGE" /hub.py >/dev/null || return 1
+    docker_cmd cp "$SCRIPT_DIR/hub.py" "$STRANGER_HUB:/hub.py" || return 1
+    docker_cmd start "$STRANGER_HUB" >/dev/null || return 1
+    wait_hub "$STRANGER_HUB" || return 1
+    create_compose_agent "$STRANGER_AGENT" "$STRANGER_STATE_VOL" \
+        --env=HUB_URL=https://stranger:8443 || return 1
+    STRANGER_STARTED=$(date +%s)
+    STRANGER_PROCESS=$(process_of "$STRANGER_AGENT")
+}
+
+check_stranger() {
+    check_same_process 'unknown certificate: agent stays up' "$STRANGER_AGENT" \
+        "$STRANGER_PROCESS" "$STRANGER_STARTED"
+    export_logs "$STRANGER_AGENT" stranger
+    if grep -Eiq '(WARN|ERROR) .*(certificate|connection)' "$SCRATCH/stranger.log"; then
+        printf 'ok unknown certificate: refusal in the log\n'
+    else
+        printf 'FAIL unknown certificate: refusal in the log: no certificate or connection error\n'
+        RESULT=1
+    fi
+    attempts=$(docker_cmd logs "$STRANGER_HUB" 2>&1 | grep -c 'mock hub connection failed' || true)
+    if [ "$attempts" -gt 0 ]; then
+        printf 'ok unknown certificate: agent reached the hub\n'
+    else
+        printf 'FAIL unknown certificate: agent reached the hub: no refused handshake\n'
+        RESULT=1
+    fi
+    scenario unseen --hub https://stranger:8443 --ca /certs-stranger/ca.crt \
+        --label 'unknown certificate: '
+    wait_time=$((125 - $(date +%s) + STRANGER_STARTED))
+    if [ "$wait_time" -gt 0 ]; then
+        sleep "$wait_time"
+    fi
+    check_stats 'unknown certificate: stats not connected' not_connected '' "$STRANGER_AGENT"
+    check_clean_stop 'unknown certificate: agent stops cleanly' "$STRANGER_AGENT" stranger
+}
+
+check_defaults() {
+    label='compose defaults: '
+    extra=movies/excluded/hidden.mkv
+    restart_hub || die 'compose defaults: hub did not restart'
+    create_compose_agent "$DEFAULTS_AGENT" "$DEFAULTS_STATE_VOL" \
+        --env=HUB_URL=https://hub:8443 --env=HUB_CA_FILE=/certs/ca.crt \
+        --volume="$CERT_VOL:/certs:ro" || die 'could not start the agent with compose defaults'
+    defaults_started=$(date +%s)
+    defaults_process=$(process_of "$DEFAULTS_AGENT")
+    scenario initial --hub https://hub:8443 --ca /certs/ca.crt --manifest /fixtures/manifest.json \
+        --label "$label" --extra "$extra"
+    check_stats "${label}stats serving" serving '' "$DEFAULTS_AGENT"
+    if restart_hub; then
+        scenario restart --hub https://hub:8443 --ca /certs/ca.crt --manifest /fixtures/manifest.json \
+            --label "$label" --wait 150
+    else
+        printf 'FAIL %shub restart: hub did not become healthy\n' "$label"
+        RESULT=1
+    fi
+    if ! docker_cmd logs "$DEFAULTS_AGENT" 2>&1 | docker_cmd exec -i "$RUNNER" python3 /scenario.py log \
+        --manifest /fixtures/manifest.json --label "$label" --extra "$extra"; then
+        RESULT=1
+    fi
+    check_same_process "${label}agent stays up" "$DEFAULTS_AGENT" "$defaults_process" "$defaults_started"
+    check_clean_stop "${label}agent stops cleanly" "$DEFAULTS_AGENT" defaults
 }
 
 stop_agent() {
@@ -728,6 +885,7 @@ docker_cmd volume create "$MEDIA_VOL" >/dev/null || die 'could not create media 
 docker_cmd volume create "$CERT_VOL" >/dev/null || die 'could not create certificate volume'
 docker_cmd volume create "$STATE_VOL" >/dev/null || die 'could not create state volume'
 docker_cmd volume create "$FIX_VOL" >/dev/null || die 'could not create fixtures volume'
+docker_cmd volume create "$STRANGER_CERT_VOL" >/dev/null || die 'could not create certificate volume'
 docker_cmd volume create "$OUTSIDE_VOL" >/dev/null || die 'could not create outside volume'
 docker_cmd network create --internal "$NET" >/dev/null || die 'could not create isolated network'
 
@@ -752,10 +910,18 @@ wait_hub || die 'mock hub did not become healthy'
 
 docker_cmd create --name "$RUNNER" --network "$NET" --network-alias runner \
     --volume "$CERT_VOL:/certs:ro" --volume "$FIX_VOL:/fixtures" \
+    --volume "$STRANGER_CERT_VOL:/certs-stranger:ro" \
     --entrypoint sh "$TOOLS_IMAGE" -c 'while :; do sleep 3600; done' >/dev/null || die 'could not create scenario container'
 docker_cmd cp "$SCRIPT_DIR/scenario.py" "$RUNNER:/scenario.py" || die 'could not copy scenario'
+docker_cmd cp "$SCRIPT_DIR/compose_args.py" "$RUNNER:/compose_args.py" || die 'could not copy the compose reader'
 docker_cmd cp "$SCRIPT_DIR/detached.sh" "$RUNNER:/detached.sh" || die 'could not copy detached runner'
 docker_cmd start "$RUNNER" >/dev/null || die 'could not start scenario container'
+
+if [ "$MODE" = rust ] && [ "${E2E_SOAK:-0}" != 1 ]; then
+    read_compose || die 'could not read compose.yaml'
+    make_secret || die 'could not create the token file'
+    start_stranger || die 'could not start the agent with an unknown certificate'
+fi
 
 create_agent 0 || die 'could not start donor agent'
 if ! docker_cmd exec "$RUNNER" python3 /scenario.py ready --library "$LIBRARY" \
@@ -857,6 +1023,10 @@ else
         check_readonly_diff
     fi
     check_token_logs
+    if [ "$MODE" = rust ]; then
+        check_defaults
+        check_stranger
+    fi
 fi
 
 cleanup
