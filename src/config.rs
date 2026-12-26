@@ -1,12 +1,15 @@
 use std::ffi::OsString;
 use std::fmt;
 use std::fs;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use log::LevelFilter;
 use zeroize::{Zeroize, Zeroizing};
 
+pub const BUILT_IN_HUB_URL: &str = "https://kino.vas3k.cloud";
 const MAX_DURATION_SECONDS: f64 = 366.0 * 24.0 * 60.0 * 60.0;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,6 +18,43 @@ pub struct HubUrl {
     pub host: String,
     pub port: u16,
     pub base: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct HubAddress {
+    inner: Arc<HubAddressInner>,
+}
+
+#[derive(Debug)]
+struct HubAddressInner {
+    configured: HubUrl,
+    built_in: OnceLock<HubUrl>,
+}
+
+impl HubAddress {
+    pub fn switch_to_built_in(&self) -> bool {
+        parse_hub_url(BUILT_IN_HUB_URL, false)
+            .is_ok_and(|built_in| self.inner.built_in.set(built_in).is_ok())
+    }
+}
+
+impl From<HubUrl> for HubAddress {
+    fn from(configured: HubUrl) -> Self {
+        Self {
+            inner: Arc::new(HubAddressInner {
+                configured,
+                built_in: OnceLock::new(),
+            }),
+        }
+    }
+}
+
+impl Deref for HubAddress {
+    type Target = HubUrl;
+
+    fn deref(&self) -> &HubUrl {
+        self.inner.built_in.get().unwrap_or(&self.inner.configured)
+    }
 }
 
 pub struct Secret(String);
@@ -103,7 +143,7 @@ impl std::error::Error for ConfigError {}
 
 #[derive(Debug)]
 pub struct Config {
-    pub hub: HubUrl,
+    pub hub: HubAddress,
     pub token: Secret,
     pub allow_insecure_http: bool,
     pub pledged_mbps: f64,
@@ -160,8 +200,8 @@ impl Config {
         let allow_insecure_http = parser.bool("ALLOW_INSECURE_HTTP", false)?;
         let hub_value = parser
             .string("HUB_URL")?
-            .unwrap_or_else(|| "https://kino.vas3k.cloud".to_owned());
-        let hub = parse_hub_url(&hub_value, allow_insecure_http)?;
+            .unwrap_or_else(|| BUILT_IN_HUB_URL.to_owned());
+        let hub = HubAddress::from(parse_hub_url(&hub_value, allow_insecure_http)?);
         let token = parser.token()?;
         let pledged_mbps = parser.pledged_mbps()?;
         let rate_limit_enabled = parser.bool("RATE_LIMIT_ENABLED", true)?;
@@ -475,11 +515,7 @@ impl<'a> Parser<'a> {
         let Some(raw) = raw else {
             return Ok(default);
         };
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "1" | "true" | "yes" | "on" => Ok(true),
-            "0" | "false" | "no" | "off" => Ok(false),
-            _ => Err(config_error(name, "expected a boolean")),
-        }
+        parse_bool(&raw).ok_or_else(|| config_error(name, "expected a boolean"))
     }
 
     fn integer(
@@ -692,6 +728,14 @@ fn config_error(variable: &str, message: &str) -> ConfigError {
 
 fn valid_token_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-')
+}
+
+pub fn parse_bool(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
 }
 
 pub fn parse_pledged_mbps(raw: Option<&str>, default: f64) -> f64 {
