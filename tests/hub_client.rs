@@ -221,11 +221,14 @@ fn start_tunnel_server(
                 continue;
             };
             if matches!(&response, TunnelResponse::TrickleHandshake) {
-                for _ in 0..4 {
-                    if stream.write_all(&[0x16]).is_err() {
+                if stream.write_all(&[0x16, 0x03, 0x03, 0x40, 0x00]).is_err() {
+                    continue;
+                }
+                for _ in 0..50 {
+                    if stream.write_all(&[0x00]).is_err() {
                         break;
                     }
-                    std::thread::sleep(Duration::from_secs(1));
+                    std::thread::sleep(Duration::from_millis(100));
                 }
                 continue;
             }
@@ -336,6 +339,7 @@ enum HttpResponse {
     Status(u16),
     Redirect,
     Transport,
+    TrickleHealth,
 }
 
 fn start_http_server(cert: &TestCert, response: HttpResponse) -> (u16, CapturedList) {
@@ -367,7 +371,25 @@ fn start_http_server_on(
                 .to_owned();
             captured_inner.lock().unwrap().push(Captured { head, body });
             if request_line.contains("/bridge/health") {
-                let _ = tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}");
+                if matches!(&response, HttpResponse::TrickleHealth) {
+                    if tls
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 200\r\n\r\n",
+                        )
+                        .is_err()
+                    {
+                        continue;
+                    }
+                    for _ in 0..200 {
+                        if tls.write_all(b"x").is_err() {
+                            break;
+                        }
+                        let _ = tls.flush();
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                } else {
+                    let _ = tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}");
+                }
             } else {
                 match &response {
                     HttpResponse::Json { paused, hub_url } => {
@@ -394,7 +416,7 @@ fn start_http_server_on(
                             b"HTTP/1.1 302 Found\r\nLocation: https://example.invalid/\r\nContent-Length: 0\r\n\r\n",
                         );
                     }
-                    HttpResponse::Transport => {}
+                    HttpResponse::Transport | HttpResponse::TrickleHealth => {}
                 }
             }
             let _ = tls.flush();
@@ -503,7 +525,12 @@ fn hub_tunnel_trickling_handshake_respects_deadline() {
     let error =
         connect_with_deadline(&cfg, &tls, started + Duration::from_millis(400)).unwrap_err();
     assert_eq!(error, ConnectError::Timeout);
-    assert!(started.elapsed() < Duration::from_secs(3));
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(300),
+        "elapsed: {elapsed:?}"
+    );
+    assert!(elapsed < Duration::from_secs(2), "elapsed: {elapsed:?}");
 }
 
 #[test]
@@ -832,6 +859,21 @@ fn hub_rtt_uses_health_endpoint() {
     let head = String::from_utf8_lossy(&requests[0].head).into_owned();
     assert!(head.starts_with("GET /bridge/health HTTP/1.1"), "{head}");
     assert!(head.contains("user-agent: Vas3kDonor/1.2"), "{head}");
+}
+
+#[test]
+fn hub_health_request_has_global_deadline() {
+    let cert = make_cert();
+    let (port, _captured) = start_http_server(&cert, HttpResponse::TrickleHealth);
+    let cfg = make_config("127.0.0.1", port, Some(cert.ca_file.clone()));
+    let tls = tls_for(&cfg);
+    let client = HubClient::new(&cfg, &tls);
+    let started = Instant::now();
+    let error = client.rtt_ms().unwrap_err();
+    let elapsed = started.elapsed();
+    assert!(matches!(error, HubError::Transport(_)));
+    assert!(elapsed >= Duration::from_secs(7), "elapsed: {elapsed:?}");
+    assert!(elapsed < Duration::from_secs(15), "elapsed: {elapsed:?}");
 }
 
 #[test]

@@ -36,8 +36,8 @@ impl HubClient {
         Self {
             base: cfg.hub.base.clone(),
             token: cfg.token.expose().to_owned(),
-            health_agent: build_agent(tls, HEALTH_TIMEOUT),
-            heartbeat_agent: build_agent(tls, HEARTBEAT_TIMEOUT),
+            health_agent: build_agent(tls, HEALTH_TIMEOUT, Some(HEALTH_TIMEOUT)),
+            heartbeat_agent: build_agent(tls, HEARTBEAT_TIMEOUT, None),
         }
     }
 
@@ -180,7 +180,11 @@ impl HubClient {
     }
 }
 
-fn build_agent(tls: &TlsSetup, reply_timeout: Duration) -> ureq::Agent {
+fn build_agent(
+    tls: &TlsSetup,
+    reply_timeout: Duration,
+    global_timeout: Option<Duration>,
+) -> ureq::Agent {
     let tls_config = match tls.ca_certificates() {
         Some(certificates) => {
             let converted: Vec<ureq::tls::Certificate<'static>> = certificates
@@ -195,7 +199,7 @@ fn build_agent(tls: &TlsSetup, reply_timeout: Duration) -> ureq::Agent {
     };
     let config = ureq::config::Config::builder()
         .tls_config(tls_config)
-        .timeout_global(None)
+        .timeout_global(global_timeout)
         .timeout_per_call(None)
         .timeout_resolve(Some(CONNECT_TIMEOUT))
         .timeout_connect(Some(CONNECT_TIMEOUT))

@@ -12,7 +12,9 @@ const WORKER_STACK_SIZE: usize = 256 * 1024;
 const CONNECT_GAP: Duration = Duration::from_millis(30);
 const IDLE_COMMAND_TIMEOUT: Duration = Duration::from_secs(260);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(8);
-const CONTROL_POLL: Duration = Duration::from_millis(100);
+const CONTROL_WAIT: Duration = Duration::from_secs(1);
+const SHORT_TUNNEL_LIFETIME: Duration = Duration::from_secs(5);
+const CONNECT_LOG_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PoolPhase {
@@ -107,10 +109,6 @@ impl PoolState {
     pub fn phase(&mut self, now: Instant) -> PoolPhase {
         self.refresh(now);
         self.phase
-    }
-
-    pub fn state(&mut self, now: Instant) -> PoolPhase {
-        self.phase(now)
     }
 
     pub fn wanted(&mut self, now: Instant) -> usize {
@@ -208,6 +206,15 @@ impl PoolState {
         if !self.remove_attempt(attempt) || attempt.recovery != self.recovery {
             return Duration::ZERO;
         }
+        self.fail(now, attempt.started, factor)
+    }
+
+    pub fn short_idle_failed(&mut self, now: Instant, factor: f64) -> Duration {
+        self.refresh(now);
+        self.fail(now, now, factor)
+    }
+
+    fn fail(&mut self, now: Instant, started: Instant, factor: f64) -> Duration {
         if self.phase == PoolPhase::AuthPaused || self.auth_until.is_some_and(|until| now < until) {
             return Duration::ZERO;
         }
@@ -217,7 +224,7 @@ impl PoolState {
             }
         }
         if let Some(set_at) = self.backoff_set_at {
-            if attempt.started < set_at {
+            if started < set_at {
                 return Duration::ZERO;
             }
         }
@@ -239,12 +246,17 @@ impl PoolState {
         delay
     }
 
-    pub fn connect_auth_rejected(&mut self, now: Instant, attempt: ConnectAttempt, code: u16) {
+    pub fn connect_auth_rejected(
+        &mut self,
+        now: Instant,
+        attempt: ConnectAttempt,
+        code: u16,
+    ) -> bool {
         self.remove_attempt(attempt);
-        self.auth_rejected(now, code);
+        self.auth_rejected(now, code)
     }
 
-    pub fn auth_rejected(&mut self, now: Instant, code: u16) {
+    pub fn auth_rejected(&mut self, now: Instant, code: u16) -> bool {
         self.refresh(now);
         let was_paused =
             self.phase == PoolPhase::AuthPaused || self.auth_until.is_some_and(|until| now < until);
@@ -265,6 +277,7 @@ impl PoolState {
         self.probe_attempt = None;
         self.recovery = self.recovery.wrapping_add(1);
         self.last_auth_code = Some(code);
+        !was_paused
     }
 
     pub fn auth_ok(&mut self, now: Instant) {
@@ -369,22 +382,11 @@ impl PoolState {
     }
 }
 
-impl Default for PoolState {
-    fn default() -> Self {
-        Self::new(
-            8,
-            Duration::from_secs(1),
-            Duration::from_secs(60),
-            Duration::from_secs(300),
-        )
-    }
-}
-
 pub type BoolCallback = Arc<dyn Fn() -> bool + Send + Sync>;
 pub type TunnelHandler = Arc<dyn Fn(&mut Tunnel, &[u8]) + Send + Sync>;
 
-pub struct SupervisorCtx<C = Config> {
-    pub config: C,
+pub struct SupervisorCtx {
+    pub config: Arc<Config>,
     pub tls: TlsSetup,
     pub stop: Stop,
     pub can_serve: BoolCallback,
@@ -392,9 +394,9 @@ pub struct SupervisorCtx<C = Config> {
     pub handle: TunnelHandler,
 }
 
-impl<C> SupervisorCtx<C> {
+impl SupervisorCtx {
     pub fn new(
-        config: C,
+        config: Arc<Config>,
         tls: TlsSetup,
         stop: Stop,
         can_serve: BoolCallback,
@@ -413,12 +415,29 @@ impl<C> SupervisorCtx<C> {
 }
 
 #[derive(Debug)]
+struct IdleTunnel {
+    closer: TunnelCloser,
+    started: Instant,
+}
+
+struct ConnectFailureLog {
+    reason: String,
+    delay: Duration,
+    count: u32,
+}
+
+#[derive(Debug)]
 struct SharedInner {
     pool: PoolState,
-    idle: HashMap<u64, TunnelCloser>,
+    idle: HashMap<u64, IdleTunnel>,
     workers: usize,
     stopping: bool,
     blocked: bool,
+    generation: u64,
+    supervisor_done: bool,
+    last_connect_log: Option<Instant>,
+    connect_failures: u32,
+    recovery_log_pending: bool,
 }
 
 #[derive(Debug)]
@@ -436,41 +455,61 @@ impl Shared {
                 workers: 0,
                 stopping: false,
                 blocked: false,
+                generation: 0,
+                supervisor_done: false,
+                last_connect_log: None,
+                connect_failures: 0,
+                recovery_log_pending: false,
             }),
             changed: Condvar::new(),
         }
+    }
+
+    fn notify_change(&self, inner: &mut SharedInner) {
+        inner.generation = inner.generation.wrapping_add(1);
+        self.changed.notify_all();
     }
 }
 
 #[derive(Debug, Clone)]
 pub struct PoolHandle {
     shared: Arc<Shared>,
+    stop: Stop,
 }
 
 impl PoolHandle {
     pub fn new(config: &Config) -> Self {
         Self {
             shared: Arc::new(Shared::new(config)),
+            stop: Stop::new(),
         }
     }
 
     pub fn auth_rejected(&self, code: u16) {
-        {
+        let (new_pause, pause) = {
             let mut inner = lock(&self.shared.inner);
-            inner.pool.auth_rejected(Instant::now(), code);
-            self.shared.changed.notify_all();
+            let new_pause = inner.pool.auth_rejected(Instant::now(), code);
+            inner.recovery_log_pending = true;
+            let pause = inner.pool.auth_retry;
+            self.shared.notify_change(&mut inner);
+            (new_pause, pause)
+        };
+        if new_pause {
+            log::error!(
+                "hub authentication rejected (HTTP {code}); pausing new connects for {pause:?}"
+            );
         }
-        close_idle(&self.shared);
     }
 
     pub fn auth_ok(&self) {
         let mut inner = lock(&self.shared.inner);
         inner.pool.auth_ok(Instant::now());
-        self.shared.changed.notify_all();
+        self.shared.notify_change(&mut inner);
     }
 
     pub fn notify(&self) {
-        self.shared.changed.notify_all();
+        let mut inner = lock(&self.shared.inner);
+        self.shared.notify_change(&mut inner);
     }
 
     pub fn idle(&self) -> usize {
@@ -478,12 +517,34 @@ impl PoolHandle {
     }
 
     pub fn active(&self) -> usize {
-        let inner = lock(&self.shared.inner);
-        inner.pool.connecting().saturating_add(inner.pool.active())
+        lock(&self.shared.inner).pool.active()
     }
 
     pub fn workers(&self) -> usize {
         lock(&self.shared.inner).workers
+    }
+
+    pub fn wait_stopped(&self, timeout: Duration) -> bool {
+        self.notify();
+        let started = Instant::now();
+        let mut inner = lock(&self.shared.inner);
+        loop {
+            if self.stop.is_set() && inner.supervisor_done && inner.workers == 0 {
+                return true;
+            }
+            let elapsed = started.elapsed();
+            if elapsed >= timeout {
+                return false;
+            }
+            let remaining = timeout.saturating_sub(elapsed).min(CONTROL_WAIT);
+            match self.shared.changed.wait_timeout(inner, remaining) {
+                Ok((next, _)) => inner = next,
+                Err(poisoned) => {
+                    let (next, _) = poisoned.into_inner();
+                    inner = next;
+                }
+            }
+        }
     }
 }
 
@@ -491,42 +552,26 @@ impl PoolHandle {
 pub struct Supervisor;
 
 impl Supervisor {
-    pub fn run<C>(ctx: SupervisorCtx<C>) -> PoolHandle
-    where
-        C: Into<Arc<Config>>,
-    {
+    pub fn run(ctx: SupervisorCtx) -> PoolHandle {
         let runtime = Runtime::new(ctx);
         let shared = Arc::new(Shared::new(runtime.config.as_ref()));
         let handle = PoolHandle {
             shared: Arc::clone(&shared),
+            stop: runtime.stop.clone(),
         };
         let supervisor_shared = Arc::clone(&shared);
         let spawned = std::thread::Builder::new()
-            .name("hub-pool-supervisor".to_owned())
+            .name("tunnel-pool".to_owned())
             .stack_size(WORKER_STACK_SIZE)
             .spawn(move || run_supervisor(runtime, supervisor_shared));
         if let Err(error) = spawned {
             log::warn!("cannot start hub pool supervisor: {error}");
             let mut inner = lock(&shared.inner);
             inner.stopping = true;
-            shared.changed.notify_all();
+            inner.supervisor_done = true;
+            shared.notify_change(&mut inner);
         }
         handle
-    }
-
-    pub fn spawn<C>(ctx: SupervisorCtx<C>) -> PoolHandle
-    where
-        C: Into<Arc<Config>>,
-    {
-        Self::run(ctx)
-    }
-
-    pub fn run_blocking<C>(ctx: SupervisorCtx<C>, handle: PoolHandle)
-    where
-        C: Into<Arc<Config>>,
-    {
-        let runtime = Runtime::new(ctx);
-        run_supervisor(runtime, handle.shared);
     }
 }
 
@@ -541,10 +586,7 @@ struct Runtime {
 }
 
 impl Runtime {
-    fn new<C>(ctx: SupervisorCtx<C>) -> Self
-    where
-        C: Into<Arc<Config>>,
-    {
+    fn new(ctx: SupervisorCtx) -> Self {
         let SupervisorCtx {
             config,
             tls,
@@ -553,7 +595,6 @@ impl Runtime {
             blocked,
             handle,
         } = ctx;
-        let config = config.into();
         let thread_cap = config
             .pool_size
             .saturating_add(config.max_active_transfers)
@@ -582,14 +623,14 @@ struct WorkerCtx {
 
 struct WorkerGuard {
     shared: Arc<Shared>,
-    attempt_id: u64,
+    attempt: ConnectAttempt,
 }
 
 impl WorkerGuard {
-    fn new(shared: &Arc<Shared>, attempt_id: u64) -> Self {
+    fn new(shared: &Arc<Shared>, attempt: ConnectAttempt) -> Self {
         Self {
             shared: Arc::clone(shared),
-            attempt_id,
+            attempt,
         }
     }
 }
@@ -598,11 +639,13 @@ impl Drop for WorkerGuard {
     fn drop(&mut self) {
         let now = Instant::now();
         let mut inner = lock(&self.shared.inner);
-        if inner.idle.remove(&self.attempt_id).is_some() {
+        if inner.idle.remove(&self.attempt.id()).is_some() {
             inner.pool.idle_ended(now);
+        } else if inner.pool.attempts.contains_key(&self.attempt.id()) {
+            inner.pool.connect_cancelled(now, self.attempt);
         }
         inner.workers = inner.workers.saturating_sub(1);
-        self.shared.changed.notify_all();
+        self.shared.notify_change(&mut inner);
     }
 }
 
@@ -622,7 +665,7 @@ impl Drop for ActiveGuard {
     fn drop(&mut self) {
         let mut inner = lock(&self.shared.inner);
         inner.pool.active_finished(Instant::now());
-        self.shared.changed.notify_all();
+        self.shared.notify_change(&mut inner);
     }
 }
 
@@ -631,6 +674,7 @@ fn run_supervisor(runtime: Runtime, shared: Arc<Shared>) {
         if runtime.stop.is_set() {
             begin_shutdown(&shared);
             wait_for_workers(&shared, SHUTDOWN_TIMEOUT);
+            finish_supervisor(&shared);
             return;
         }
 
@@ -641,7 +685,7 @@ fn run_supervisor(runtime: Runtime, shared: Arc<Shared>) {
         }
         let can_serve = !blocked && (runtime.can_serve)();
         let now = Instant::now();
-        let (wanted, next, workers_full) = {
+        let (wanted, next, workers_full, generation) = {
             let mut inner = lock(&shared.inner);
             let wanted = if can_serve { inner.pool.wanted(now) } else { 0 };
             let full = workers_full(&inner, runtime.thread_cap);
@@ -650,7 +694,8 @@ fn run_supervisor(runtime: Runtime, shared: Arc<Shared>) {
             } else {
                 None
             };
-            (wanted, next, full)
+            shared.notify_change(&mut inner);
+            (wanted, next, full, inner.generation)
         };
 
         if can_serve && wanted > 0 && !workers_full {
@@ -661,13 +706,14 @@ fn run_supervisor(runtime: Runtime, shared: Arc<Shared>) {
             continue;
         }
 
-        let now = Instant::now();
-        let wait = match next {
-            Some(deadline) => deadline.saturating_duration_since(now).min(CONTROL_POLL),
-            None => CONTROL_POLL,
-        };
-        wait_changed(&shared, wait);
+        wait_changed(&shared, generation, next);
     }
+}
+
+fn finish_supervisor(shared: &Shared) {
+    let mut inner = lock(&shared.inner);
+    inner.supervisor_done = true;
+    shared.notify_change(&mut inner);
 }
 
 fn workers_full(inner: &SharedInner, cap: usize) -> bool {
@@ -697,7 +743,9 @@ fn refill(runtime: &Runtime, shared: &Arc<Shared>, mut remaining: usize) {
                 return;
             }
             inner.workers = inner.workers.saturating_add(1);
-            inner.pool.start_connect(now)
+            let attempt = inner.pool.start_connect(now);
+            shared.notify_change(&mut inner);
+            attempt
         };
         let worker = WorkerCtx {
             config: Arc::clone(&runtime.config),
@@ -709,19 +757,28 @@ fn refill(runtime: &Runtime, shared: &Arc<Shared>, mut remaining: usize) {
             attempt,
         };
         let spawned = std::thread::Builder::new()
-            .name(format!("hub-tunnel-worker-{}", attempt.id()))
+            .name(format!("tunnel-{}", attempt.id()))
             .stack_size(WORKER_STACK_SIZE)
             .spawn(move || worker_main(worker));
         match spawned {
             Ok(_) => {}
             Err(error) => {
-                let mut inner = lock(&shared.inner);
-                inner.workers = inner.workers.saturating_sub(1);
-                let _ = inner
-                    .pool
-                    .connect_failed(Instant::now(), attempt, random_factor());
-                shared.changed.notify_all();
-                log::warn!("cannot start hub tunnel worker: {error}");
+                let now = Instant::now();
+                let reason = format!(
+                    "cannot start hub tunnel worker: {}",
+                    safe_reason(&error.to_string(), runtime.config.as_ref())
+                );
+                let event = {
+                    let mut inner = lock(&shared.inner);
+                    inner.workers = inner.workers.saturating_sub(1);
+                    let delay = inner.pool.connect_failed(now, attempt, random_factor());
+                    let event = note_connect_failure(&mut inner, now, reason, delay);
+                    shared.notify_change(&mut inner);
+                    event
+                };
+                if let Some(event) = event {
+                    log_connect_failure(event);
+                }
                 return;
             }
         }
@@ -729,6 +786,86 @@ fn refill(runtime: &Runtime, shared: &Arc<Shared>, mut remaining: usize) {
         if remaining > 0 {
             let _ = runtime.stop.wait(CONNECT_GAP);
         }
+    }
+}
+
+fn note_connect_failure(
+    inner: &mut SharedInner,
+    now: Instant,
+    reason: String,
+    delay: Duration,
+) -> Option<ConnectFailureLog> {
+    inner.connect_failures = inner.connect_failures.saturating_add(1);
+    inner.recovery_log_pending = true;
+    let should_log = match inner.last_connect_log {
+        Some(last) => now.saturating_duration_since(last) >= CONNECT_LOG_INTERVAL,
+        None => true,
+    };
+    if !should_log {
+        return None;
+    }
+    inner.last_connect_log = Some(now);
+    Some(ConnectFailureLog {
+        reason,
+        delay,
+        count: inner.connect_failures,
+    })
+}
+
+fn note_good_tunnel(inner: &mut SharedInner) -> bool {
+    let recovered = inner.recovery_log_pending;
+    inner.recovery_log_pending = false;
+    inner.connect_failures = 0;
+    inner.last_connect_log = None;
+    recovered
+}
+
+fn log_connect_failure(event: ConnectFailureLog) {
+    log::warn!(
+        "hub tunnel connect failed: {}; backing off {:?} (count: {})",
+        event.reason,
+        event.delay,
+        event.count
+    );
+}
+
+fn safe_reason(message: &str, config: &Config) -> String {
+    let token = config.token.expose();
+    let mut reason = if token.is_empty() {
+        message.to_owned()
+    } else {
+        message.replace(token, "[redacted]")
+    };
+    if let Some(query) = reason.find('?') {
+        reason.truncate(query);
+    }
+    if reason.is_empty() {
+        reason.push_str("hub connection failed");
+    }
+    reason
+}
+
+fn connect_failure_reason(error: &ConnectError, config: &Config) -> String {
+    let message = match error {
+        ConnectError::Auth(code) => format!("HTTP {code}"),
+        ConnectError::Timeout => "hub connection timed out".to_owned(),
+        ConnectError::Failed(message) => message.clone(),
+    };
+    safe_reason(&message, config)
+}
+
+fn fail_connect(shared: &Shared, config: &Config, attempt: ConnectAttempt, error: &ConnectError) {
+    let now = Instant::now();
+    let reason = connect_failure_reason(error, config);
+    let event = {
+        let mut inner = lock(&shared.inner);
+        let delay = inner.pool.connect_failed(now, attempt, random_factor());
+        let event = note_connect_failure(&mut inner, now, reason, delay);
+        shared.notify_change(&mut inner);
+        event
+    };
+    if let Some(event) = event {
+        log_connect_failure(event);
     }
 }
 
@@ -742,26 +879,29 @@ fn worker_main(worker: WorkerCtx) {
         shared,
         attempt,
     } = worker;
-    let _worker_guard = WorkerGuard::new(&shared, attempt.id());
+    let _worker_guard = WorkerGuard::new(&shared, attempt);
     let mut tunnel = match connect(&config, &tls) {
         Ok(tunnel) => tunnel,
         Err(ConnectError::Auth(code)) => {
-            {
+            let (new_pause, pause) = {
                 let mut inner = lock(&shared.inner);
-                inner
+                let new_pause = inner
                     .pool
                     .connect_auth_rejected(Instant::now(), attempt, code);
-                shared.changed.notify_all();
+                inner.recovery_log_pending = true;
+                let pause = inner.pool.auth_retry;
+                shared.notify_change(&mut inner);
+                (new_pause, pause)
+            };
+            if new_pause {
+                log::error!(
+                    "hub authentication rejected (HTTP {code}); pausing new connects for {pause:?}"
+                );
             }
-            close_idle(&shared);
             return;
         }
-        Err(ConnectError::Timeout) | Err(ConnectError::Failed(_)) => {
-            let mut inner = lock(&shared.inner);
-            let _ = inner
-                .pool
-                .connect_failed(Instant::now(), attempt, random_factor());
-            shared.changed.notify_all();
+        Err(error @ ConnectError::Timeout) | Err(error @ ConnectError::Failed(_)) => {
+            fail_connect(&shared, config.as_ref(), attempt, &error);
             return;
         }
     };
@@ -769,53 +909,76 @@ fn worker_main(worker: WorkerCtx) {
     let closer = tunnel.closer();
     let blocked_now = (blocked)();
     let now = Instant::now();
-    let mut inner = lock(&shared.inner);
-    if inner.stopping
-        || inner.blocked
-        || blocked_now
-        || stop.is_set()
-        || !inner.pool.can_accept_idle(now)
-    {
-        inner.pool.connect_cancelled(now, attempt);
-        shared.changed.notify_all();
-        return;
+    let recovered = {
+        let mut inner = lock(&shared.inner);
+        if inner.stopping
+            || inner.blocked
+            || blocked_now
+            || stop.is_set()
+            || !inner.pool.can_accept_idle(now)
+        {
+            inner.pool.connect_cancelled(now, attempt);
+            shared.notify_change(&mut inner);
+            return;
+        }
+        if !inner.pool.connect_succeeded(now, attempt) {
+            shared.notify_change(&mut inner);
+            return;
+        }
+        inner.idle.insert(
+            attempt.id(),
+            IdleTunnel {
+                closer,
+                started: now,
+            },
+        );
+        let recovered = note_good_tunnel(&mut inner);
+        shared.notify_change(&mut inner);
+        recovered
+    };
+    if recovered {
+        log::info!("hub tunnel connected after recovery");
     }
-    if !inner.pool.connect_succeeded(now, attempt) {
-        shared.changed.notify_all();
-        return;
-    }
-    inner.idle.insert(attempt.id(), closer);
-    shared.changed.notify_all();
-    drop(inner);
 
     let command = tunnel.read_command(IDLE_COMMAND_TIMEOUT);
     let blocked_now = (blocked)();
     let now = Instant::now();
     let mut inner = lock(&shared.inner);
-    if inner.idle.remove(&attempt.id()).is_none() {
-        shared.changed.notify_all();
+    let Some(idle) = inner.idle.remove(&attempt.id()) else {
         return;
-    }
+    };
+    let own_close = inner.stopping || inner.blocked || blocked_now || stop.is_set();
+    let auth_paused = inner.pool.phase == PoolPhase::AuthPaused
+        || inner.pool.auth_until.is_some_and(|until| now < until);
+    let short_lived = now.saturating_duration_since(idle.started) < SHORT_TUNNEL_LIFETIME;
     let command = match command {
-        Ok(bytes)
-            if !bytes.is_empty()
-                && !inner.stopping
-                && !inner.blocked
-                && !blocked_now
-                && !stop.is_set() =>
-        {
-            Some(bytes)
-        }
+        Ok(bytes) if !bytes.is_empty() && !own_close => Some(bytes),
         _ => None,
     };
     if let Some(bytes) = command {
         inner.pool.command_received(now);
+        shared.notify_change(&mut inner);
         drop(inner);
         let _active_guard = ActiveGuard::new(&shared);
         (handle)(&mut tunnel, &bytes);
     } else {
         inner.pool.idle_ended(now);
-        shared.changed.notify_all();
+        let failure = if !own_close && !auth_paused && short_lived {
+            let delay = inner.pool.short_idle_failed(now, random_factor());
+            note_connect_failure(
+                &mut inner,
+                now,
+                "hub tunnel ended before a command".to_owned(),
+                delay,
+            )
+        } else {
+            None
+        };
+        shared.notify_change(&mut inner);
+        drop(inner);
+        if let Some(event) = failure {
+            log_connect_failure(event);
+        }
     }
 }
 
@@ -828,17 +991,18 @@ fn random_factor() -> f64 {
 fn close_idle(shared: &Shared) {
     let closers = {
         let mut inner = lock(&shared.inner);
-        let closers = inner
-            .idle
-            .drain()
-            .map(|(_, closer)| closer)
-            .collect::<Vec<_>>();
+        let idle = std::mem::take(&mut inner.idle);
+        let count = idle.len();
         let now = Instant::now();
-        for _ in 0..closers.len() {
+        for _ in 0..count {
             inner.pool.idle_ended(now);
         }
-        shared.changed.notify_all();
-        closers
+        if count > 0 {
+            shared.notify_change(&mut inner);
+        }
+        idle.into_values()
+            .map(|idle| idle.closer)
+            .collect::<Vec<_>>()
     };
     for closer in closers {
         closer.close();
@@ -847,8 +1011,10 @@ fn close_idle(shared: &Shared) {
 
 fn set_blocked(shared: &Shared, blocked: bool) {
     let mut inner = lock(&shared.inner);
-    inner.blocked = blocked;
-    shared.changed.notify_all();
+    if inner.blocked != blocked {
+        inner.blocked = blocked;
+        shared.notify_change(&mut inner);
+    }
 }
 
 fn begin_shutdown(shared: &Shared) {
@@ -856,17 +1022,48 @@ fn begin_shutdown(shared: &Shared) {
         let mut inner = lock(&shared.inner);
         inner.stopping = true;
         inner.blocked = true;
-        shared.changed.notify_all();
+        shared.notify_change(&mut inner);
     }
     close_idle(shared);
 }
 
-fn wait_changed(shared: &Shared, timeout: Duration) {
-    let inner = lock(&shared.inner);
-    match shared.changed.wait_timeout(inner, timeout) {
-        Ok(_) => {}
-        Err(poisoned) => {
-            let _ = poisoned.into_inner();
+fn wait_changed(shared: &Shared, generation: u64, next: Option<Instant>) {
+    let mut inner = lock(&shared.inner);
+    if inner.generation != generation {
+        return;
+    }
+    let now = Instant::now();
+    let timeout = match next {
+        Some(deadline) => deadline.saturating_duration_since(now).min(CONTROL_WAIT),
+        None => CONTROL_WAIT,
+    };
+    if timeout.is_zero() {
+        return;
+    }
+    let started = Instant::now();
+    loop {
+        if inner.generation != generation {
+            return;
+        }
+        let elapsed = started.elapsed();
+        if elapsed >= timeout {
+            return;
+        }
+        let remaining = timeout.saturating_sub(elapsed);
+        match shared.changed.wait_timeout(inner, remaining) {
+            Ok((next_inner, result)) => {
+                inner = next_inner;
+                if result.timed_out() {
+                    return;
+                }
+            }
+            Err(poisoned) => {
+                let (next_inner, result) = poisoned.into_inner();
+                inner = next_inner;
+                if result.timed_out() {
+                    return;
+                }
+            }
         }
     }
 }
