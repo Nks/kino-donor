@@ -31,7 +31,7 @@ First version in Rust. It replaces the Python agent, version 2.2, and speaks the
 - **Links.** Links with an absolute target are not followed, even inside the library. A link to a subtitle must end at a subtitle file. The film numbers of a linked file come from the folder of the link.
 - **`.kinoignore`.** A file larger than 256 KB, with more than 1,000 rules, with a rule longer than 1,024 characters or in UTF-16 counts as unusable and hides its folder. An unusable file in the top folder hides that whole library. A path that takes the rules more than 10,000,000 steps to compare is hidden.
 - **Names and depth.** Names that are not valid UTF-8, names with a backslash and folders more than 64 levels deep are left out.
-- **Missing media folder.** When `MOVIES_DIR` or `TV_DIR` is missing, unreadable or without any video, its last list is kept for `ROOT_MISSING_GRACE_SEC` (6 hours), not without end, and only while the agent runs: after a restart nothing of such a folder is sent. When your rules hide all of it, the list is emptied at once.
+- **Missing media folder.** When `MOVIES_DIR` or `TV_DIR` is missing, unreadable or without any video, its last list is kept for `ROOT_MISSING_GRACE_SEC` (6 hours), not without end, and only when the agent has found a video in the folder since its start. When neither folder can be opened at the start, no list is sent. When your rules hide all of it, the list is emptied at once.
 - **Film details.** `ffprobe` gets one try of 20 s, not one of 10 s and one of 20 s. Failed films are tried again alone, without a new scan of the whole library.
 - **Subtitles.** The time limit assumes a read speed of 30 MB/s and ends at 3600 s; it was 40 MB/s and 2400 s. A reply holds at most 256 tracks. `ffmpeg` and `ffprobe` read one film at a time, whatever `MAX_SUB_EXTRACTIONS` says; other requests are answered as busy after a short wait. After a failure the wait is `SUB_FAIL_RETRY_SEC` or ten times what the failed run took, whichever is longer.
 - **Plex and Jellyfin.** The databases are read only at the paths in `PLEX_DB` and `JELLYFIN_DB`; usual places are not searched. A match by file name or by the last two parts of the path also needs the same file size. Reading a database stops after 30 s.
@@ -39,4 +39,4 @@ First version in Rust. It replaces the Python agent, version 2.2, and speaks the
 
 ### Removed
 
-- The cache files of the Python agent are not imported. `ALLOWLIST_CACHE` is ignored with a warning. `PROBE_CACHE` only names the state folder when `STATE_DIR` is not set.
+- The cache files of the Python agent are not imported. `ALLOWLIST_CACHE` is ignored with a warning. `PROBE_CACHE` only names the state folder when `STATE_DIR` is not set, and that folder must not be `/`.
