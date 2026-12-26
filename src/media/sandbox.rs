@@ -1,16 +1,20 @@
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
+use std::os::fd::AsFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{ChildStderr, ChildStdout, Command, ExitCode, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use landlock::{RulesetAttr, RulesetCreatedAttr};
+use landlock::{Access, Compatible, RulesetAttr, RulesetCreatedAttr};
 use rustix::process::{Resource, Rlimit, setrlimit};
+
+use crate::config::LandlockMode;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
@@ -56,6 +60,16 @@ pub enum ChildError {
 }
 
 pub fn run(spec: ChildSpec) -> Result<ChildOutput, ChildError> {
+    run_with_landlock(spec, LandlockMode::Auto)
+}
+
+pub fn run_with_landlock(
+    spec: ChildSpec,
+    landlock: LandlockMode,
+) -> Result<ChildOutput, ChildError> {
+    let deadline = Instant::now()
+        .checked_add(spec.timeout)
+        .unwrap_or_else(Instant::now);
     let cpu_seconds = spec
         .limits
         .cpu_seconds
@@ -70,6 +84,8 @@ pub fn run(spec: ChildSpec) -> Result<ChildOutput, ChildError> {
     cmd.arg(spec.limits.file_size_bytes.to_string());
     cmd.arg("--nofile");
     cmd.arg(spec.limits.max_open_files.to_string());
+    cmd.arg("--landlock");
+    cmd.arg(landlock.as_str());
     if let Some(out_dir) = spec.out_dir {
         cmd.arg("--out-dir");
         cmd.arg(out_dir);
@@ -94,11 +110,13 @@ pub fn run(spec: ChildSpec) -> Result<ChildOutput, ChildError> {
         let _ = child.wait();
         return Err(ChildError::Spawn);
     };
+    set_nonblocking(&stdout_pipe);
+    set_nonblocking(&stderr_pipe);
     let overflow = Arc::new(AtomicBool::new(false));
     let stdout_overflow = Arc::clone(&overflow);
     let stdout_reader = thread::Builder::new()
         .name("sandbox-stdout".to_owned())
-        .spawn(move || read_stdout(stdout_pipe, spec.max_stdout, &stdout_overflow));
+        .spawn(move || read_stdout(stdout_pipe, spec.max_stdout, &stdout_overflow, deadline));
     let stdout_handle = match stdout_reader {
         Ok(handle) => handle,
         Err(_) => {
@@ -109,7 +127,7 @@ pub fn run(spec: ChildSpec) -> Result<ChildOutput, ChildError> {
     };
     let stderr_reader = thread::Builder::new()
         .name("sandbox-stderr".to_owned())
-        .spawn(move || read_stderr(stderr_pipe));
+        .spawn(move || read_stderr(stderr_pipe, deadline));
     let stderr_handle = match stderr_reader {
         Ok(handle) => handle,
         Err(_) => {
@@ -119,15 +137,10 @@ pub fn run(spec: ChildSpec) -> Result<ChildOutput, ChildError> {
             return Err(ChildError::Spawn);
         }
     };
-    let deadline = Instant::now()
-        .checked_add(spec.timeout)
-        .unwrap_or_else(Instant::now);
     let mut timed_out = false;
-    let mut overflowed = false;
     loop {
         if overflow.load(Ordering::Relaxed) {
             kill_group(pid);
-            overflowed = true;
             break;
         }
         match child.try_wait() {
@@ -146,10 +159,11 @@ pub fn run(spec: ChildSpec) -> Result<ChildOutput, ChildError> {
             }
         }
     }
+    kill_group(pid);
     let status = child.wait();
     let stdout = stdout_handle.join().unwrap_or_default();
     let stderr_tail = stderr_handle.join().unwrap_or_default();
-    if overflowed {
+    if overflow.load(Ordering::Relaxed) {
         return Err(ChildError::OutputTooLarge);
     }
     if timed_out {
@@ -165,11 +179,70 @@ pub fn run(spec: ChildSpec) -> Result<ChildOutput, ChildError> {
     }
 }
 
+pub fn hide_from_children() {
+    let _ = rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable);
+}
+
+pub fn landlock_abi() -> Option<u32> {
+    if !landlock_probe_fs() {
+        return None;
+    }
+    if landlock_probe_net() {
+        if landlock_probe_scope() {
+            Some(6)
+        } else {
+            Some(4)
+        }
+    } else {
+        Some(1)
+    }
+}
+
+fn landlock_probe_fs() -> bool {
+    landlock::Ruleset::default()
+        .set_compatibility(landlock::CompatLevel::HardRequirement)
+        .handle_access(landlock::AccessFs::ReadFile)
+        .map(|ruleset| ruleset.create().is_ok())
+        .unwrap_or(false)
+}
+
+fn landlock_probe_net() -> bool {
+    landlock::Ruleset::default()
+        .set_compatibility(landlock::CompatLevel::HardRequirement)
+        .handle_access(landlock::AccessFs::ReadFile)
+        .and_then(|ruleset| ruleset.handle_access(landlock::AccessNet::ConnectTcp))
+        .map(|ruleset| ruleset.create().is_ok())
+        .unwrap_or(false)
+}
+
+fn landlock_probe_scope() -> bool {
+    landlock::Ruleset::default()
+        .set_compatibility(landlock::CompatLevel::HardRequirement)
+        .handle_access(landlock::AccessFs::ReadFile)
+        .and_then(|ruleset| {
+            ruleset.scope(landlock::BitFlags::from(
+                landlock::Scope::AbstractUnixSocket,
+            ))
+        })
+        .map(|ruleset| ruleset.create().is_ok())
+        .unwrap_or(false)
+}
+
+#[doc(hidden)]
+pub fn set_test_sandbox_exe(path: PathBuf) {
+    if let Ok(mut guard) = TEST_SANDBOX_EXE.lock() {
+        *guard = Some(path);
+    }
+}
+
+static TEST_SANDBOX_EXE: Mutex<Option<PathBuf>> = Mutex::new(None);
+
 pub fn exec_main(args: &[OsString]) -> ExitCode {
     let mut memory_mb = Limits::default().memory_mb;
     let mut cpu_seconds: Option<u64> = None;
     let mut file_size_bytes = Limits::default().file_size_bytes;
     let mut max_open_files = Limits::default().max_open_files;
+    let mut landlock = LandlockMode::Auto;
     let mut out_dir: Option<PathBuf> = None;
     let mut program: Option<OsString> = None;
     let mut program_args: Vec<OsString> = Vec::new();
@@ -208,6 +281,14 @@ pub fn exec_main(args: &[OsString]) -> ExitCode {
                 };
                 max_open_files = parsed;
             }
+            Some("--landlock") => {
+                landlock = match value.to_str() {
+                    Some("auto") => LandlockMode::Auto,
+                    Some("off") => LandlockMode::Off,
+                    Some("require") => LandlockMode::Require,
+                    _ => return ExitCode::from(2),
+                };
+            }
             Some("--out-dir") => {
                 out_dir = Some(PathBuf::from(value));
             }
@@ -217,15 +298,37 @@ pub fn exec_main(args: &[OsString]) -> ExitCode {
     let Some(program) = program else {
         return ExitCode::from(2);
     };
-    set_limit(Resource::As, memory_mb.saturating_mul(1024 * 1024));
-    set_limit(Resource::Cpu, cpu_seconds.unwrap_or(20));
-    set_limit(Resource::Fsize, file_size_bytes);
-    set_limit(Resource::Nofile, u64::from(max_open_files));
-    set_limit(Resource::Core, 0);
+    if set_limit(Resource::As, memory_mb.saturating_mul(1024 * 1024)).is_err() {
+        eprintln!("sandbox-exec: cannot set address-space limit");
+        return ExitCode::from(1);
+    }
+    if set_limit(Resource::Cpu, cpu_seconds.unwrap_or(20)).is_err() {
+        eprintln!("sandbox-exec: cannot set cpu limit");
+        return ExitCode::from(1);
+    }
+    if set_limit(Resource::Fsize, file_size_bytes).is_err() {
+        eprintln!("sandbox-exec: cannot set file-size limit");
+        return ExitCode::from(1);
+    }
+    if set_limit(Resource::Nofile, u64::from(max_open_files)).is_err() {
+        eprintln!("sandbox-exec: cannot set open-file limit");
+        return ExitCode::from(1);
+    }
+    if set_limit(Resource::Core, 0).is_err() {
+        eprintln!("sandbox-exec: cannot set core limit");
+        return ExitCode::from(1);
+    }
     let _ = rustix::process::nice(19);
     let _ = std::fs::write("/proc/self/oom_score_adj", "1000");
     let program_path = Path::new(&program);
-    apply_landlock(program_path, out_dir.as_deref());
+    if let Err(message) = apply_landlock(program_path, out_dir.as_deref(), landlock) {
+        eprintln!("{message}");
+        return ExitCode::from(1);
+    }
+    if let Err(message) = apply_seccomp() {
+        eprintln!("{message}");
+        return ExitCode::from(1);
+    }
     let mut cmd = Command::new(program_path);
     cmd.args(&program_args);
     let error = cmd.exec();
@@ -234,15 +337,9 @@ pub fn exec_main(args: &[OsString]) -> ExitCode {
 }
 
 fn sandbox_exe() -> PathBuf {
-    if let Ok(current) = std::env::current_exe() {
-        if current.file_name().is_some_and(|name| name == "kino-donor") {
-            return current;
-        }
-        if let Some(parent) = current.parent().and_then(|dir| dir.parent()) {
-            let candidate = parent.join("kino-donor");
-            if candidate.is_file() {
-                return candidate;
-            }
+    if let Ok(guard) = TEST_SANDBOX_EXE.lock() {
+        if let Some(path) = guard.as_ref() {
+            return path.clone();
         }
     }
     PathBuf::from("/proc/self/exe")
@@ -262,17 +359,28 @@ fn parse_u64(value: &OsString) -> Option<u64> {
     value.to_str()?.parse().ok()
 }
 
-fn set_limit(resource: Resource, value: u64) {
-    let _ = setrlimit(
+fn set_nonblocking(fd: &impl AsFd) {
+    if let Ok(flags) = rustix::fs::fcntl_getfl(fd.as_fd()) {
+        let _ = rustix::fs::fcntl_setfl(fd.as_fd(), flags | rustix::fs::OFlags::NONBLOCK);
+    }
+}
+
+fn set_limit(resource: Resource, value: u64) -> Result<(), rustix::io::Errno> {
+    setrlimit(
         resource,
         Rlimit {
             current: Some(value),
             maximum: Some(value),
         },
-    );
+    )
 }
 
-fn read_stdout(mut pipe: ChildStdout, max_stdout: usize, overflow: &AtomicBool) -> Vec<u8> {
+fn read_stdout(
+    mut pipe: ChildStdout,
+    max_stdout: usize,
+    overflow: &AtomicBool,
+    deadline: Instant,
+) -> Vec<u8> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 8192];
     loop {
@@ -287,13 +395,19 @@ fn read_stdout(mut pipe: ChildStdout, max_stdout: usize, overflow: &AtomicBool) 
                     buf.extend_from_slice(slice);
                 }
             }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
             Err(_) => break,
         }
     }
     buf
 }
 
-fn read_stderr(mut pipe: ChildStderr) -> Vec<u8> {
+fn read_stderr(mut pipe: ChildStderr, deadline: Instant) -> Vec<u8> {
     const TAIL: usize = 4096;
     let mut buf = Vec::new();
     let mut chunk = [0u8; 8192];
@@ -309,56 +423,103 @@ fn read_stderr(mut pipe: ChildStderr) -> Vec<u8> {
                     }
                 }
             }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
             Err(_) => break,
         }
     }
     buf
 }
 
-fn apply_landlock(program: &Path, out_dir: Option<&Path>) {
-    let Some(ruleset) =
-        build_ruleset(program, out_dir, true).or_else(|| build_ruleset(program, out_dir, false))
-    else {
-        return;
-    };
-    let _ = ruleset.restrict_self();
-}
-
-fn build_ruleset(
+fn apply_landlock(
     program: &Path,
     out_dir: Option<&Path>,
+    mode: LandlockMode,
+) -> Result<(), String> {
+    if mode == LandlockMode::Off {
+        return Ok(());
+    }
+    let Some(abi_id) = landlock_abi() else {
+        if mode == LandlockMode::Auto {
+            return Ok(());
+        }
+        return Err("sandbox-exec: landlock is not supported by the kernel".to_owned());
+    };
+    let mut scope_flags = landlock::BitFlags::<landlock::Scope>::EMPTY;
+    if abi_id >= 4 {
+        scope_flags |= landlock::BitFlags::from(landlock::Scope::Signal);
+    }
+    if abi_id >= 6 {
+        scope_flags |= landlock::BitFlags::from(landlock::Scope::AbstractUnixSocket);
+    }
+    let scope = if scope_flags.is_empty() {
+        None
+    } else {
+        Some(scope_flags)
+    };
+    let abi = match abi_id {
+        1 => landlock::ABI::V1,
+        4 => landlock::ABI::V4,
+        _ => landlock::ABI::V6,
+    };
+    let mut attempts: Vec<(bool, Option<landlock::BitFlags<landlock::Scope>>)> = Vec::new();
+    if scope.is_some() {
+        attempts.push((abi_id >= 4, scope));
+    }
+    attempts.push((abi_id >= 4, None));
+    attempts.push((false, None));
+    for (with_net, attempt_scope) in attempts {
+        if try_restrict(program, out_dir, abi, with_net, attempt_scope).is_ok() {
+            return Ok(());
+        }
+    }
+    Err("sandbox-exec: landlock ruleset could not be enforced".to_owned())
+}
+
+fn try_restrict(
+    program: &Path,
+    out_dir: Option<&Path>,
+    abi: landlock::ABI,
     with_net: bool,
-) -> Option<landlock::RulesetCreated> {
+    scope: Option<landlock::BitFlags<landlock::Scope>>,
+) -> Result<(), ()> {
     let mut ruleset = landlock::Ruleset::default()
-        .handle_access(all_fs_access())
-        .ok()?;
+        .handle_access(landlock::AccessFs::from_all(abi))
+        .map_err(|_| ())?;
     if with_net {
-        ruleset = ruleset.handle_access(all_net_access()).ok()?;
+        ruleset = ruleset
+            .handle_access(landlock::AccessNet::from_all(abi))
+            .map_err(|_| ())?;
     }
-    let mut ruleset = ruleset.create().ok()?;
-    for ancestor in program.ancestors().skip(1) {
-        ruleset = add_rule(ruleset, ancestor, landlock::AccessFs::Execute.into())?;
+    if let Some(scope) = scope {
+        ruleset = ruleset.scope(scope).map_err(|_| ())?;
     }
+    let mut ruleset = ruleset.create().map_err(|_| ())?;
     ruleset = add_rule(
         ruleset,
         program,
         landlock::AccessFs::ReadFile | landlock::AccessFs::Execute,
-    )?;
-    for dir in ["/lib", "/usr/lib", "/lib64", "/usr/lib64"] {
-        if std::fs::metadata(dir).is_ok() {
-            ruleset = add_rule(
-                ruleset,
-                Path::new(dir),
-                landlock::AccessFs::ReadFile
-                    | landlock::AccessFs::ReadDir
-                    | landlock::AccessFs::Execute,
-            )?;
+    )
+    .map_err(|_| ())?;
+    if has_interp(program) {
+        for dir in ["/lib", "/usr/lib", "/lib64", "/usr/lib64"] {
+            if std::fs::metadata(dir).is_ok() {
+                ruleset = add_rule(
+                    ruleset,
+                    Path::new(dir),
+                    landlock::AccessFs::ReadFile
+                        | landlock::AccessFs::ReadDir
+                        | landlock::AccessFs::Execute,
+                )
+                .map_err(|_| ())?;
+            }
         }
     }
     if let Some(dir) = out_dir {
-        for ancestor in dir.ancestors().skip(1) {
-            ruleset = add_rule(ruleset, ancestor, landlock::AccessFs::Execute.into())?;
-        }
         ruleset = add_rule(
             ruleset,
             dir,
@@ -367,48 +528,247 @@ fn build_ruleset(
                 | landlock::AccessFs::WriteFile
                 | landlock::AccessFs::Truncate
                 | landlock::AccessFs::MakeReg,
-        )?;
+        )
+        .map_err(|_| ())?;
     }
-    Some(ruleset)
+    let status = ruleset.restrict_self().map_err(|_| ())?;
+    if status.ruleset != landlock::RulesetStatus::FullyEnforced {
+        return Err(());
+    }
+    Ok(())
 }
 
-fn all_fs_access() -> landlock::BitFlags<landlock::AccessFs> {
-    landlock::AccessFs::Execute
-        | landlock::AccessFs::WriteFile
-        | landlock::AccessFs::ReadFile
-        | landlock::AccessFs::ReadDir
-        | landlock::AccessFs::RemoveDir
-        | landlock::AccessFs::RemoveFile
-        | landlock::AccessFs::MakeChar
-        | landlock::AccessFs::MakeDir
-        | landlock::AccessFs::MakeReg
-        | landlock::AccessFs::MakeSock
-        | landlock::AccessFs::MakeFifo
-        | landlock::AccessFs::MakeBlock
-        | landlock::AccessFs::MakeSym
-        | landlock::AccessFs::Refer
-        | landlock::AccessFs::Truncate
-        | landlock::AccessFs::IoctlDev
-        | landlock::AccessFs::ResolveUnix
+fn has_interp(program: &Path) -> bool {
+    let Ok(mut file) = File::open(program) else {
+        return false;
+    };
+    let mut head = [0u8; 64];
+    if file.read_exact(&mut head).is_err() {
+        return false;
+    }
+    if head.first() != Some(&0x7f)
+        || head.get(1) != Some(&b'E')
+        || head.get(2) != Some(&b'L')
+        || head.get(3) != Some(&b'F')
+    {
+        return false;
+    }
+    let is_64 = head.get(4) == Some(&2);
+    let is_32 = head.get(4) == Some(&1);
+    if !is_64 && !is_32 {
+        return false;
+    }
+    let (phoff, phentsize, phnum) = if is_64 {
+        let Some(phoff) = u64_at(&head, 32) else {
+            return false;
+        };
+        let Some(phentsize) = u16_at(&head, 54) else {
+            return false;
+        };
+        let Some(phnum) = u16_at(&head, 56) else {
+            return false;
+        };
+        (phoff, u64::from(phentsize), usize::from(phnum))
+    } else {
+        let Some(phoff) = u32_at(&head, 28) else {
+            return false;
+        };
+        let Some(phentsize) = u16_at(&head, 42) else {
+            return false;
+        };
+        let Some(phnum) = u16_at(&head, 44) else {
+            return false;
+        };
+        (u64::from(phoff), u64::from(phentsize), usize::from(phnum))
+    };
+    if !(32..=256).contains(&phentsize) || !(1..=256).contains(&phnum) {
+        return false;
+    }
+    for index in 0..phnum {
+        let mut entry = vec![0u8; phentsize as usize];
+        if file
+            .seek(SeekFrom::Start(phoff + u64::from(index as u32) * phentsize))
+            .is_err()
+        {
+            return false;
+        }
+        if file.read_exact(&mut entry).is_err() {
+            return false;
+        }
+        if u32_at(&entry, 0) == Some(3) {
+            return true;
+        }
+    }
+    false
 }
 
-fn all_net_access() -> landlock::BitFlags<landlock::AccessNet> {
-    landlock::AccessNet::BindTcp
-        | landlock::AccessNet::ConnectTcp
-        | landlock::AccessNet::BindUdp
-        | landlock::AccessNet::ConnectSendUdp
+fn u16_at(bytes: &[u8], offset: usize) -> Option<u16> {
+    let slice = bytes.get(offset..offset.checked_add(2)?)?;
+    let mut arr = [0u8; 2];
+    arr.copy_from_slice(slice);
+    Some(u16::from_le_bytes(arr))
+}
+
+fn u32_at(bytes: &[u8], offset: usize) -> Option<u32> {
+    let slice = bytes.get(offset..offset.checked_add(4)?)?;
+    let mut arr = [0u8; 4];
+    arr.copy_from_slice(slice);
+    Some(u32::from_le_bytes(arr))
+}
+
+fn u64_at(bytes: &[u8], offset: usize) -> Option<u64> {
+    let slice = bytes.get(offset..offset.checked_add(8)?)?;
+    let mut arr = [0u8; 8];
+    arr.copy_from_slice(slice);
+    Some(u64::from_le_bytes(arr))
 }
 
 fn add_rule(
     ruleset: landlock::RulesetCreated,
     path: &Path,
     access: landlock::BitFlags<landlock::AccessFs>,
-) -> Option<landlock::RulesetCreated> {
-    if std::fs::metadata(path).is_err() {
-        return Some(ruleset);
-    }
-    let fd = landlock::PathFd::new(path).ok()?;
+) -> Result<landlock::RulesetCreated, ()> {
+    let fd = landlock::PathFd::new(path).map_err(|_| ())?;
     ruleset
         .add_rule(landlock::PathBeneath::new(fd, access))
-        .ok()
+        .map_err(|_| ())
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn apply_seccomp() -> Result<(), String> {
+    Err("sandbox-exec: seccomp is not supported on this architecture".to_owned())
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn apply_seccomp() -> Result<(), String> {
+    #[cfg(target_arch = "x86_64")]
+    let arch = seccompiler::TargetArch::x86_64;
+    #[cfg(target_arch = "aarch64")]
+    let arch = seccompiler::TargetArch::aarch64;
+    let self_pid = rustix::process::getpid().as_raw_pid();
+    let mut clone3_rules: BTreeMap<i64, Vec<seccompiler::SeccompRule>> = BTreeMap::new();
+    clone3_rules.insert(libc::SYS_clone3, vec![]);
+    install_seccomp(
+        clone3_rules,
+        arch,
+        seccompiler::SeccompAction::Errno(libc::ENOSYS as u32),
+    )?;
+    let mut rules: BTreeMap<i64, Vec<seccompiler::SeccompRule>> = BTreeMap::new();
+    deny_syscall(&mut rules, libc::SYS_socket)?;
+    deny_syscall(&mut rules, libc::SYS_socketpair)?;
+    deny_syscall(&mut rules, libc::SYS_ptrace)?;
+    deny_syscall(&mut rules, libc::SYS_process_vm_readv)?;
+    deny_syscall(&mut rules, libc::SYS_process_vm_writev)?;
+    deny_other_pid(&mut rules, libc::SYS_kill, 0, self_pid)?;
+    deny_other_pid(&mut rules, libc::SYS_tkill, 0, self_pid)?;
+    deny_other_pid(&mut rules, libc::SYS_tgkill, 0, self_pid)?;
+    deny_syscall(&mut rules, libc::SYS_pidfd_open)?;
+    deny_syscall(&mut rules, libc::SYS_pidfd_getfd)?;
+    deny_syscall(&mut rules, libc::SYS_pidfd_send_signal)?;
+    deny_syscall(&mut rules, libc::SYS_setsid)?;
+    deny_syscall(&mut rules, libc::SYS_setpgid)?;
+    deny_other_pid(&mut rules, libc::SYS_prlimit64, 0, self_pid)?;
+    deny_clone_without_thread(&mut rules, libc::SYS_clone)?;
+    deny_syscall(&mut rules, libc::SYS_fork)?;
+    deny_syscall(&mut rules, libc::SYS_vfork)?;
+    deny_syscall(&mut rules, libc::SYS_execveat)?;
+    deny_syscall(&mut rules, libc::SYS_memfd_create)?;
+    deny_syscall(&mut rules, libc::SYS_unshare)?;
+    deny_syscall(&mut rules, libc::SYS_setns)?;
+    deny_syscall(&mut rules, libc::SYS_mount)?;
+    deny_syscall(&mut rules, libc::SYS_umount2)?;
+    deny_syscall(&mut rules, libc::SYS_pivot_root)?;
+    deny_syscall(&mut rules, libc::SYS_chroot)?;
+    deny_syscall(&mut rules, libc::SYS_bpf)?;
+    deny_syscall(&mut rules, libc::SYS_perf_event_open)?;
+    deny_syscall(&mut rules, libc::SYS_userfaultfd)?;
+    deny_syscall(&mut rules, libc::SYS_io_uring_setup)?;
+    deny_syscall(&mut rules, libc::SYS_io_uring_enter)?;
+    deny_syscall(&mut rules, libc::SYS_io_uring_register)?;
+    deny_syscall(&mut rules, libc::SYS_add_key)?;
+    deny_syscall(&mut rules, libc::SYS_request_key)?;
+    deny_syscall(&mut rules, libc::SYS_keyctl)?;
+    deny_syscall(&mut rules, libc::SYS_init_module)?;
+    deny_syscall(&mut rules, libc::SYS_finit_module)?;
+    deny_syscall(&mut rules, libc::SYS_delete_module)?;
+    install_seccomp(
+        rules,
+        arch,
+        seccompiler::SeccompAction::Errno(libc::EPERM as u32),
+    )?;
+    Ok(())
+}
+
+fn install_seccomp(
+    rules: BTreeMap<i64, Vec<seccompiler::SeccompRule>>,
+    arch: seccompiler::TargetArch,
+    match_action: seccompiler::SeccompAction,
+) -> Result<(), String> {
+    let filter = seccompiler::SeccompFilter::new(
+        rules,
+        seccompiler::SeccompAction::Allow,
+        match_action,
+        arch,
+    )
+    .map_err(|_| "sandbox-exec: seccomp filter could not be built".to_owned())?;
+    let program = seccompiler::BpfProgram::try_from(filter)
+        .map_err(|_| "sandbox-exec: seccomp filter could not be compiled".to_owned())?;
+    seccompiler::apply_filter(&program)
+        .map_err(|_| "sandbox-exec: seccomp filter could not be applied".to_owned())?;
+    Ok(())
+}
+
+fn seccomp_rule(
+    conditions: Vec<seccompiler::SeccompCondition>,
+) -> Result<seccompiler::SeccompRule, String> {
+    seccompiler::SeccompRule::new(conditions)
+        .map_err(|_| "sandbox-exec: seccomp rule could not be built".to_owned())
+}
+
+fn seccomp_condition(
+    arg_index: u8,
+    op: seccompiler::SeccompCmpOp,
+    value: u64,
+) -> Result<seccompiler::SeccompCondition, String> {
+    seccompiler::SeccompCondition::new(arg_index, seccompiler::SeccompCmpArgLen::Dword, op, value)
+        .map_err(|_| "sandbox-exec: seccomp condition could not be built".to_owned())
+}
+
+fn deny_syscall(
+    rules: &mut BTreeMap<i64, Vec<seccompiler::SeccompRule>>,
+    number: i64,
+) -> Result<(), String> {
+    rules.insert(number, vec![]);
+    Ok(())
+}
+
+fn deny_other_pid(
+    rules: &mut BTreeMap<i64, Vec<seccompiler::SeccompRule>>,
+    number: i64,
+    offset: u8,
+    self_pid: i32,
+) -> Result<(), String> {
+    let condition = seccomp_condition(
+        offset,
+        seccompiler::SeccompCmpOp::Ne,
+        u64::try_from(self_pid).unwrap_or(0),
+    )?;
+    rules
+        .entry(number)
+        .or_default()
+        .push(seccomp_rule(vec![condition])?);
+    Ok(())
+}
+
+fn deny_clone_without_thread(
+    rules: &mut BTreeMap<i64, Vec<seccompiler::SeccompRule>>,
+    number: i64,
+) -> Result<(), String> {
+    let condition = seccomp_condition(
+        0,
+        seccompiler::SeccompCmpOp::MaskedEq(u64::from(libc::CLONE_THREAD.unsigned_abs())),
+        0,
+    )?;
+    rules.insert(number, vec![seccomp_rule(vec![condition])?]);
+    Ok(())
 }

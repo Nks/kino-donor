@@ -9,16 +9,83 @@
 
 use std::ffi::OsString;
 use std::fs::File;
+use std::path::PathBuf;
+use std::sync::Once;
 
 use kino_donor::config::Config;
 use kino_donor::media::probe::{parse, probe};
+use kino_donor::media::sandbox::set_test_sandbox_exe;
 use kino_donor::types::ProbeOutcome;
+
+static SANDBOX_EXE_INIT: Once = Once::new();
+
+fn ensure_sandbox_exe() {
+    SANDBOX_EXE_INIT.call_once(|| {
+        let path = std::env::var("CARGO_BIN_EXE_kino-donor")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| {
+                std::env::current_exe()
+                    .ok()
+                    .and_then(|exe| {
+                        exe.parent()
+                            .and_then(|deps| deps.parent())
+                            .map(|dir| dir.join("kino-donor"))
+                    })
+                    .unwrap_or_else(|| PathBuf::from("/proc/self/exe"))
+            });
+        set_test_sandbox_exe(path);
+    });
+}
 
 fn test_config() -> Config {
     Config::from_lookup(&|name| match name {
+        "HUB_URL" => Some(OsString::from("https://localhost")),
         "DONOR_TOKEN" => Some(OsString::from("test-token")),
+        "ALLOW_INSECURE_HTTP" => Some(OsString::from("false")),
+        "PLEDGED_MBPS" => Some(OsString::from("300")),
+        "RATE_LIMIT_ENABLED" => Some(OsString::from("true")),
+        "POOL_SIZE" => Some(OsString::from("8")),
+        "MAX_ACTIVE_TRANSFERS" => Some(OsString::from("8")),
+        "MAX_SUB_EXTRACTIONS" => Some(OsString::from("2")),
+        "TRANSFER_SEMAPHORE_TIMEOUT_SEC" => Some(OsString::from("2")),
+        "HEARTBEAT_INTERVAL_SEC" => Some(OsString::from("60")),
+        "RESCAN_INTERVAL_SEC" => Some(OsString::from("86400")),
+        "MTIME_CHECK_INTERVAL_SEC" => Some(OsString::from("3600")),
+        "CATALOG_REFRESH_INTERVAL_SEC" => Some(OsString::from("86400")),
+        "PAUSED_CATALOG_RETRY_SEC" => Some(OsString::from("600")),
+        "PROBE_CACHE_FLUSH_EVERY" => Some(OsString::from("25")),
+        "PROBE_FAIL_RETRY_SEC" => Some(OsString::from("600")),
+        "SUB_FAIL_RETRY_SEC" => Some(OsString::from("1800")),
+        "POOL_BACKOFF_BASE_SEC" => Some(OsString::from("1")),
+        "POOL_BACKOFF_MAX_SEC" => Some(OsString::from("60")),
+        "AUTH_REVOKED_RETRY_SEC" => Some(OsString::from("300")),
+        "MOVIES_DIR" => Some(OsString::from("/tmp/movies")),
+        "TV_DIR" => Some(OsString::from("/tmp/tv")),
+        "EXCLUDE_DIRS" => Some(OsString::from("")),
+        "PLEX_DB" => Some(OsString::from("")),
+        "JELLYFIN_DB" => Some(OsString::from("")),
+        "PROBE_CACHE" => Some(OsString::from("")),
+        "ALLOWLIST_CACHE" => Some(OsString::from("")),
+        "LOG_LEVEL" => Some(OsString::from("INFO")),
+        "STATE_DIR" => Some(OsString::from("/tmp/state")),
+        "TMPDIR" => Some(OsString::from("/tmp")),
+        "LOG_FORMAT" => Some(OsString::from("text")),
+        "FFMPEG_PATH" => Some(OsString::from("/usr/bin/ffmpeg")),
         "FFPROBE_PATH" => Some(OsString::from("/usr/bin/ffprobe")),
         "PROBE_TIMEOUT_SEC" => Some(OsString::from("10")),
+        "SUB_MIN_READ_MBYTES_PER_SEC" => Some(OsString::from("1")),
+        "SUB_TIMEOUT_MAX_SEC" => Some(OsString::from("300")),
+        "SCAN_YIELD_TO_STREAMS" => Some(OsString::from("false")),
+        "ROOT_MISSING_GRACE_SEC" => Some(OsString::from("60")),
+        "HUB_CA_FILE" => Some(OsString::from("")),
+        "LANDLOCK" => Some(OsString::from("auto")),
+        "ALLOW_ROOT" => Some(OsString::from("false")),
+        "CHILD_MEMORY_LIMIT_MB" => Some(OsString::from("512")),
+        "DAILY_LIMIT_GB" => Some(OsString::from("0")),
+        "MONTHLY_LIMIT_GB" => Some(OsString::from("0")),
+        "ACTIVE_HOURS" => Some(OsString::from("")),
+        "TZ" => Some(OsString::from("UTC")),
+        "ACCESS_LOG" => Some(OsString::from("false")),
         _ => None,
     })
     .unwrap()
@@ -79,6 +146,23 @@ fn duration_rounds_half_even() {
 }
 
 #[test]
+fn non_finite_numbers_are_absent() {
+    let meta = parse(br#"{"format": {"duration": "inf", "bit_rate": "nan"}}"#).unwrap();
+    assert_eq!(meta.dur, 0.0);
+    assert_eq!(meta.br, 12.0);
+    let meta = parse(br#"{"format": {"duration": "-inf"}}"#).unwrap();
+    assert_eq!(meta.dur, 0.0);
+}
+
+#[test]
+fn duplicate_tag_key_keeps_first_place_last_value() {
+    let meta =
+        parse(br#"{"format": {"tags": {"artist": "first", "title": "x", "artist": "last"}}}"#)
+            .unwrap();
+    assert_eq!(meta.tags, "artist=last | title=x");
+}
+
+#[test]
 fn na_values_fail() {
     assert!(parse(br#"{"format": {"bit_rate": "N/A", "duration": "12"}}"#).is_err());
     assert!(parse(br#"{"format": {"duration": "N/A"}}"#).is_err());
@@ -88,6 +172,7 @@ fn na_values_fail() {
 
 #[test]
 fn real_ffprobe_reports_generated_file() {
+    ensure_sandbox_exe();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("sample.mp4");
     let status = std::process::Command::new("ffmpeg")
@@ -124,6 +209,7 @@ fn real_ffprobe_reports_generated_file() {
 
 #[test]
 fn garbage_input_fails() {
+    ensure_sandbox_exe();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("garbage.bin");
     std::fs::write(&path, b"not a media file").unwrap();
