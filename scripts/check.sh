@@ -61,6 +61,7 @@ fi
 docker --context "$context" build -f - -t "$image" "$context_dir" < "$script_dir/check.Dockerfile"
 docker --context "$context" run -d --name "$container" --user 1000:1000 --cpus "$cpus" \
     --volume kino-donor-cargo:/cargo --volume "$target_volume":/target \
+    --env KINO_TEST_NO_LANDLOCK \
     "$image" tail -f /dev/null >/dev/null
 container_created=1
 
