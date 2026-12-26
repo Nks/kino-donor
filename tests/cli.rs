@@ -308,6 +308,27 @@ fn check_config_exits_one_for_an_invalid_value() {
 }
 
 #[test]
+fn run_and_check_config_refuse_the_root_folder() {
+    let fixture = Fixture::new();
+    let link = fixture.temp.path().join("link");
+    std::os::unix::fs::symlink("/", &link).unwrap();
+    for name in ["MOVIES_DIR", "TV_DIR", "STATE_DIR", "TMPDIR"] {
+        for value in ["/", link.to_str().unwrap()] {
+            for (command, code) in [("check-config", 1), ("run", 2)] {
+                let extra = [("DONOR_TOKEN", "check-token"), (name, value)];
+                let output = fixture.output(&[command], &extra);
+                assert_eq!(output.status.code(), Some(code), "{command}: {output:?}");
+                assert!(
+                    text(&output.stderr)
+                        .contains(&format!("{name}: must not be the root folder /")),
+                    "{command}: {output:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn every_command_reads_active_hours_as_run_does() {
     for hours in ["10:00-10:00", "24:00-00:00"] {
         let fixture = Fixture::new();

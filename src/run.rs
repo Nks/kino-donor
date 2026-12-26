@@ -13,7 +13,7 @@ use crate::app::App;
 use crate::catalog::ids::{self, merge};
 use crate::catalog::scan::{ScanCtx, ScanSummary, Scanner};
 use crate::catalog::state::StateDir;
-use crate::config::{Config, LandlockMode, parse_bool};
+use crate::config::{Config, is_file_system_root, parse_bool};
 use crate::fsroot::{MediaRoot, Roots};
 use crate::health;
 use crate::heartbeat::{
@@ -537,22 +537,35 @@ fn finish_shutdown(app: &App, pool: &PoolHandle) -> bool {
 }
 
 pub(crate) fn enforce(config: &Config) -> io::Result<Enforced> {
-    landlock::enforce(&policy(config), config.landlock)
+    let (policy, closed) = policy(config);
+    let enforced = landlock::enforce(&policy, config.landlock)?;
+    for warning in closed_warnings(&enforced, closed) {
+        log::warn!("{warning}");
+    }
+    Ok(enforced)
 }
 
-fn policy(config: &Config) -> Policy {
+fn closed_warnings(enforced: &Enforced, closed: Vec<String>) -> Vec<String> {
+    if enforced.files_enforced {
+        closed
+    } else {
+        Vec::new()
+    }
+}
+
+fn policy(config: &Config) -> (Policy, Vec<String>) {
     let mut read = Vec::new();
+    let mut closed = Vec::new();
     for (name, path) in [
         ("MOVIES_DIR", &config.movies_dir),
         ("TV_DIR", &config.tv_dir),
     ] {
         match media_path(path) {
             Some(path) => push_path(&mut read, path),
-            None if config.landlock == LandlockMode::Off => {}
-            None => log::warn!(
+            None => closed.push(format!(
                 "{name} {} must exist when the agent starts; it stays closed until a restart",
                 path.display()
-            ),
+            )),
         }
     }
     for path in config
@@ -583,7 +596,7 @@ fn policy(config: &Config) -> Policy {
     if config.hub_ca_file.is_none() && !connect_ports.contains(&443) {
         connect_ports.push(443);
     }
-    Policy {
+    let policy = Policy {
         read,
         execute: vec![
             config.ffmpeg_path.clone(),
@@ -593,20 +606,17 @@ fn policy(config: &Config) -> Policy {
         write,
         write_files: vec![PathBuf::from("/proc"), PathBuf::from("/dev/null")],
         connect_ports,
-    }
+    };
+    (policy, closed)
 }
 
 fn media_path(path: &Path) -> Option<PathBuf> {
-    if path.exists() {
-        return Some(path.to_path_buf());
-    }
-    let parent = parent_path(path);
-    (!is_file_system_root(&parent)).then_some(parent)
-}
-
-fn is_file_system_root(path: &Path) -> bool {
-    path.canonicalize()
-        .is_ok_and(|resolved| resolved.parent().is_none())
+    let folder = if path.exists() {
+        path.to_path_buf()
+    } else {
+        parent_path(path)
+    };
+    (!is_file_system_root(&folder)).then_some(folder)
 }
 
 fn parent_path(path: &Path) -> PathBuf {
@@ -731,9 +741,10 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
     use super::*;
+    use crate::landlock::LandlockMode;
 
     fn connect_ports(hub_url: &str, ca_file: Option<&str>) -> Vec<u16> {
         let (config, _) = Config::from_lookup(&|name| match name {
@@ -743,7 +754,7 @@ mod tests {
             _ => None,
         })
         .unwrap();
-        policy(&config).connect_ports
+        policy(&config).0.connect_ports
     }
 
     #[test]
@@ -773,20 +784,32 @@ mod tests {
                 _ => None,
             })
             .unwrap();
-            policy(&config).read
+            let (policy, closed) = policy(&config);
+            (policy.read, closed)
         };
-        let closed = read(
+        let (allowed, closed) = read(
             "/kino-missing-movies",
             linked.to_str().unwrap(),
             "/kino-plex.db",
         );
         assert_eq!(
-            closed,
+            allowed,
             ["/kino-plex.db", "/etc/resolv.conf", "/etc/hosts"].map(PathBuf::from)
         );
-        let open = read(nested.to_str().unwrap(), temp.path().to_str().unwrap(), "");
+        assert_eq!(closed.len(), 2);
+        assert!(closed[0].starts_with("MOVIES_DIR /kino-missing-movies must exist when"));
+        assert!(closed[1].starts_with("TV_DIR "));
+        let mut enforced = landlock::enforce(&Policy::default(), LandlockMode::Off).unwrap();
+        assert!(closed_warnings(&enforced, closed.clone()).is_empty());
+        enforced.files_enforced = true;
+        assert_eq!(closed_warnings(&enforced, closed.clone()), closed);
+        assert_eq!(media_path(Path::new("/")), None);
+        assert_eq!(media_path(&link), None);
+
+        let (allowed, closed) = read(nested.to_str().unwrap(), temp.path().to_str().unwrap(), "");
+        assert!(closed.is_empty());
         assert_eq!(
-            open,
+            allowed,
             [
                 temp.path().to_path_buf(),
                 PathBuf::from("/etc/resolv.conf"),
