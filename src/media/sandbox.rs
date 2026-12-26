@@ -7,8 +7,8 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdout, Command, ExitCode, ExitStatus, Stdio};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -78,7 +78,15 @@ pub struct MediaSlot {
 }
 
 static MEDIA_SLOT: LazyLock<Permits> = LazyLock::new(|| Permits::new(1));
-static LEFT_BEHIND: AtomicUsize = AtomicUsize::new(0);
+static STUCK_CHILDREN: Mutex<Vec<Child>> = Mutex::new(Vec::new());
+
+pub fn has_stuck_children() -> bool {
+    let mut children = STUCK_CHILDREN
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    children.retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+    !children.is_empty()
+}
 
 pub fn media_slot(
     is_stopped: &dyn Fn() -> bool,
@@ -89,13 +97,13 @@ pub fn media_slot(
         if is_stopped() {
             return Err(SlotError::Stopped);
         }
-        if LEFT_BEHIND.load(Ordering::Acquire) > 0 {
+        if has_stuck_children() {
             return Err(SlotError::Busy);
         }
         let left = limit.map(|limit| limit.saturating_sub(started.elapsed()));
         let wait = left.map_or(SLOT_CHECK_INTERVAL, |left| left.min(SLOT_CHECK_INTERVAL));
         if let Some(permit) = MEDIA_SLOT.acquire(wait) {
-            if LEFT_BEHIND.load(Ordering::Acquire) > 0 {
+            if has_stuck_children() {
                 return Err(SlotError::Busy);
             }
             return Ok(MediaSlot { _permit: permit });
@@ -119,8 +127,16 @@ pub fn run(
         .limits
         .cpu_seconds
         .unwrap_or_else(|| spec.timeout.as_secs().max(1));
+    let mut mark = [0u8; 16];
+    rustls::crypto::ring::default_provider()
+        .secure_random
+        .fill(&mut mark)
+        .map_err(|_| ChildError::Spawn)?;
+    let mark = format!("{:032x}", u128::from_ne_bytes(mark));
     let mut cmd = Command::new(sandbox_exe());
     cmd.arg("sandbox-exec");
+    cmd.arg("--failure-mark");
+    cmd.arg(&mark);
     cmd.arg("--parent-pid");
     cmd.arg(std::process::id().to_string());
     cmd.arg("--memory-mb");
@@ -202,11 +218,13 @@ pub fn run(
     if timed_out {
         return Err(ChildError::Timeout);
     }
+    let stderr_tail = String::from_utf8_lossy(&stderr_tail);
+    let set_up_error = stderr_tail.strip_suffix(&format!("{mark}\n"));
     Ok(ChildOutput {
         status_ok: status.success(),
-        set_up_failed: status.code() == Some(i32::from(SET_UP_FAILED)),
+        set_up_failed: set_up_error.is_some(),
         stdout,
-        stderr_tail: String::from_utf8_lossy(&stderr_tail).into_owned(),
+        stderr_tail: set_up_error.unwrap_or(&stderr_tail).to_owned(),
     })
 }
 
@@ -224,16 +242,10 @@ fn reap(mut child: Child) -> Option<ExitStatus> {
         "media process {} is still there after the kill; no other film is read until it ends",
         child.id()
     );
-    LEFT_BEHIND.fetch_add(1, Ordering::AcqRel);
-    let reaper = thread::Builder::new()
-        .name("sandbox-reaper".to_owned())
-        .spawn(move || {
-            let _ = child.wait();
-            LEFT_BEHIND.fetch_sub(1, Ordering::AcqRel);
-        });
-    if reaper.is_err() {
-        LEFT_BEHIND.fetch_sub(1, Ordering::AcqRel);
-    }
+    STUCK_CHILDREN
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(child);
     None
 }
 
@@ -251,8 +263,15 @@ pub fn set_test_sandbox_exe(path: PathBuf) {
 static TEST_SANDBOX_EXE: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 pub fn exec_main(args: &[OsString]) -> ExitCode {
+    let (mark, args) = match args {
+        [option, mark, args @ ..] if option == "--failure-mark" => (Some(mark), args),
+        _ => (None, args),
+    };
     let Err(message) = enter(args);
     eprintln!("sandbox-exec: {message}");
+    if let Some(mark) = mark {
+        eprintln!("{}", mark.display());
+    }
     ExitCode::from(SET_UP_FAILED)
 }
 

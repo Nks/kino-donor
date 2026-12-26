@@ -16,10 +16,12 @@ use std::time::{Duration, Instant};
 use kino_donor::config::{Config, LandlockMode};
 use kino_donor::media::probe::probe;
 use kino_donor::media::sandbox::{
-    ChildError, ChildSpec, Limits, SlotError, media_slot, run, set_test_sandbox_exe,
+    ChildError, ChildSpec, Limits, SlotError, has_stuck_children, media_slot, run,
+    set_test_sandbox_exe,
 };
 use kino_donor::shutdown::Stop;
 use kino_donor::types::ProbeOutcome;
+use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 
 static WARNINGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -52,6 +54,13 @@ fn a_child_that_outlives_the_kill_bars_new_children_until_it_is_reaped() {
     std::fs::set_permissions(&exe, Permissions::from_mode(0o700)).unwrap();
     set_test_sandbox_exe(exe);
 
+    let limit = getrlimit(Resource::Nproc);
+    let no_new_threads = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(500));
+        let current = Some(1);
+        setrlimit(Resource::Nproc, Rlimit { current, ..limit }).unwrap();
+        assert!(std::thread::Builder::new().spawn(|| ()).is_err());
+    });
     let started = Instant::now();
     let result = run(
         &media_slot(&|| false, None).unwrap(),
@@ -67,6 +76,7 @@ fn a_child_that_outlives_the_kill_bars_new_children_until_it_is_reaped() {
         LandlockMode::Off,
         &|| false,
     );
+    no_new_threads.join().unwrap();
     assert_eq!(result, Err(ChildError::Timeout));
     assert!(started.elapsed() < Duration::from_secs(8));
 
@@ -87,9 +97,10 @@ fn a_child_that_outlives_the_kill_bars_new_children_until_it_is_reaped() {
     let outcome = probe(&config, &Stop::new(), File::open("/dev/null").unwrap());
     assert!(matches!(outcome, ProbeOutcome::Failed { at_unix } if at_unix > 0));
     assert!(refused.elapsed() < Duration::from_secs(1));
-    while media_slot(&|| false, None).is_err() {
+    while has_stuck_children() {
         assert!(started.elapsed() < Duration::from_secs(20), "never freed");
         std::thread::sleep(Duration::from_millis(50));
     }
     assert!(!process.exists(), "never reaped");
+    assert!(media_slot(&|| false, None).is_ok());
 }
