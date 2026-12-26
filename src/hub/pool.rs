@@ -18,6 +18,7 @@ const SHORT_TUNNEL_LIFETIME: Duration = Duration::from_secs(5);
 const CONNECT_LOG_INTERVAL: Duration = Duration::from_secs(60);
 const LOSS_WAIT_MAX: Duration = Duration::from_secs(3);
 const LOSS_QUIET_TIME: Duration = Duration::from_secs(120);
+const YOUNG_TUNNEL_LIFETIME: Duration = Duration::from_secs(45);
 const RECOVERY_GAP_MIN: Duration = Duration::from_millis(100);
 const RECOVERY_GAP_MAX: Duration = Duration::from_millis(500);
 
@@ -74,6 +75,7 @@ pub struct PoolState {
     probe_attempt: Option<u64>,
     pending_probe: Option<PendingProbe>,
     short_lifetime: Duration,
+    young_lifetime: Duration,
     held: usize,
     loss_wait_until: Option<Instant>,
     loss_attempt: Option<u64>,
@@ -111,6 +113,7 @@ impl PoolState {
             probe_attempt: None,
             pending_probe: None,
             short_lifetime: SHORT_TUNNEL_LIFETIME,
+            young_lifetime: YOUNG_TUNNEL_LIFETIME,
             held: 0,
             loss_wait_until: None,
             loss_attempt: None,
@@ -405,40 +408,47 @@ impl PoolState {
     }
 
     pub fn idle_ended(&mut self, now: Instant) {
-        self.refresh(now);
-        if let Some(pending) = self.pending_probe {
-            self.finish_idle(now, Some(pending.attempt.id()), true);
-        } else {
-            self.idle = self.idle.saturating_sub(1);
-        }
+        self.idle_ended_for(now, None);
     }
 
-    pub fn idle_lost(&mut self, now: Instant, random: f64) -> bool {
-        self.refresh(now);
-        let proven = self.finish_idle(now, None, true);
-        self.begin_loss(now, random);
+    fn idle_ended_for(&mut self, now: Instant, attempt_id: Option<u64>) -> bool {
+        let proven = self.finish_idle(now, attempt_id, true);
+        self.hold_one();
         proven
     }
 
-    fn idle_lost_for(&mut self, now: Instant, attempt_id: u64, random: f64) -> bool {
-        self.refresh(now);
-        let proven = self.finish_idle(now, Some(attempt_id), true);
-        self.begin_loss(now, random);
+    pub fn idle_lost(&mut self, now: Instant, lived: Duration, random: f64) -> bool {
+        self.idle_lost_for(now, None, lived, random)
+    }
+
+    fn idle_lost_for(
+        &mut self,
+        now: Instant,
+        attempt_id: Option<u64>,
+        lived: Duration,
+        random: f64,
+    ) -> bool {
+        let proven = self.finish_idle(now, attempt_id, true);
+        self.begin_loss(now, lived, random);
         proven
     }
 
-    fn begin_loss(&mut self, now: Instant, random: f64) {
+    fn begin_loss(&mut self, now: Instant, lived: Duration, random: f64) {
         if self.phase != PoolPhase::Healthy || self.failures > 0 {
             return;
+        }
+        let young = lived < self.young_lifetime;
+        if !young {
+            self.losses = 0;
         }
         self.hold_one();
         if self.held == 0 || self.loss_wait_until.is_some() {
             return;
         }
-        let repeated = self
+        let recent = self
             .recovered_at
             .is_some_and(|at| now.saturating_duration_since(at) < LOSS_QUIET_TIME);
-        self.losses = if repeated {
+        self.losses = if young && recent {
             self.losses.saturating_add(1)
         } else {
             0
@@ -728,9 +738,11 @@ struct Shared {
 }
 
 impl Shared {
-    fn new(config: &Config, short_lifetime: Duration) -> Self {
-        let mut pool = PoolState::from_config(config);
-        pool.short_lifetime = short_lifetime;
+    fn new(config: &Config) -> Self {
+        Self::with_pool(PoolState::from_config(config))
+    }
+
+    fn with_pool(pool: PoolState) -> Self {
         Self {
             inner: Mutex::new(SharedInner {
                 pool,
@@ -763,7 +775,7 @@ pub struct PoolHandle {
 impl PoolHandle {
     pub fn new(config: &Config) -> Self {
         Self {
-            shared: Arc::new(Shared::new(config, SHORT_TUNNEL_LIFETIME)),
+            shared: Arc::new(Shared::new(config)),
             stop: Stop::new(),
         }
     }
@@ -839,7 +851,12 @@ pub struct Supervisor;
 
 impl Supervisor {
     pub fn run(ctx: SupervisorCtx) -> PoolHandle {
-        Self::run_with_times(ctx, IDLE_COMMAND_TIMEOUT, SHORT_TUNNEL_LIFETIME)
+        Self::run_with_times(
+            ctx,
+            IDLE_COMMAND_TIMEOUT,
+            SHORT_TUNNEL_LIFETIME,
+            YOUNG_TUNNEL_LIFETIME,
+        )
     }
 
     #[doc(hidden)]
@@ -847,9 +864,13 @@ impl Supervisor {
         ctx: SupervisorCtx,
         idle_timeout: Duration,
         short_lifetime: Duration,
+        young_lifetime: Duration,
     ) -> PoolHandle {
         let runtime = Runtime::new(ctx, idle_timeout);
-        let shared = Arc::new(Shared::new(runtime.config.as_ref(), short_lifetime));
+        let mut pool = PoolState::from_config(runtime.config.as_ref());
+        pool.short_lifetime = short_lifetime;
+        pool.young_lifetime = young_lifetime;
+        let shared = Arc::new(Shared::with_pool(pool));
         let handle = PoolHandle {
             shared: Arc::clone(&shared),
             stop: runtime.stop.clone(),
@@ -1337,7 +1358,8 @@ fn worker_main(worker: WorkerCtx) {
     let own_close = inner.stopping || inner.blocked || blocked_now || stop.is_set();
     let auth_paused = inner.pool.phase == PoolPhase::AuthPaused
         || inner.pool.auth_until.is_some_and(|until| now < until);
-    let short_lived = now.saturating_duration_since(idle.started) < inner.pool.short_lifetime;
+    let lived = now.saturating_duration_since(idle.started);
+    let short_lived = lived < inner.pool.short_lifetime;
     let refused = command == IdleCommand::Refused;
     let failed = !own_close
         && !auth_paused
@@ -1360,9 +1382,11 @@ fn worker_main(worker: WorkerCtx) {
         (handle)(&mut tunnel, &bytes);
     } else {
         let proven = if lost {
-            inner.pool.idle_lost_for(now, attempt.id(), random_unit())
+            inner
+                .pool
+                .idle_lost_for(now, Some(attempt.id()), lived, random_unit())
         } else {
-            inner.pool.finish_idle(now, Some(attempt.id()), true)
+            inner.pool.idle_ended_for(now, Some(attempt.id()))
         };
         let recovered = note_good_tunnel(&mut inner, proven);
         let loss_warning = inner.pool.take_loss_warning();

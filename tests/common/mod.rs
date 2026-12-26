@@ -26,6 +26,8 @@ pub const MODE_COMMAND: u8 = 3;
 pub const MODE_CLOSE: u8 = 4;
 pub const MODE_STALL: u8 = 5;
 pub const MODE_EMPTY_LINE: u8 = 6;
+pub const MODE_CUT: u8 = 7;
+pub const CUT_AFTER: Duration = Duration::from_millis(600);
 const NO_MODE: u8 = u8::MAX;
 
 pub struct TestCert {
@@ -299,7 +301,10 @@ fn handle_connection(
             let _ = tls.write_all(b"\n");
         }
         let _ = tls.flush();
-        if mode == MODE_CLOSE {
+        if mode == MODE_CUT {
+            std::thread::sleep(CUT_AFTER);
+        }
+        if mode == MODE_CLOSE || mode == MODE_CUT {
             let _ = raw.shutdown(std::net::Shutdown::Both);
             lock(&shared.sockets).remove(&id);
             return;
