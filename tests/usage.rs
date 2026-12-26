@@ -10,8 +10,9 @@ use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs as unix_fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Barrier};
 use std::thread;
+use std::time::Duration;
 
 use jiff::Timestamp;
 use kino_donor::config::Config;
@@ -223,25 +224,55 @@ fn eight_threads_across_midnight_lose_nothing() {
     let clock = ManualClock::new(ts("2026-01-01T12:00:00Z"));
     let usage = Arc::new(open_at(&config, &clock));
     let expected = 8_u64 * 100_u64 * 262_144_u64;
-    for _ in 0..2 {
-        let mut handles = Vec::new();
-        for _ in 0..8 {
-            let usage = Arc::clone(&usage);
-            handles.push(thread::spawn(move || {
-                for _ in 0..100 {
-                    usage.add(262_144);
-                }
-            }));
-        }
-        for handle in handles {
-            handle.join().expect("worker thread");
-        }
-        clock.set(ts("2026-01-02T12:00:00Z"));
+    let first_bytes = 8_u64 * 262_144_u64;
+    let second_bytes = expected - first_bytes;
+    let started = Arc::new(Barrier::new(9));
+    let first_done = Arc::new(Barrier::new(9));
+    let resume = Arc::new(Barrier::new(9));
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let usage = Arc::clone(&usage);
+        let started = Arc::clone(&started);
+        let first_done = Arc::clone(&first_done);
+        let resume = Arc::clone(&resume);
+        handles.push(thread::spawn(move || {
+            started.wait();
+            usage.add(262_144);
+            first_done.wait();
+            resume.wait();
+            for _ in 1..100 {
+                usage.add(262_144);
+            }
+        }));
     }
+    started.wait();
+    first_done.wait();
+    clock.set(ts("2026-01-02T12:00:00Z"));
+    resume.wait();
+    for handle in handles {
+        handle.join().expect("worker thread");
+    }
+    usage.flush().expect("flush counters");
     let snapshot = usage.snapshot();
     assert_eq!(snapshot.day, "2026-01-02");
-    assert_eq!(snapshot.day_bytes, expected);
-    assert_eq!(snapshot.month_bytes, 2 * expected);
+    assert_eq!(snapshot.day_bytes, second_bytes);
+    assert_eq!(snapshot.month_bytes, expected);
+    let stored: Value = serde_json::from_str(
+        &fs::read_to_string(usage_path(directory.path())).expect("usage file"),
+    )
+    .expect("usage file parses");
+    let object = stored.as_object().expect("usage file is an object");
+    let first = object
+        .get("2026-01-01")
+        .and_then(Value::as_u64)
+        .expect("first day");
+    let second = object
+        .get("2026-01-02")
+        .and_then(Value::as_u64)
+        .expect("second day");
+    assert_eq!(first + second, expected);
+    assert_eq!(first, first_bytes);
+    assert_eq!(second, second_bytes);
 }
 
 #[test]
@@ -276,6 +307,7 @@ fn tick_flushes_after_sixty_seconds() {
         "{}"
     );
     clock.set(ts("2026-01-01T12:01:01Z"));
+    clock.advance(Duration::from_secs(61));
     usage.tick();
     assert!(
         fs::read_to_string(usage_path(directory.path()))
@@ -307,12 +339,13 @@ fn one_gigabyte_of_changes_flushes_only_on_tick() {
 fn open_with_limit_blocks_at_the_limit_and_survives_a_reopen() {
     let directory = tempdir().expect("temporary directory");
     let config = config(directory.path(), &[("DAILY_LIMIT_GB", "0.000000001")]);
-    let usage = Usage::open(&config).expect("usage opens");
+    let clock = ManualClock::new(ts("2026-01-01T12:00:00Z"));
+    let usage = open_at(&config, &clock);
     usage.add(1);
     assert_eq!(usage.blocked(), Some(PauseReason::DailyQuota));
     usage.flush().expect("flush counters");
     drop(usage);
-    let reopened = Usage::open(&config).expect("usage reopens");
+    let reopened = open_at(&config, &clock);
     assert_eq!(reopened.blocked(), Some(PauseReason::DailyQuota));
     assert_eq!(reopened.snapshot().day_bytes, 1);
 }
@@ -356,26 +389,46 @@ fn unwritable_folder_with_a_limit_errors_and_without_a_limit_opens() {
 }
 
 #[test]
+fn unreadable_usage_file_is_not_replaced() {
+    let directory = tempdir().expect("temporary directory");
+    fs::create_dir(usage_path(directory.path())).expect("usage path as directory");
+    let clock = ManualClock::new(ts("2026-01-01T12:00:00Z"));
+    let with_limit = config(directory.path(), &[("DAILY_LIMIT_GB", "1")]);
+    let opened = Usage::open_at(&with_limit, clock.clone());
+    assert!(opened.is_err());
+    assert!(!directory.path().join("usage.json.tmp").exists());
+    let without_limit = config(directory.path(), &[]);
+    let usage = open_at(&without_limit, &clock);
+    assert!(!usage.is_blocked());
+    usage.add(5);
+    assert_eq!(usage.snapshot().day_bytes, 5);
+    assert!(usage_path(directory.path()).is_dir());
+    assert!(!directory.path().join("usage.json.tmp").exists());
+    assert!(!directory.path().join("usage.json.bad").exists());
+}
+
+#[test]
 fn flush_failure_blocks_with_state_unwritable_until_a_flush_succeeds() {
     let directory = tempdir().expect("temporary directory");
     let config = config(directory.path(), &[("DAILY_LIMIT_GB", "1")]);
-    let clock = ManualClock::new(ts("2026-01-01T12:00:00Z"));
+    let clock = ManualClock::new(ts("2026-01-02T12:00:00Z"));
     let usage = open_at(&config, &clock);
     usage.add(10);
     assert!(!usage.is_blocked());
     fs::remove_file(usage_path(directory.path())).expect("remove usage file");
     fs::create_dir(usage_path(directory.path())).expect("usage file as directory");
-    clock.set(ts("2026-01-01T12:01:01Z"));
+    clock.set(ts("2026-01-01T12:00:00Z"));
+    clock.advance(Duration::from_secs(61));
     usage.tick();
     assert_eq!(usage.blocked(), Some(PauseReason::StateUnwritable));
     fs::remove_dir(usage_path(directory.path())).expect("remove usage directory");
-    clock.set(ts("2026-01-01T12:01:11Z"));
+    clock.advance(Duration::from_secs(10));
     usage.tick();
     assert!(!usage.is_blocked());
     assert!(
         fs::read_to_string(usage_path(directory.path()))
             .expect("usage file after retry")
-            .contains("\"2026-01-01\":10")
+            .contains("\"2026-01-02\":10")
     );
 }
 
@@ -426,4 +479,15 @@ fn only_the_newest_sixty_four_days_are_kept() {
     assert!(!object.contains_key("2026-01-01"));
     assert!(object.contains_key("2026-01-07"));
     assert!(object.contains_key("2026-03-11"));
+    clock.set(ts("2025-12-01T12:00:00Z"));
+    usage.add(7);
+    assert_eq!(usage.snapshot().day_bytes, 7);
+    usage.flush().expect("flush counters");
+    let stored_after: Value = serde_json::from_str(
+        &fs::read_to_string(usage_path(directory.path())).expect("usage file"),
+    )
+    .expect("usage file parses");
+    let object_after = stored_after.as_object().expect("usage file is an object");
+    assert_eq!(object_after.len(), 64);
+    assert!(object_after.contains_key("2025-12-01"));
 }

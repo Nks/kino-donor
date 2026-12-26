@@ -4,6 +4,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use jiff::{Timestamp, civil::Date, tz::TimeZone};
 
@@ -14,16 +15,20 @@ const REASON_DAILY: u8 = 2;
 const REASON_MONTHLY: u8 = 4;
 const REASON_OUTSIDE: u8 = 8;
 const REASON_STATE: u8 = 16;
-const FLUSH_INTERVAL_SEC: i64 = 60;
-const FLUSH_RETRY_SEC: i64 = 10;
+const FLUSH_INTERVAL: Duration = Duration::from_secs(60);
+const FLUSH_RETRY: Duration = Duration::from_secs(10);
 const FLUSH_BYTES: u64 = 1_000_000_000;
 const MAX_DAYS: usize = 64;
 
 pub trait Clock: Send + Sync {
     fn now(&self) -> Timestamp;
+
+    fn instant(&self) -> Instant {
+        Instant::now()
+    }
 }
 
-pub struct SystemClock;
+struct SystemClock;
 
 impl Clock for SystemClock {
     fn now(&self) -> Timestamp {
@@ -34,23 +39,36 @@ impl Clock for SystemClock {
 #[derive(Clone)]
 pub struct ManualClock {
     now: Arc<Mutex<Timestamp>>,
+    instant: Arc<Mutex<Instant>>,
 }
 
 impl ManualClock {
     pub fn new(now: Timestamp) -> Self {
         Self {
             now: Arc::new(Mutex::new(now)),
+            instant: Arc::new(Mutex::new(Instant::now())),
         }
     }
 
     pub fn set(&self, now: Timestamp) {
         *lock(&self.now) = now;
     }
+
+    pub fn advance(&self, duration: Duration) {
+        let mut instant = lock(&self.instant);
+        if let Some(next) = (*instant).checked_add(duration) {
+            *instant = next;
+        }
+    }
 }
 
 impl Clock for ManualClock {
     fn now(&self) -> Timestamp {
         *lock(&self.now)
+    }
+
+    fn instant(&self) -> Instant {
+        *lock(&self.instant)
     }
 }
 
@@ -135,12 +153,14 @@ pub struct Usage {
     clock: Arc<dyn Clock>,
     reasons: AtomicU8,
     state: Mutex<State>,
+    write_lock: Mutex<()>,
+    memory_only: bool,
 }
 
 struct State {
     days: BTreeMap<String, u64>,
     unflushed: u64,
-    last_attempt: Timestamp,
+    last_attempt: Instant,
     flush_failed: bool,
 }
 
@@ -162,8 +182,11 @@ impl Usage {
         let state_dir = config.state_dir.clone();
         let usage_path = state_dir.join("usage.json");
         let pause_path = state_dir.join("paused");
-        let start = clock.now();
-        let days = load_days(&usage_path, &state_dir.join("usage.json.bad"));
+        let start = clock.instant();
+        let (days, load_error) = match load_days(&usage_path, &state_dir.join("usage.json.bad")) {
+            Ok(days) => (days, None),
+            Err(error) => (BTreeMap::new(), Some(error)),
+        };
         let usage = Self {
             daily_limit_gb: config.daily_limit_gb,
             monthly_limit_gb: config.monthly_limit_gb,
@@ -178,17 +201,31 @@ impl Usage {
                 days,
                 unflushed: 0,
                 last_attempt: start,
-                flush_failed: false,
+                flush_failed: load_error.is_some(),
             }),
+            write_lock: Mutex::new(()),
+            memory_only: load_error.is_some(),
         };
-        let result = {
-            let mut state = lock(&usage.state);
-            usage.write_locked(&mut state, usage.clock.now())
-        };
+        if let Some(error) = load_error {
+            if usage.has_limit() {
+                return Err(io::Error::other(format!(
+                    "cannot read usage state in {}: {error}",
+                    usage.state_dir.display()
+                )));
+            }
+            log::warn!(
+                "could not read usage state in {}: {error}",
+                usage.state_dir.display()
+            );
+            let now = usage.clock.now();
+            let state = lock(&usage.state);
+            usage.refresh(&state, now);
+            drop(state);
+            return Ok(usage);
+        }
+        let result = usage.flush();
         if let Err(error) = result {
-            if usage.daily_limit_gb > 0.0 && usage.daily_limit_gb.is_finite()
-                || usage.monthly_limit_gb > 0.0 && usage.monthly_limit_gb.is_finite()
-            {
+            if usage.has_limit() {
                 return Err(io::Error::other(format!(
                     "cannot write usage state in {}: {error}",
                     usage.state_dir.display()
@@ -206,19 +243,25 @@ impl Usage {
         let mut state = lock(&self.state);
         let now = self.clock.now();
         let key = date_key(now.to_zoned(self.timezone.clone()).date());
-        let entry = state.days.entry(key).or_insert(0);
-        *entry = entry.saturating_add(bytes);
+        {
+            let entry = state.days.entry(key.clone()).or_insert(0);
+            *entry = entry.saturating_add(bytes);
+        }
         state.unflushed = state.unflushed.saturating_add(bytes);
-        prune(&mut state.days);
+        prune(&mut state.days, Some(key.as_str()));
         self.refresh(&state, now);
     }
 
     pub fn tick(&self) {
-        let mut state = lock(&self.state);
         let now = self.clock.now();
-        self.refresh(&state, now);
-        if self.due(&state, now) {
-            if let Err(error) = self.write_locked(&mut state, now) {
+        let instant = self.clock.instant();
+        let should_write = {
+            let state = lock(&self.state);
+            self.refresh(&state, now);
+            self.due(&state, instant)
+        };
+        if should_write {
+            if let Err(error) = self.write(instant) {
                 log::warn!("could not flush usage counters: {error}");
             }
         }
@@ -245,34 +288,36 @@ impl Usage {
     }
 
     pub fn flush(&self) -> io::Result<()> {
-        let mut state = lock(&self.state);
-        self.write_locked(&mut state, self.clock.now())
+        self.write(self.clock.instant())
     }
 
-    fn write_locked(&self, state: &mut State, now: Timestamp) -> io::Result<()> {
-        let result = write_days(&self.state_dir, &self.usage_path, &state.days);
-        state.flush_failed = result.is_err();
-        if result.is_ok() {
-            state.unflushed = 0;
+    fn write(&self, instant: Instant) -> io::Result<()> {
+        if self.memory_only {
+            return Err(io::Error::other("usage state is unreadable"));
         }
-        state.last_attempt = now;
-        self.refresh(state, now);
+        let _writer = lock(&self.write_lock);
+        let (days, dirty) = {
+            let state = lock(&self.state);
+            (state.days.clone(), state.unflushed)
+        };
+        let result = write_days(&self.state_dir, &self.usage_path, &days);
+        let mut state = lock(&self.state);
+        if result.is_ok() {
+            state.unflushed = state.unflushed.saturating_sub(dirty);
+        }
+        state.flush_failed = result.is_err();
+        state.last_attempt = instant;
+        let now = self.clock.now();
+        self.refresh(&state, now);
         result
     }
 
-    fn due(&self, state: &State, now: Timestamp) -> bool {
+    fn due(&self, state: &State, now: Instant) -> bool {
+        let elapsed = now.saturating_duration_since(state.last_attempt);
         if state.flush_failed {
-            return now
-                .as_second()
-                .saturating_sub(state.last_attempt.as_second())
-                >= FLUSH_RETRY_SEC;
+            return elapsed >= FLUSH_RETRY;
         }
-        state.unflushed > 0
-            && (state.unflushed >= FLUSH_BYTES
-                || now
-                    .as_second()
-                    .saturating_sub(state.last_attempt.as_second())
-                    >= FLUSH_INTERVAL_SEC)
+        state.unflushed > 0 && (state.unflushed >= FLUSH_BYTES || elapsed >= FLUSH_INTERVAL)
     }
 
     fn refresh(&self, state: &State, now: Timestamp) {
@@ -281,9 +326,7 @@ impl Usage {
         let minute = zoned.hour() as u32 * 60 + zoned.minute() as u32;
         let outside =
             !self.windows.is_empty() && !self.windows.iter().any(|window| window.contains(minute));
-        let unwritable = state.flush_failed
-            && (self.daily_limit_gb > 0.0 && self.daily_limit_gb.is_finite()
-                || self.monthly_limit_gb > 0.0 && self.monthly_limit_gb.is_finite());
+        let unwritable = state.flush_failed && self.has_limit();
         let checks = [
             (self.pause_path.try_exists().unwrap_or(true), REASON_OWNER),
             (quota_reached(day_bytes, self.daily_limit_gb), REASON_DAILY),
@@ -302,14 +345,24 @@ impl Usage {
         }
         self.reasons.store(bits, Ordering::Release);
     }
+
+    fn has_limit(&self) -> bool {
+        self.daily_limit_gb > 0.0 && self.daily_limit_gb.is_finite()
+            || self.monthly_limit_gb > 0.0 && self.monthly_limit_gb.is_finite()
+    }
 }
 
-fn load_days(usage_path: &Path, bad_path: &Path) -> BTreeMap<String, u64> {
-    let Ok(data) = fs::read(usage_path) else {
-        return BTreeMap::new();
+fn load_days(usage_path: &Path, bad_path: &Path) -> io::Result<BTreeMap<String, u64>> {
+    let data = match fs::read(usage_path) {
+        Ok(data) => data,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(BTreeMap::new());
+        }
+        Err(error) => return Err(error),
     };
-    let Ok(mut days) = serde_json::from_slice::<BTreeMap<String, u64>>(&data) else {
-        return damaged(usage_path, bad_path, "invalid usage file");
+    let mut days = match serde_json::from_slice::<BTreeMap<String, u64>>(&data) {
+        Ok(days) => days,
+        Err(_) => return damaged(usage_path, bad_path, "invalid usage file"),
     };
     let valid = days
         .keys()
@@ -317,25 +370,40 @@ fn load_days(usage_path: &Path, bad_path: &Path) -> BTreeMap<String, u64> {
     if !valid {
         return damaged(usage_path, bad_path, "invalid usage dates");
     }
-    prune(&mut days);
-    days
+    prune(&mut days, None);
+    Ok(days)
 }
 
-fn damaged(usage_path: &Path, bad_path: &Path, message: &str) -> BTreeMap<String, u64> {
+fn damaged(usage_path: &Path, bad_path: &Path, message: &str) -> io::Result<BTreeMap<String, u64>> {
+    if let Err(error) = fs::rename(usage_path, bad_path) {
+        log::warn!(
+            "could not keep damaged usage file {} aside as {}: {error}",
+            usage_path.display(),
+            bad_path.display()
+        );
+        return Err(error);
+    }
     log::warn!(
         "keeping damaged usage file {} aside as {}: {message}",
         usage_path.display(),
         bad_path.display()
     );
-    let _ = fs::rename(usage_path, bad_path);
-    BTreeMap::new()
+    Ok(BTreeMap::new())
 }
 
-fn prune(days: &mut BTreeMap<String, u64>) {
-    for _ in 0..days.len().saturating_sub(MAX_DAYS) {
-        if let Some(first) = days.keys().next().cloned() {
-            days.remove(&first);
-        }
+fn prune(days: &mut BTreeMap<String, u64>, current: Option<&str>) {
+    while days.len() > MAX_DAYS {
+        let remove = days.keys().find_map(|key| {
+            if Some(key.as_str()) == current {
+                None
+            } else {
+                Some((*key).clone())
+            }
+        });
+        let Some(remove) = remove else {
+            break;
+        };
+        days.remove(&remove);
     }
 }
 
