@@ -215,6 +215,28 @@ fn bad_values_name_the_variable() {
 }
 
 #[test]
+fn folders_must_not_be_the_root_folder() {
+    let temp = tempfile::tempdir().unwrap();
+    let link = temp.path().join("link");
+    std::os::unix::fs::symlink("/", &link).unwrap();
+    for name in ["MOVIES_DIR", "TV_DIR", "STATE_DIR", "TMPDIR"] {
+        for value in ["/", "//", "/tmp/..", link.to_str().unwrap()] {
+            let error = parse_with_token(&[(name, value)]).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!("{name}: must not be the root folder /")
+            );
+            assert_eq!(error.exit_code(), 2);
+        }
+        let missing = link.join("kino-missing");
+        assert!(parse_with_token(&[(name, missing.to_str().unwrap())]).is_ok());
+        assert!(parse_with_token(&[(name, temp.path().to_str().unwrap())]).is_ok());
+    }
+    let error = parse_with_token(&[("PROBE_CACHE", "/probe.json")]).unwrap_err();
+    assert_eq!(error.variable, "STATE_DIR");
+}
+
+#[test]
 fn booleans_accept_all_documented_spellings() {
     for value in ["1", "true", "yes", "on", "TRUE", " Yes "] {
         let (config, _) = parse_with_token(&[("ACCESS_LOG", value)]).unwrap();
