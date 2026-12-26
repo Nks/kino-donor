@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cap_std::fs::{MetadataExt, OpenOptions, OpenOptionsExt};
-use log::warn;
+use log::{info, warn};
 
 use crate::catalog::ignore::{KinoIgnore, Rule, is_excluded, parse_env, parse_kinoignore};
 use crate::catalog::index::{Entry, Index, SharedIndex};
@@ -78,6 +78,8 @@ pub struct ScanSummary {
     pub dirs: usize,
     pub roots_failed: Vec<Kind>,
     pub published: bool,
+    pub completed: bool,
+    pub changed_meanwhile: bool,
     pub aborted: bool,
 }
 
@@ -94,6 +96,7 @@ pub struct ScanCtx {
     pub provider_ids: ProviderIdsFn,
     pub transfers_in_use: Box<dyn Fn() -> usize + Send + Sync>,
     pub on_published: Box<dyn Fn() + Send + Sync>,
+    pub end_pass: Box<dyn Fn(bool) + Send + Sync>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -346,13 +349,35 @@ impl Scanner {
 
     pub fn scan_once(&self) -> ScanSummary {
         self.write_failed.store(false, Ordering::Release);
-        let mut pass = Pass::default();
         if self.ctx.stop.is_set() {
-            pass.summary.aborted = true;
-            return pass.summary;
+            return ScanSummary {
+                aborted: true,
+                ..ScanSummary::default()
+            };
         }
+        let started = Instant::now();
+        let summary = self.run_pass(|pass| self.scan_library(pass));
+        if summary.completed {
+            info!(
+                "Catalog scan finished: {} media files in {:.1}s",
+                summary.items,
+                started.elapsed().as_secs_f64()
+            );
+        }
+        summary
+    }
+
+    fn run_pass(&self, work: impl FnOnce(Pass) -> ScanSummary) -> ScanSummary {
         (self.ctx.begin_pass)();
-        pass.journal_map = self.ctx.state.load_journal();
+        let summary = work(Pass {
+            journal_map: self.ctx.state.load_journal(),
+            ..Pass::default()
+        });
+        (self.ctx.end_pass)(summary.completed);
+        summary
+    }
+
+    fn scan_library(&self, mut pass: Pass) -> ScanSummary {
         let had_catalog = self.ctx.index.is_ready();
         let previous_index = self.ctx.index.load();
         let env_rules = parse_env(&self.ctx.config.exclude_dirs);
@@ -454,13 +479,15 @@ impl Scanner {
             pass.summary.aborted = true;
             return pass.summary;
         }
-        if !any_root && !completed && previous_index.is_empty() {
+        if !any_root && !completed && (plan.items > 0 || previous_index.is_empty()) {
             warn!("no media root is mounted yet; publishing nothing and trying again shortly");
-            pass.summary.roots_failed.extend(Kind::ALL);
+            lock(&self.state).first_missing = first_missing;
+            pass.summary.roots_failed = Kind::ALL.to_vec();
             return pass.summary;
         }
-        let dirs_changed = lock(&self.state).saved_dirs != dirs;
-        if dirs_changed && self.ctx.state.save_dirs(&dirs).is_err() {
+        pass.summary.changed_meanwhile = !completed && self.dirs_changed(&dirs);
+        let unsaved = lock(&self.state).saved_dirs != dirs;
+        if unsaved && self.ctx.state.save_dirs(&dirs).is_err() {
             pass.summary.scan_errors += 1;
             self.write_failed.store(true, Ordering::Release);
             return pass.summary;
@@ -474,17 +501,18 @@ impl Scanner {
 
     pub fn retry_failed_probes(&self) -> ScanSummary {
         self.write_failed.store(false, Ordering::Release);
-        let mut pass = Pass::default();
-        if self.ctx.stop.is_set() {
-            pass.summary.aborted = true;
-            return pass.summary;
-        }
+        let aborted = self.ctx.stop.is_set();
         let started = Instant::now();
-        if self.failed_due_instant().is_none_or(|due| due > started) {
-            return pass.summary;
+        if aborted || self.failed_due_instant().is_none_or(|due| due > started) {
+            return ScanSummary {
+                aborted,
+                ..ScanSummary::default()
+            };
         }
-        (self.ctx.begin_pass)();
-        pass.journal_map = self.ctx.state.load_journal();
+        self.run_pass(|pass| self.retry_files(pass, started))
+    }
+
+    fn retry_files(&self, mut pass: Pass, started: Instant) -> ScanSummary {
         let had_catalog = self.ctx.index.is_ready();
         let previous_index = self.ctx.index.load();
         let env_rules = parse_env(&self.ctx.config.exclude_dirs);
@@ -570,6 +598,7 @@ impl Scanner {
         };
         pass.summary.items = finished.as_ref().map_or(previous_len, Index::len);
         pass.summary.published = finished.is_some();
+        pass.summary.completed = true;
         if let Some(index) = finished {
             self.ctx.index.store(index);
         }
@@ -652,17 +681,20 @@ impl Scanner {
     }
 
     pub fn mtime_changed(&self) -> bool {
-        let guard = lock(&self.state);
+        self.dirs_changed(&lock(&self.state).saved_dirs)
+    }
+
+    fn dirs_changed(&self, dirs: &HashMap<String, i64>) -> bool {
         for kind in Kind::ALL {
             let prefix = encode_dir_key(kind, "");
             let root = self.ctx.roots.get(kind);
-            if root.is_some() != guard.saved_dirs.contains_key(&prefix) {
+            if root.is_some() != dirs.contains_key(&prefix) {
                 return true;
             }
             let Some(root) = root else {
                 continue;
             };
-            let changed = guard.saved_dirs.iter().any(|(key, saved)| {
+            let changed = dirs.iter().any(|(key, saved)| {
                 key.strip_prefix(prefix.as_str())
                     .is_some_and(|rel| path_changed(&root, rel, *saved))
             });
@@ -735,7 +767,9 @@ impl Scanner {
 
     fn after_full(&self, schedule: &mut Schedule, summary: &ScanSummary, finished: Instant) {
         schedule.full_pass = finished
-            + if summary.roots_failed.is_empty() {
+            + if summary.changed_meanwhile {
+                Duration::ZERO
+            } else if summary.roots_failed.is_empty() {
                 self.ctx.config.rescan_interval
             } else {
                 schedule.write_base

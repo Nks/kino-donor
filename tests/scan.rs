@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -43,6 +43,7 @@ struct Counters {
     begin_calls: Arc<AtomicUsize>,
     provider_calls: Arc<AtomicUsize>,
     published_calls: Arc<AtomicUsize>,
+    ended: Arc<Mutex<Vec<bool>>>,
     transfers: Arc<AtomicUsize>,
 }
 
@@ -53,6 +54,7 @@ impl Counters {
             begin_calls: Arc::new(AtomicUsize::new(0)),
             provider_calls: Arc::new(AtomicUsize::new(0)),
             published_calls: Arc::new(AtomicUsize::new(0)),
+            ended: Arc::new(Mutex::new(Vec::new())),
             transfers: Arc::new(AtomicUsize::new(0)),
         }
     }
@@ -200,6 +202,9 @@ fn build_scanner_with_config(config: Arc<Config>, mode: ProbeMode) -> (Scanner, 
     let transfers_in_use: Box<dyn Fn() -> usize + Send + Sync> =
         Box::new(move || transfers.load(Ordering::SeqCst));
     let published_count = Arc::clone(&counters.published_calls);
+    let ended = Arc::clone(&counters.ended);
+    let end_pass: Box<dyn Fn(bool) + Send + Sync> =
+        Box::new(move |completed| ended.lock().unwrap().push(completed));
     let on_published: Box<dyn Fn() + Send + Sync> = Box::new(move || {
         published_count.fetch_add(1, Ordering::SeqCst);
     });
@@ -215,6 +220,7 @@ fn build_scanner_with_config(config: Arc<Config>, mode: ProbeMode) -> (Scanner, 
             provider_ids,
             transfers_in_use,
             on_published,
+            end_pass,
         }),
         counters,
         stop,
@@ -1372,6 +1378,72 @@ fn file_dropped_by_a_retry_comes_back_with_its_folder() {
         published_paths(&state_path),
         vec!["Locked/ep.mkv", "keep.mkv"]
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn every_pass_tells_whether_it_completed() {
+    let (_temp, movies, tv, state_path) = fixture();
+    write_sparse(&movies.join("a.mkv"), BROKEN);
+    let (scanner, counters, stop) =
+        build_scanner(&movies, &tv, &state_path, ProbeMode::FailBroken, "");
+    let ended = || std::mem::take(&mut *counters.ended.lock().unwrap());
+    set_mode(&state_path, 0o500);
+    scanner.scan_once();
+    set_mode(&state_path, 0o700);
+    assert_eq!(ended(), vec![false]);
+    assert!(scanner.scan_once().published);
+    assert_eq!(ended(), vec![true]);
+    assert!(!scanner.scan_once().published);
+    assert_eq!(ended(), vec![true]);
+    assert_eq!(scanner.retry_failed_probes().found, 0);
+    assert!(ended().is_empty());
+    std::thread::sleep(Duration::from_millis(80));
+    assert_eq!(scanner.retry_failed_probes().found, 1);
+    assert_eq!(ended(), vec![true]);
+    stop.request();
+    assert!(scanner.scan_once().aborted);
+    assert!(ended().is_empty());
+}
+
+#[test]
+fn aborted_pass_is_not_a_completed_one() {
+    let (_temp, movies, tv, state_path) = fixture();
+    for name in ["a.mkv", "b.mkv", "c.mkv", "d.mkv"] {
+        write_sparse(&movies.join(name), BIG);
+    }
+    let (scanner, counters, _stop) =
+        build_scanner(&movies, &tv, &state_path, ProbeMode::StopAfterThird, "");
+    assert!(scanner.scan_once().aborted);
+    assert_eq!(*counters.ended.lock().unwrap(), vec![false]);
+}
+
+#[test]
+fn restart_without_any_mount_keeps_the_saved_catalog_unconfirmed() {
+    let (temp, movies, tv, state_path) = fixture();
+    let away = temp.path().join("away");
+    write_sparse(&movies.join("a.mkv"), BIG);
+    let (scanner, _counters, _stop) = build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
+    assert!(scanner.scan_once().published);
+    drop(scanner);
+    std::fs::rename(&movies, &away).unwrap();
+    std::fs::remove_dir(&tv).unwrap();
+    let (restarted, counters, _stop) = build_scanner_with_grace(
+        &movies,
+        &tv,
+        &state_path,
+        ProbeMode::Ok,
+        "",
+        Duration::from_millis(500),
+    );
+    let waiting = restarted.scan_once();
+    assert!(!waiting.published);
+    assert_eq!(waiting.roots_failed, Kind::ALL.to_vec());
+    assert_eq!(published_paths(&state_path), vec!["a.mkv"]);
+    std::thread::sleep(Duration::from_millis(600));
+    assert!(restarted.scan_once().published);
+    assert!(published_paths(&state_path).is_empty());
+    assert_eq!(*counters.ended.lock().unwrap(), vec![false, true]);
 }
 
 #[cfg(unix)]

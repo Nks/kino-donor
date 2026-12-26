@@ -1093,6 +1093,27 @@ fn restart_without_changes_releases_the_saved_catalog() {
 }
 
 #[test]
+fn restart_walks_the_library_once() {
+    let cert = make_cert();
+    let dirs = AgentDirs::new();
+    save_first_catalog(&dirs, &cert);
+    let hub = AgentHub::start(&cert);
+    let mut agent = spawn_agent(&dirs, &hub, &cert, &[("LOG_LEVEL", "info")]);
+    let released = wait_until(
+        || hub.heartbeats().iter().any(|(_, body)| !is_scanning(body)),
+        Duration::from_secs(5),
+    );
+    thread::sleep(Duration::from_secs(3));
+    let (status, stdout, stderr) = stop_agent(&mut agent);
+    assert!(status.success(), "agent exit status was {status}");
+    assert!(released, "an unchanged first scan did not end scanning");
+    let walks = format!("{stdout}{stderr}")
+        .matches("Catalog scan finished")
+        .count();
+    assert_eq!(walks, 1);
+}
+
+#[test]
 fn failing_hub_gets_one_early_heartbeat_per_scan() {
     let cert = make_cert();
     let dirs = AgentDirs::new();
@@ -1244,6 +1265,7 @@ fn every_scan_reads_the_media_server_ids_again() {
     connection
         .execute_batch("UPDATE BaseItemProviders SET ProviderValue = 'tt2222222';")
         .unwrap();
+    std::fs::create_dir(dirs.movies.join("new")).unwrap();
     probe.release(1);
     let published = |id: &str| {
         wait_until(
