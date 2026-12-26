@@ -1,6 +1,6 @@
 use std::fmt;
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, Cursor, Read};
 use std::time::{Duration, Instant};
 
 use crate::catalog::state::Publish;
@@ -9,7 +9,11 @@ use crate::hub::tunnel::TlsSetup;
 
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(8);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(20);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const UPLOAD_WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
+
+static HUB_URL_SUGGESTION_LOGGED: std::sync::Once = std::sync::Once::new();
 
 pub struct HubClient {
     base: String,
@@ -29,12 +33,8 @@ impl fmt::Debug for HubClient {
 
 impl HubClient {
     pub fn new(cfg: &Config, tls: &TlsSetup) -> Self {
-        let scheme = if cfg.hub.https { "https" } else { "http" };
         Self {
-            base: format!(
-                "{scheme}://{}:{}{}",
-                cfg.hub.host, cfg.hub.port, cfg.hub.base
-            ),
+            base: cfg.hub.base.clone(),
             token: cfg.token.expose().to_owned(),
             health_agent: build_agent(tls, HEALTH_TIMEOUT),
             heartbeat_agent: build_agent(tls, HEARTBEAT_TIMEOUT),
@@ -62,7 +62,7 @@ impl HubClient {
         if !(200..300).contains(&status) {
             return Err(HubError::Status(status));
         }
-        let _ = read_capped(response)?;
+        let _ = self.read_capped(response)?;
         Ok((started.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0)
     }
 
@@ -72,23 +72,43 @@ impl HubClient {
         publish: Option<&Publish>,
     ) -> Result<HeartbeatReply, HubError> {
         let prefix = heartbeat_prefix(heartbeat, publish.is_some());
-        let mut body = prefix;
-        if let Some(item) = publish {
-            let mut file = File::open(&item.path).map_err(|error| {
-                HubError::Transport(format!("cannot open publish file: {error}"))
-            })?;
-            let mut file_bytes = Vec::new();
-            file.read_to_end(&mut file_bytes).map_err(|error| {
-                HubError::Transport(format!("cannot read publish file: {error}"))
-            })?;
-            body.extend_from_slice(&file_bytes);
-        }
-        body.push(b'}');
+        let suffix = b"}";
+        let (file, file_len) = match publish {
+            Some(item) => {
+                let file = File::open(&item.path).map_err(|error| {
+                    self.transport(format!("cannot open publish file: {error}"))
+                })?;
+                let actual_len = file
+                    .metadata()
+                    .map_err(|error| {
+                        self.transport(format!("cannot inspect publish file: {error}"))
+                    })?
+                    .len();
+                if actual_len != item.len {
+                    return Err(self.transport("publish file length mismatch; retry publish"));
+                }
+                (Some(file), item.len)
+            }
+            None => (None, 0),
+        };
+        let content_length = (prefix.len() as u64)
+            .checked_add(file_len)
+            .and_then(|length| length.checked_add(suffix.len() as u64))
+            .ok_or_else(|| self.transport("heartbeat body too large"))?;
+        let file_reader: Box<dyn Read> = match file {
+            Some(file) => Box::new(file.take(file_len)),
+            None => Box::new(io::empty()),
+        };
+        let reader = Cursor::new(prefix)
+            .chain(file_reader)
+            .chain(Cursor::new(suffix));
+        let body = ureq::SendBody::from_owned_reader(reader);
         let url = format!("{}/bridge/api/heartbeat", self.base);
         let response = self
             .heartbeat_agent
             .post(&url)
             .header("Content-Type", "application/json")
+            .header("Content-Length", content_length.to_string())
             .header("X-Donor-Token", &self.token)
             .header("User-Agent", "Vas3kDonor/1.2")
             .send(body)
@@ -100,7 +120,7 @@ impl HubClient {
         if !(200..300).contains(&status) {
             return Err(HubError::Status(status));
         }
-        let bytes = read_capped(response)?;
+        let bytes = self.read_capped(response)?;
         let parsed = serde_json::from_slice::<serde_json::Value>(&bytes).ok();
         let paused = parsed
             .as_ref()
@@ -113,7 +133,9 @@ impl HubClient {
             .and_then(serde_json::Value::as_str)
         {
             if suggestion.trim_end_matches('/') != self.base {
-                log::debug!("ignoring hub_url suggestion: {suggestion}");
+                HUB_URL_SUGGESTION_LOGGED.call_once(|| {
+                    log::debug!("ignoring hub_url suggestion");
+                });
             }
         }
         Ok(HeartbeatReply { paused })
@@ -127,22 +149,43 @@ impl HubClient {
         match status {
             Some(status @ (401 | 403)) => HubError::Auth(status),
             Some(status) => HubError::Status(status),
-            None => {
-                let message = error.to_string().replace(&self.token, "[redacted]");
-                HubError::Transport(message)
-            }
+            None => self.transport(error.to_string()),
         }
+    }
+
+    fn transport(&self, message: impl Into<String>) -> HubError {
+        let message = message.into();
+        let message = if self.token.is_empty() {
+            message
+        } else {
+            message.replace(&self.token, "[redacted]")
+        };
+        HubError::Transport(message)
+    }
+
+    fn read_capped(
+        &self,
+        mut response: ureq::http::Response<ureq::Body>,
+    ) -> Result<Vec<u8>, HubError> {
+        let mut bytes = Vec::new();
+        let reader = response.body_mut().as_reader();
+        reader
+            .take((MAX_RESPONSE_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|error| self.transport(error.to_string()))?;
+        if bytes.len() > MAX_RESPONSE_BYTES {
+            return Err(self.transport("hub response body too large"));
+        }
+        Ok(bytes)
     }
 }
 
-fn build_agent(tls: &TlsSetup, timeout: Duration) -> ureq::Agent {
+fn build_agent(tls: &TlsSetup, reply_timeout: Duration) -> ureq::Agent {
     let tls_config = match tls.ca_certificates() {
         Some(certificates) => {
             let converted: Vec<ureq::tls::Certificate<'static>> = certificates
                 .iter()
-                .map(|der| {
-                    ureq::tls::Certificate::from_der(Box::leak(der.clone().into_boxed_slice()))
-                })
+                .map(|der| ureq::tls::Certificate::from_der(der).to_owned())
                 .collect();
             ureq::tls::TlsConfig::builder()
                 .root_certs(ureq::tls::RootCerts::new_with_certs(&converted))
@@ -152,26 +195,20 @@ fn build_agent(tls: &TlsSetup, timeout: Duration) -> ureq::Agent {
     };
     let config = ureq::config::Config::builder()
         .tls_config(tls_config)
-        .timeout_global(Some(timeout))
+        .timeout_global(None)
+        .timeout_per_call(None)
+        .timeout_resolve(Some(CONNECT_TIMEOUT))
+        .timeout_connect(Some(CONNECT_TIMEOUT))
+        .timeout_send_request(Some(reply_timeout))
+        .timeout_send_body(None)
+        .timeout_per_write(Some(UPLOAD_WRITE_TIMEOUT))
+        .timeout_recv_response(Some(reply_timeout))
+        .timeout_recv_body(Some(reply_timeout))
+        .timeout_per_read(Some(reply_timeout))
         .max_redirects(0)
         .proxy(None)
         .build();
     ureq::Agent::new_with_config(config)
-}
-
-fn read_capped(mut response: ureq::http::Response<ureq::Body>) -> Result<Vec<u8>, HubError> {
-    let mut bytes = Vec::new();
-    let reader = response.body_mut().as_reader();
-    reader
-        .take((MAX_RESPONSE_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)
-        .map_err(|error| HubError::Transport(error.to_string()))?;
-    if bytes.len() > MAX_RESPONSE_BYTES {
-        return Err(HubError::Transport(
-            "hub response body too large".to_owned(),
-        ));
-    }
-    Ok(bytes)
 }
 
 fn heartbeat_prefix(heartbeat: &Heartbeat, include_items: bool) -> Vec<u8> {

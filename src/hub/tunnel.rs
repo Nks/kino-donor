@@ -1,11 +1,11 @@
 use std::fmt;
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use base64::Engine as _;
 use rustls::client::ClientConnection;
+use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, StreamOwned};
 use socket2::{Domain, Protocol, Socket, TcpKeepalive, Type};
@@ -13,6 +13,7 @@ use socket2::{Domain, Protocol, Socket, TcpKeepalive, Type};
 use crate::config::Config;
 
 const CONNECT_DEADLINE: Duration = Duration::from_secs(15);
+const TRANSFER_WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_HEAD_BYTES: usize = 16 * 1024;
 const MAX_HEADERS: usize = 64;
 const MAX_COMMAND_BYTES: usize = 8 * 1024;
@@ -81,13 +82,106 @@ pub fn load_ca_certificates(
     path: &std::path::Path,
 ) -> Result<Vec<CertificateDer<'static>>, io::Error> {
     let data = std::fs::read(path)?;
-    parse_pem_certificates(&data)
+    let certificates = CertificateDer::pem_slice_iter(&data)
+        .collect::<Result<Vec<CertificateDer<'static>>, _>>()
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
+    Ok(certificates)
+}
+
+#[derive(Clone, Copy)]
+enum StreamRule {
+    Until(Instant),
+    Transfer(Duration),
+}
+
+struct DeadlineStream {
+    socket: TcpStream,
+    rule: StreamRule,
+}
+
+impl DeadlineStream {
+    fn before_io(&self) -> io::Result<()> {
+        match self.rule {
+            StreamRule::Until(deadline) => {
+                let left = remaining(deadline).ok_or_else(deadline_error)?;
+                self.socket.set_read_timeout(Some(left))?;
+                self.socket.set_write_timeout(Some(left))?;
+            }
+            StreamRule::Transfer(idle) => {
+                if idle.is_zero() {
+                    return Err(deadline_error());
+                }
+                self.socket.set_read_timeout(Some(idle))?;
+                self.socket.set_write_timeout(Some(idle))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Read for DeadlineStream {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.before_io()?;
+        self.socket.read(buffer)
+    }
+}
+
+impl Write for DeadlineStream {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        self.before_io()?;
+        self.socket.write(buffer)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.before_io()?;
+        self.socket.flush()
+    }
+}
+
+enum TunnelIo {
+    Tls(Box<StreamOwned<ClientConnection, DeadlineStream>>),
+    Plain(DeadlineStream),
+}
+
+impl TunnelIo {
+    fn set_rule(&mut self, rule: StreamRule) {
+        match self {
+            Self::Tls(stream) => stream.sock.rule = rule,
+            Self::Plain(stream) => stream.rule = rule,
+        }
+    }
+}
+
+impl Read for TunnelIo {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Tls(stream) => stream.read(buffer),
+            Self::Plain(stream) => stream.read(buffer),
+        }
+    }
+}
+
+impl Write for TunnelIo {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Tls(stream) => stream.write(buffer),
+            Self::Plain(stream) => stream.write(buffer),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Tls(stream) => stream.flush(),
+            Self::Plain(stream) => stream.flush(),
+        }
+    }
 }
 
 pub struct Tunnel {
-    stream: StreamOwned<ClientConnection, std::net::TcpStream>,
-    raw: Arc<std::net::TcpStream>,
+    stream: TunnelIo,
+    raw: Arc<TcpStream>,
     pending: Vec<u8>,
+    transfer_write_timeout: Duration,
 }
 
 impl fmt::Debug for Tunnel {
@@ -104,10 +198,31 @@ impl Tunnel {
     }
 
     pub fn read_command(&mut self, timeout: Duration) -> io::Result<Vec<u8>> {
-        let _ = self.raw.set_read_timeout(Some(timeout));
+        let Some(deadline) = Instant::now().checked_add(timeout) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid command timeout",
+            ));
+        };
+        self.stream.set_rule(StreamRule::Until(deadline));
         let result = self.read_command_inner();
-        let _ = self.raw.set_read_timeout(None);
-        result
+        let restore = self.set_transfer_mode();
+        match result {
+            Err(error) => Err(error),
+            Ok(line) => {
+                restore?;
+                Ok(line)
+            }
+        }
+    }
+
+    fn set_transfer_mode(&mut self) -> io::Result<()> {
+        self.stream
+            .set_rule(StreamRule::Transfer(self.transfer_write_timeout));
+        self.raw
+            .set_read_timeout(Some(self.transfer_write_timeout))?;
+        self.raw
+            .set_write_timeout(Some(self.transfer_write_timeout))
     }
 
     fn read_command_inner(&mut self) -> io::Result<Vec<u8>> {
@@ -184,7 +299,7 @@ impl Write for Tunnel {
 
 #[derive(Debug, Clone)]
 pub struct TunnelCloser {
-    socket: Arc<std::net::TcpStream>,
+    socket: Arc<TcpStream>,
 }
 
 impl TunnelCloser {
@@ -215,7 +330,38 @@ impl fmt::Display for ConnectError {
 impl std::error::Error for ConnectError {}
 
 pub fn connect(cfg: &Config, tls: &TlsSetup) -> Result<Tunnel, ConnectError> {
-    let deadline = Instant::now() + CONNECT_DEADLINE;
+    connect_with_timeouts(
+        cfg,
+        tls,
+        Instant::now() + CONNECT_DEADLINE,
+        TRANSFER_WRITE_TIMEOUT,
+    )
+}
+
+#[doc(hidden)]
+pub fn connect_with_deadline(
+    cfg: &Config,
+    tls: &TlsSetup,
+    deadline: Instant,
+) -> Result<Tunnel, ConnectError> {
+    connect_with_timeouts(cfg, tls, deadline, TRANSFER_WRITE_TIMEOUT)
+}
+
+#[doc(hidden)]
+pub fn connect_with_timeouts(
+    cfg: &Config,
+    tls: &TlsSetup,
+    deadline: Instant,
+    transfer_write_timeout: Duration,
+) -> Result<Tunnel, ConnectError> {
+    if transfer_write_timeout.is_zero() {
+        return Err(ConnectError::Failed(
+            "invalid transfer write timeout".to_owned(),
+        ));
+    }
+    if remaining(deadline).is_none() {
+        return Err(ConnectError::Timeout);
+    }
     let mut addresses = match (cfg.hub.host.as_str(), cfg.hub.port).to_socket_addrs() {
         Ok(iter) => iter.collect::<Vec<_>>(),
         Err(error) => {
@@ -227,17 +373,43 @@ pub fn connect(cfg: &Config, tls: &TlsSetup) -> Result<Tunnel, ConnectError> {
     if addresses.is_empty() {
         return Err(ConnectError::Failed("no addresses for hub host".to_owned()));
     }
+    let mut remaining_addresses = addresses.len();
     let mut last_error: Option<ConnectError> = None;
     for address in addresses.drain(..) {
-        match try_connect(cfg, tls, address, deadline) {
+        let Some(left) = remaining(deadline) else {
+            break;
+        };
+        let share = connect_share(left, remaining_addresses);
+        let result = try_connect(cfg, tls, address, deadline, share, transfer_write_timeout);
+        remaining_addresses = remaining_addresses.saturating_sub(1);
+        match result {
             Ok(tunnel) => return Ok(tunnel),
             Err(error) => last_error = Some(error),
         }
-        if Instant::now() >= deadline {
+        if remaining(deadline).is_none() {
             break;
         }
     }
-    Err(last_error.unwrap_or_else(|| ConnectError::Failed("hub connection failed".to_owned())))
+    Err(last_error.unwrap_or(ConnectError::Timeout))
+}
+
+fn connect_share(left: Duration, remaining: usize) -> Duration {
+    if remaining == 0 {
+        return left;
+    }
+    let divisor = u32::try_from(remaining).unwrap_or(u32::MAX);
+    let fair = left / divisor;
+    let reserve = Duration::from_secs(3)
+        .saturating_mul(u32::try_from(remaining.saturating_sub(1)).unwrap_or(u32::MAX));
+    let share = match left.checked_sub(reserve) {
+        Some(available) if !available.is_zero() => fair.min(available),
+        _ => fair,
+    };
+    if share.is_zero() {
+        Duration::from_nanos(1)
+    } else {
+        share
+    }
 }
 
 fn try_connect(
@@ -245,10 +417,12 @@ fn try_connect(
     tls: &TlsSetup,
     address: SocketAddr,
     deadline: Instant,
+    connect_timeout: Duration,
+    transfer_write_timeout: Duration,
 ) -> Result<Tunnel, ConnectError> {
-    let Some(left) = remaining(deadline) else {
+    if connect_timeout.is_zero() {
         return Err(ConnectError::Timeout);
-    };
+    }
     let domain = if address.is_ipv4() {
         Domain::IPV4
     } else if address.is_ipv6() {
@@ -275,82 +449,64 @@ fn try_connect(
         )
         .map_err(|error| ConnectError::Failed(error.to_string()))?;
     socket
-        .set_read_timeout(Some(left))
-        .map_err(|error| ConnectError::Failed(error.to_string()))?;
-    socket
-        .set_write_timeout(Some(left))
-        .map_err(|error| ConnectError::Failed(error.to_string()))?;
-    socket
-        .connect(&socket2::SockAddr::from(address))
+        .connect_timeout(&socket2::SockAddr::from(address), connect_timeout)
         .map_err(map_connect_io_error)?;
-    let mut stream: std::net::TcpStream = socket.into();
-    let server_name = ServerName::try_from(cfg.hub.host.clone())
-        .map_err(|_| ConnectError::Failed("invalid hub server name".to_owned()))?;
-    let mut connection = ClientConnection::new(tls.client_config(), server_name)
-        .map_err(|error| ConnectError::Failed(error.to_string()))?;
-    connection.set_buffer_limit(Some(64 * 1024));
-    loop {
-        connection
-            .complete_io(&mut stream)
-            .map_err(map_connect_io_error)?;
-        if !connection.is_handshaking() {
-            break;
-        }
-        if Instant::now() >= deadline {
-            return Err(ConnectError::Timeout);
-        }
-        let Some(left) = remaining(deadline) else {
-            return Err(ConnectError::Timeout);
-        };
-        stream
-            .set_read_timeout(Some(left))
-            .map_err(|error| ConnectError::Failed(error.to_string()))?;
-        stream
-            .set_write_timeout(Some(left))
-            .map_err(|error| ConnectError::Failed(error.to_string()))?;
-    }
-    let Some(left) = remaining(deadline) else {
-        return Err(ConnectError::Timeout);
-    };
-    stream
-        .set_read_timeout(Some(left))
-        .map_err(|error| ConnectError::Failed(error.to_string()))?;
-    stream
-        .set_write_timeout(Some(left))
-        .map_err(|error| ConnectError::Failed(error.to_string()))?;
+    let stream: TcpStream = socket.into();
     let raw = Arc::new(
         stream
             .try_clone()
             .map_err(|error| ConnectError::Failed(error.to_string()))?,
     );
-    let mut tls_stream = StreamOwned::new(connection, stream);
+    let socket = DeadlineStream {
+        socket: stream,
+        rule: StreamRule::Until(deadline),
+    };
+    let mut io = if cfg.hub.https {
+        let server_name = ServerName::try_from(cfg.hub.host.clone())
+            .map_err(|_| ConnectError::Failed("invalid hub server name".to_owned()))?;
+        let mut connection = ClientConnection::new(tls.client_config(), server_name)
+            .map_err(|error| ConnectError::Failed(error.to_string()))?;
+        connection.set_buffer_limit(Some(64 * 1024));
+        let mut socket = socket;
+        while connection.is_handshaking() {
+            connection
+                .complete_io(&mut socket)
+                .map_err(map_connect_io_error)?;
+            if connection.is_handshaking() && remaining(deadline).is_none() {
+                return Err(ConnectError::Timeout);
+            }
+        }
+        TunnelIo::Tls(Box::new(StreamOwned::new(connection, socket)))
+    } else {
+        TunnelIo::Plain(socket)
+    };
     let request = format!(
         "GET /bridge/tunnel HTTP/1.1\r\nHost: {}\r\nConnection: Upgrade\r\nUpgrade: vas3k-donor\r\nX-Donor-Token: {}\r\n\r\n",
         cfg.hub.host,
         cfg.token.expose()
     );
-    tls_stream
-        .write_all(request.as_bytes())
+    io.write_all(request.as_bytes())
         .map_err(map_connect_io_error)?;
-    tls_stream.flush().map_err(map_connect_io_error)?;
-    let pending = read_response_head(&mut tls_stream, deadline)?;
-    let _ = raw.set_read_timeout(None);
-    let _ = raw.set_write_timeout(None);
+    io.flush().map_err(map_connect_io_error)?;
+    let pending = read_response_head(&mut io, deadline)?;
+    io.set_rule(StreamRule::Transfer(transfer_write_timeout));
+    raw.set_read_timeout(Some(transfer_write_timeout))
+        .map_err(map_connect_io_error)?;
+    raw.set_write_timeout(Some(transfer_write_timeout))
+        .map_err(map_connect_io_error)?;
     Ok(Tunnel {
-        stream: tls_stream,
+        stream: io,
         raw,
         pending,
+        transfer_write_timeout,
     })
 }
 
-fn read_response_head(
-    stream: &mut StreamOwned<ClientConnection, std::net::TcpStream>,
-    deadline: Instant,
-) -> Result<Vec<u8>, ConnectError> {
+fn read_response_head(stream: &mut impl Read, deadline: Instant) -> Result<Vec<u8>, ConnectError> {
     let mut buffer: Vec<u8> = Vec::new();
     let mut chunk = vec![0u8; 8192];
     loop {
-        if Instant::now() >= deadline {
+        if remaining(deadline).is_none() {
             return Err(ConnectError::Timeout);
         }
         let count = stream.read(&mut chunk).map_err(map_connect_io_error)?;
@@ -409,11 +565,16 @@ fn read_response_head(
 }
 
 fn remaining(deadline: Instant) -> Option<Duration> {
-    if deadline <= Instant::now() {
+    let now = Instant::now();
+    if deadline <= now {
         None
     } else {
-        Some(deadline - Instant::now())
+        Some(deadline - now)
     }
+}
+
+fn deadline_error() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "deadline exceeded")
 }
 
 fn map_connect_io_error(error: io::Error) -> ConnectError {
@@ -421,36 +582,4 @@ fn map_connect_io_error(error: io::Error) -> ConnectError {
         io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => ConnectError::Timeout,
         _ => ConnectError::Failed(error.to_string()),
     }
-}
-
-fn parse_pem_certificates(data: &[u8]) -> Result<Vec<CertificateDer<'static>>, io::Error> {
-    let text = std::str::from_utf8(data)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "HUB_CA_FILE is not UTF-8"))?;
-    let mut certs = Vec::new();
-    let mut rest = text;
-    while let Some(start) = rest.find("-----BEGIN CERTIFICATE-----") {
-        let body_start = start + "-----BEGIN CERTIFICATE-----".len();
-        let Some(after_begin) = rest.get(body_start..) else {
-            break;
-        };
-        let Some(end_offset) = after_begin.find("-----END CERTIFICATE-----") else {
-            break;
-        };
-        let Some(body) = after_begin.get(..end_offset) else {
-            break;
-        };
-        let compact: String = body.chars().filter(|ch| !ch.is_whitespace()).collect();
-        let der = base64::engine::general_purpose::STANDARD
-            .decode(compact)
-            .map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, "invalid base64 in HUB_CA_FILE")
-            })?;
-        certs.push(CertificateDer::from(der));
-        let Some(after_end) = after_begin.get(end_offset + "-----END CERTIFICATE-----".len()..)
-        else {
-            break;
-        };
-        rest = after_end;
-    }
-    Ok(certs)
 }
