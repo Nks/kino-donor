@@ -16,6 +16,7 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 pub struct Status {
     pub written_at: u64,
     pub started_at: u64,
+    pub active_since: u64,
     pub last_heartbeat_ok: Option<u64>,
     pub interval_sec: u64,
     pub blocked: Option<String>,
@@ -43,7 +44,13 @@ pub fn write(dir: &Path, status: &Status) -> io::Result<()> {
                 let result = file.write_all(&data).and_then(|()| file.flush());
                 drop(file);
                 match result {
-                    Ok(()) => return fs::rename(&temp_path, &final_path),
+                    Ok(()) => match fs::rename(&temp_path, &final_path) {
+                        Ok(()) => return Ok(()),
+                        Err(error) => {
+                            let _ = fs::remove_file(&temp_path);
+                            return Err(error);
+                        }
+                    },
                     Err(error) => {
                         let _ = fs::remove_file(&temp_path);
                         return Err(error);
@@ -75,6 +82,12 @@ pub fn read(dir: &Path) -> io::Result<Status> {
 }
 
 pub fn verdict(status: &Status, now: u64) -> Result<(), String> {
+    let future = status.written_at.saturating_sub(now);
+    if future > STALE_AFTER_SEC {
+        return Err(format!(
+            "status written {future} s in the future, beyond {STALE_AFTER_SEC} s"
+        ));
+    }
     if now.saturating_sub(status.written_at) > STALE_AFTER_SEC {
         return Err(format!(
             "status written {} s ago, older than {STALE_AFTER_SEC} s",
@@ -84,7 +97,7 @@ pub fn verdict(status: &Status, now: u64) -> Result<(), String> {
     if status.blocked.is_some() {
         return Ok(());
     }
-    if now.saturating_sub(status.started_at) <= STARTUP_GRACE_SEC {
+    if now.saturating_sub(status.active_since) <= STARTUP_GRACE_SEC {
         return Ok(());
     }
     let Some(last_heartbeat_ok) = status.last_heartbeat_ok else {
