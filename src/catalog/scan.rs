@@ -149,6 +149,7 @@ struct Pass {
     failed_now: Vec<(Kind, String)>,
     failed_before: Vec<(Kind, String)>,
     last_failed_before: Option<Instant>,
+    unopened: Vec<(Kind, String, Entry)>,
     summary: ScanSummary,
 }
 
@@ -176,30 +177,27 @@ enum Checked {
     Record(Record),
 }
 
-struct Library {
-    root: Arc<MediaRoot>,
-    unreadable_dirs: HashSet<String>,
-    kept: bool,
-}
-
 enum LateState {
     Present,
     Hidden,
     Gone,
+    Unknown,
 }
 
 struct LateCheck<'a> {
-    library: Library,
+    root: Option<Arc<MediaRoot>>,
     walk: WalkState<'a>,
     listed_dirs: HashSet<PathBuf>,
+    unreadable_dirs: HashSet<String>,
 }
 
 impl<'a> LateCheck<'a> {
-    fn new(library: Library, env_rules: &'a [Rule]) -> Self {
+    fn new(root: Option<Arc<MediaRoot>>, env_rules: &'a [Rule]) -> Self {
         Self {
-            library,
+            root,
             walk: new_walk_state(env_rules),
             listed_dirs: HashSet::new(),
+            unreadable_dirs: HashSet::new(),
         }
     }
 
@@ -207,11 +205,11 @@ impl<'a> LateCheck<'a> {
         if self.hides(rel, size) {
             return LateState::Hidden;
         }
-        if self.library.kept {
-            return LateState::Present;
-        }
+        let Some(root) = self.root.as_ref() else {
+            return LateState::Unknown;
+        };
         let path = Path::new(rel);
-        match canonical_relative(&self.library.root, path) {
+        match canonical_relative(root, path) {
             Some(resolved) => {
                 if resolved != path
                     && resolved
@@ -222,27 +220,29 @@ impl<'a> LateCheck<'a> {
                 }
                 LateState::Present
             }
-            None => match self.library.root.dir().metadata(path) {
+            None => match root.dir().metadata(path) {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => LateState::Gone,
-                _ => LateState::Present,
+                _ => LateState::Unknown,
             },
         }
     }
 
     fn hides(&mut self, rel: &str, size: u64) -> bool {
-        let root = &self.library.root;
-        let unreadable_dirs = &mut self.library.unreadable_dirs;
         for dir in Path::new(rel).ancestors().skip(1) {
             if self.listed_dirs.contains(dir) {
                 break;
             }
             self.listed_dirs.insert(dir.to_owned());
-            if !can_list(root, dir) {
-                unreadable_dirs.insert(dir.to_string_lossy().into_owned());
+            if !self.root.as_ref().is_some_and(|root| can_list(root, dir)) {
+                self.unreadable_dirs
+                    .insert(dir.to_string_lossy().into_owned());
             }
         }
-        let readable = (!unreadable_dirs.contains("")).then_some(root.as_ref());
-        kept_path_excluded(readable, &mut self.walk, unreadable_dirs, rel, size)
+        let readable = self
+            .root
+            .as_deref()
+            .filter(|_| !self.unreadable_dirs.contains(""));
+        kept_path_excluded(readable, &mut self.walk, &self.unreadable_dirs, rel, size)
     }
 }
 
@@ -534,7 +534,6 @@ impl Scanner {
         let mut dirs: HashMap<String, i64> = HashMap::new();
         let mut plan = CatalogPlan::new(&self.ctx.state);
         let mut any_root = false;
-        let mut libraries = Vec::new();
 
         for kind in Kind::ALL {
             let root = self.ctx.roots.get(kind);
@@ -553,13 +552,6 @@ impl Scanner {
                 }
             }
             let mut files = walked.files;
-            if let Some(root) = root.as_ref() {
-                libraries.push(Library {
-                    root: Arc::clone(root),
-                    unreadable_dirs: walked.unreadable_dirs.clone(),
-                    kept: files.is_empty(),
-                });
-            }
             let Some(root) = root.as_deref().filter(|_| !files.is_empty()) else {
                 if !read_kinds.contains(&kind) {
                     self.set_aside(&mut pass, &previous_index, kind, &mut first_missing);
@@ -631,6 +623,9 @@ impl Scanner {
                     Checked::Unopened(rel) => {
                         pass.summary.scan_errors += 1;
                         dirs.insert(encode_dir_key(kind, &rel), UNREADABLE_MTIME);
+                        if let Some(entry) = entry {
+                            pass.unopened.push((kind, rel, entry));
+                        }
                         continue;
                     }
                     Checked::Record(record) => record,
@@ -655,8 +650,8 @@ impl Scanner {
             return pass.summary;
         }
         let changed = self.dirs_changed(&dirs);
-        if changed {
-            self.leave_out_hidden(&mut plan, &previous_index, libraries, &env_rules);
+        if changed || !pass.unopened.is_empty() {
+            self.settle_plan(&mut pass, &mut plan, &previous_index, &env_rules);
             if self.ctx.stop.is_set() {
                 pass.summary.aborted = true;
                 return pass.summary;
@@ -739,6 +734,7 @@ impl Scanner {
                     && root.dir().read_dir(parent).is_err()
                 {
                     locked_dirs.push(encode_dir_key(kind, parent));
+                    pass.unopened.push((kind, rel.to_owned(), entry));
                 }
                 continue;
             }
@@ -759,17 +755,8 @@ impl Scanner {
                 Checked::Record(record) => plan.put(&record),
             }
         }
-        if self.mtime_changed() {
-            let libraries = Kind::ALL
-                .into_iter()
-                .filter_map(|kind| self.ctx.roots.get(kind))
-                .map(|root| Library {
-                    kept: lock(&self.state).first_missing.contains_key(&root.kind()),
-                    root,
-                    unreadable_dirs: HashSet::new(),
-                })
-                .collect();
-            self.leave_out_hidden(&mut plan, &previous_index, libraries, &env_rules);
+        if self.mtime_changed() || !pass.unopened.is_empty() {
+            self.settle_plan(&mut pass, &mut plan, &previous_index, &env_rules);
             if self.ctx.stop.is_set() {
                 pass.summary.aborted = true;
                 return pass.summary;
@@ -1102,41 +1089,61 @@ impl Scanner {
         }
     }
 
-    fn leave_out_hidden(
+    fn settle_plan(
         &self,
+        pass: &mut Pass,
         plan: &mut CatalogPlan<'_>,
         previous: &Index,
-        libraries: Vec<Library>,
         env_rules: &[Rule],
     ) {
-        let mut hidden = HashSet::new();
-        for library in libraries {
-            let mut check = LateCheck::new(library, env_rules);
+        let unopened = std::mem::take(&mut pass.unopened);
+        let mut left_out = HashSet::new();
+        for kind in Kind::ALL {
+            let mut check = LateCheck::new(self.ctx.roots.get(kind), env_rules);
             let mut gone = Vec::new();
             let mut present = false;
-            plan.visit(previous, |kind, rel, size| {
-                if kind != check.library.root.kind() || self.ctx.stop.is_set() {
+            plan.visit(previous, |film_kind, rel, size| {
+                if film_kind != kind || self.ctx.stop.is_set() {
                     return;
                 }
                 match check.film(rel, size) {
                     LateState::Present => present = true,
                     LateState::Hidden => {
-                        present = true;
-                        hidden.insert((kind, rel.to_owned()));
+                        left_out.insert((kind, rel.to_owned()));
                     }
                     LateState::Gone => gone.push((kind, rel.to_owned())),
+                    LateState::Unknown => {}
                 }
             });
+            let mut lost = Vec::new();
+            for (_, rel, entry) in unopened.iter().filter(|(of, _, _)| *of == kind) {
+                match check.film(rel, entry.size) {
+                    LateState::Present => present = true,
+                    LateState::Hidden => {}
+                    LateState::Gone | LateState::Unknown => lost.push((rel, entry)),
+                }
+            }
             if present {
-                hidden.extend(gone);
+                left_out.extend(gone);
+                continue;
+            }
+            if !lost.is_empty() && !pass.summary.roots_failed.contains(&kind) {
+                pass.summary.roots_failed.push(kind);
+            }
+            for (rel, entry) in lost {
+                pass.summary.preserved += 1;
+                if entry.probe_failed {
+                    pass.failed_now.push((kind, rel.clone()));
+                }
+                plan.keep(entry.offset);
             }
         }
-        if !hidden.is_empty() {
+        if !left_out.is_empty() {
             info!(
                 "Leaving out {} file(s) hidden or removed during the scan",
-                hidden.len()
+                left_out.len()
             );
-            plan.leave_out(previous, &hidden);
+            plan.leave_out(previous, &left_out);
         }
     }
 
@@ -1819,10 +1826,11 @@ fn kept_path_excluded(
     };
     let known = rel
         .ancestors()
-        .find(|path| {
+        .filter(|path| {
             path.to_str()
                 .is_some_and(|path| unreadable_dirs.contains(path))
         })
+        .last()
         .unwrap_or(rel);
     target_is_excluded(root, state, known, &parts, size)
 }
