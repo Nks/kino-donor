@@ -44,5 +44,12 @@
 {"in":{"name":"abc","pattern":""},"out":false},
 {"in":{"name":"","pattern":"abc"},"out":false},
 {"in":{"name":"a/b","pattern":"a[b"},"out":false},
-{"in":{"name":"a\nb","pattern":"a[b"},"out":false}
+{"in":{"name":"a\nb","pattern":"a[b"},"out":false},
+{"in":{"name":"ж","pattern":"?"},"out":true},
+{"in":{"name":"ж","pattern":"[ж]"},"out":true},
+{"in":{"name":"ж","pattern":"[а-я]"},"out":true},
+{"in":{"name":"Ж","pattern":"[а-я]"},"out":false},
+{"in":{"name":"a\\b","pattern":"a\\b"},"out":true},
+{"in":{"name":"a\\b","pattern":"a?b"},"out":true},
+{"in":{"name":"ab","pattern":"a\\b"},"out":false}
 ]

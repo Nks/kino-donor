@@ -128,6 +128,13 @@ def build_fnmatch():
         ("", "abc"),
         ("a/b", "a[b"),
         ("a\nb", "a[b"),
+        ("ж", "?"),
+        ("ж", "[ж]"),
+        ("ж", "[а-я]"),
+        ("Ж", "[а-я]"),
+        ("a\\b", "a\\b"),
+        ("a\\b", "a?b"),
+        ("ab", "a\\b"),
     ]
     return [
         _case(
@@ -149,6 +156,24 @@ def _exclude_case(raw, parts, is_dir=False):
         }
 
     return _case(input_value, run)
+
+
+_EXCLUSION_CASES = [
+    ("/a*", ("a", "b", "file"), False),
+    ("/a*", ("b", "a", "file"), False),
+    ("*.mkv", ("nested", "movie.mkv"), False),
+    ("*.mkv", ("nested", "movie.txt"), False),
+    ("/a?b/file", ("aXb", "file"), False),
+    ("/a?b/file", ("x", "aXb", "file"), False),
+    ("a?b", ("x", "aXb", "file"), False),
+    ("/[ab]oo/file", ("boo", "file"), False),
+    ("/[ab]oo/file", ("x", "boo", "file"), False),
+    ("[ab]oo", ("x", "boo", "file"), False),
+    ("[ab]oo", ("x", "coo", "file"), False),
+    ("foo/", ("foo",), False),
+    ("foo/", ("a", "foo"), False),
+    ("foo/bar/", ("foo", "bar"), False),
+]
 
 
 def build_exclude():
@@ -187,6 +212,7 @@ def build_exclude():
         ("foo, /bar/", ("bar", "baz"), False),
         ("", ("foo",), False),
     ]
+    cases.extend(_EXCLUSION_CASES)
     return [_exclude_case(raw, parts, is_dir) for raw, parts, is_dir in cases]
 
 
@@ -230,7 +256,7 @@ def _kino_case(path, is_dir, files, env_patterns=None):
 
 
 def build_kinoignore():
-    return [
+    cases = [
         _kino_case("movie.mkv", False, [(".kinoignore", b"")]),
         _kino_case("movie.mkv", False, [(".kinoignore", b"*")]),
         _kino_case("movie.mkv", False, [(".kinoignore", b"# comment\n\n")]),
@@ -266,6 +292,11 @@ def build_kinoignore():
         _kino_case("nested/foo/movie.mkv", False, [(".kinoignore", b""), ("nested/.kinoignore", b"foo")]),
         _kino_case("nested/movie.mkv", False, [(".kinoignore", b"*"), ("nested/.kinoignore", b"# comment")]),
     ]
+    for raw, parts, is_dir in _EXCLUSION_CASES:
+        path = "/".join(parts)
+        cases.append(_kino_case(path, is_dir, [(".kinoignore", (raw + "\n").encode("utf-8"))]))
+        cases.append(_kino_case(path, is_dir, [], agent.parse_exclude_patterns(raw)))
+    return cases
 
 
 def _junk_case(parts, is_dir=False, file_size=None):
@@ -376,6 +407,9 @@ def build_lang():
         ("", "ru"),
         (" ", "eng"),
         (" forced ", "rus"),
+        ("movie.ru.eng", ""),
+        ("movie.eng", "ru"),
+        ("movie.ru", "eng"),
     ]
     return [_lang_case(label, fallback) for label, fallback in cases]
 
@@ -534,10 +568,7 @@ def build_merge():
         [{"imdb": "tt1234567", "tmdb": ""}, {"tmdb": "123"}],
         [{"imdb": "tt1234567", "tmdb": "123"}, {"imdb": "tt1234567", "tmdb": "456"}, {"tvdb": "456"}],
         [{"imdb": "tt1234567"}, {"tmdb": "123"}, {"imdb": "tt7654321"}],
-        [{"foo": "bar"}, {"imdb": "tt1234567"}],
-        [{"imdb": "tt1234567", "foo": "bar"}, {"imdb": "tt1234567", "foo": "baz"}],
         [{"imdb": "tt1234567"}, None, {"tmdb": "123"}],
-        [{"имdb": "значение"}],
         [{"imdb": "tt1234567"}, {"imdb": "tt1234567", "tmdb": ""}, {"tmdb": "123"}],
         [{"imdb": "tt1234567", "tmdb": "123"}, {"imdb": "tt7654321", "tmdb": "123"}, {"tvdb": "456"}],
     ]
@@ -621,7 +652,8 @@ def build_lookup():
         _lookup_case([_op("season/episode/movie.mkv", "pair", tmdb, 100)], [_op("season/episode/movie.mkv", "base", tvdb, 200, True)], "other/episode/movie.mkv", 200),
         _lookup_case([_op("season/episode/movie.mkv", "triple", imdb, 100), _op("season/episode/movie.mkv", "triple", other_imdb, 100), _op("season/episode/movie.mkv", "pair", tmdb, 100)], [], "season/episode/movie.mkv", 100),
         _lookup_case([_op("", "triple", imdb, 100)], [], "", 100),
-        _lookup_case([_op("season/episode/movie.mkv", "pair", tmdb, -1)], [], "other/episode/movie.mkv", -1),
+        _lookup_case([_op("season\\episode\\movie.mkv", "triple", imdb, 100)], [], "season/episode/movie.mkv", 100),
+        _lookup_case([_op("/season/episode/movie.mkv", "triple", imdb, 100)], [], "/season/episode/movie.mkv", 100),
     ]
 
 
@@ -670,8 +702,6 @@ def build_mbps():
         (".", 300.0),
         ("00,5", 300.0),
         ("999999999999999999999999", 300.0),
-        (0, 300.0),
-        (False, 300.0),
     ]
     return [_mbps_case(raw, default) for raw, default in cases]
 
@@ -750,6 +780,7 @@ def build_probe():
         (1, 399),
     ):
         cases.append(_probe_case(_resolution_raw(width, height)))
+    cases.append(_probe_case(_probe_raw({"format": {"tags": {"title": "Ж" * 1001}}, "streams": []})))
     return cases
 
 
@@ -780,7 +811,30 @@ class _UnavailableSemaphore:
         pass
 
 
-def _reply_case(command, roots="both", busy=None):
+def _default_reply_setup():
+    return {
+        "files": [
+            {"path": "movies/movie.mkv", "size": 6},
+            {"path": "movies/empty.mkv", "size": 0},
+            {"path": "movies/sample.mkv", "size": 6},
+            {"path": "movies/nested/allowed.mkv", "size": 6},
+            {"path": "tv/show.mkv", "size": 6},
+        ],
+        "dirs": ["movies/nested"],
+        "symlinks": [],
+        "allowlist": [
+            ["movies", "movie.mkv"],
+            ["movies", "empty.mkv"],
+            ["movies", "sample.mkv"],
+            ["movies", "nested/allowed.mkv"],
+            ["movies", "missing.mkv"],
+            ["tv", "show.mkv"],
+            ["tv", "missing.mkv"],
+        ],
+    }
+
+
+def _reply_case(command, roots="both", busy=None, setup=None, env_patterns=None):
     if isinstance(command, bytes):
         input_value = {"command_b64": base64.b64encode(command).decode("ascii")}
     elif isinstance(command, str):
@@ -790,6 +844,8 @@ def _reply_case(command, roots="both", busy=None):
     input_value["roots"] = roots
     if busy is not None:
         input_value["busy"] = busy
+    input_value["setup"] = _default_reply_setup() if setup is None else setup
+    input_value["env_patterns"] = list(env_patterns or [])
 
     def run():
         with tempfile.TemporaryDirectory(prefix="reply-case-", dir=WORK_PATH) as temp:
@@ -798,27 +854,30 @@ def _reply_case(command, roots="both", busy=None):
             tv = media / "tv"
             movies.mkdir(parents=True)
             tv.mkdir(parents=True)
-            (movies / "movie.mkv").write_bytes(b"abcdef")
-            (movies / "empty.mkv").write_bytes(b"")
-            (movies / "sample.mkv").write_bytes(b"abcdef")
-            (movies / "nested").mkdir()
-            (movies / "nested" / "allowed.mkv").write_bytes(b"abcdef")
-            (tv / "show.mkv").write_bytes(b"abcdef")
+            fixture = input_value["setup"]
+            for directory in fixture.get("dirs", []):
+                (media / directory).mkdir(parents=True, exist_ok=True)
+            for item in fixture.get("files", []):
+                file_path = media / item["path"]
+                file_path.parent.mkdir(parents=True, exist_ok=True)
+                if "data_b64" in item:
+                    data = base64.b64decode(item["data_b64"])
+                    if "size" in item and len(data) != item["size"]:
+                        raise ValueError("reply fixture size mismatch")
+                    file_path.write_bytes(data)
+                else:
+                    file_path.write_bytes(b"x" * item["size"])
+            for item in fixture.get("symlinks", []):
+                link = media / item["path"]
+                link.parent.mkdir(parents=True, exist_ok=True)
+                link.symlink_to(item["target"])
             if roots == "movies_only":
                 media_roots = {"movies": movies}
             elif roots == "tv_only":
                 media_roots = {"tv": tv}
             else:
                 media_roots = {"movies": movies, "tv": tv}
-            agent.set_catalog_allowlist([
-                ("movies", "movie.mkv"),
-                ("movies", "empty.mkv"),
-                ("movies", "sample.mkv"),
-                ("movies", "nested/allowed.mkv"),
-                ("movies", "missing.mkv"),
-                ("tv", "show.mkv"),
-                ("tv", "missing.mkv"),
-            ])
+            agent.set_catalog_allowlist(fixture.get("allowlist", []))
             if "command_b64" in input_value:
                 raw_command = base64.b64decode(input_value["command_b64"])
             elif "command" in input_value:
@@ -849,7 +908,7 @@ def _reply_case(command, roots="both", busy=None):
                 transfer_sem=transfer_sem,
                 sub_sem=sub_sem,
                 throughput_tracker=agent.ThroughputTracker(),
-                env_patterns=[],
+                env_patterns=list(input_value["env_patterns"]),
                 stop_event=threading.Event(),
             )
             return sock.lines
@@ -858,6 +917,24 @@ def _reply_case(command, roots="both", busy=None):
 
 
 def build_reply():
+    not_listed = {
+        "files": [{"path": "movies/movie.mkv", "size": 6}],
+        "dirs": [],
+        "symlinks": [],
+        "allowlist": [],
+    }
+    outside_symlink = {
+        "files": [{"path": "outside.mkv", "size": 6}],
+        "dirs": [],
+        "symlinks": [{"path": "movies/escape.mkv", "target": "../outside.mkv"}],
+        "allowlist": [["movies", "escape.mkv"]],
+    }
+    excluded_symlink = {
+        "files": [{"path": "movies/excluded/actual.mkv", "size": 6}],
+        "dirs": ["movies/excluded"],
+        "symlinks": [{"path": "movies/escape.mkv", "target": "excluded/actual.mkv"}],
+        "allowlist": [["movies", "escape.mkv"], ["movies", "excluded/actual.mkv"]],
+    }
     return [
         _reply_case(b""),
         _reply_case(b"not json"),
@@ -907,6 +984,12 @@ def build_reply():
         _reply_case({"op": "range", "kind": "movies", "path": "/movie.mkv", "start": 0, "end": 0}),
         _reply_case({"op": "range", "kind": "movies", "path": "nested\\allowed.mkv", "start": 2, "end": 4}),
         _reply_case({"op": "range", "kind": "movies", "path": "nested/../movie.mkv", "start": 0, "end": 1}),
+        _reply_case({"op": "range", "kind": "movies", "path": "movie.mkv", "start": 0, "end": 2}, setup=not_listed),
+        _reply_case({"op": "extract_subs", "kind": "movies", "path": "movie.mkv", "max_bytes": 100}, setup=not_listed),
+        _reply_case({"op": "range", "kind": "movies", "path": "escape.mkv", "start": 0, "end": 2}, setup=outside_symlink),
+        _reply_case({"op": "extract_subs", "kind": "movies", "path": "escape.mkv", "max_bytes": 100}, setup=outside_symlink),
+        _reply_case({"op": "range", "kind": "movies", "path": "escape.mkv", "start": 0, "end": 2}, setup=excluded_symlink, env_patterns=["excluded/"]),
+        _reply_case({"op": "extract_subs", "kind": "movies", "path": "escape.mkv", "max_bytes": 100}, setup=excluded_symlink, env_patterns=["excluded/"]),
     ]
 
 

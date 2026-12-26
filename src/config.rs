@@ -1,5 +1,7 @@
+use std::ffi::OsString;
 use std::fmt;
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use log::LevelFilter;
@@ -109,4 +111,757 @@ pub struct Config {
     pub landlock: String,
     pub allow_root: bool,
     pub child_memory_limit_mb: u64,
+    pub daily_limit_gb: f64,
+    pub monthly_limit_gb: f64,
+    pub active_hours: String,
+    pub tz: String,
+    pub access_log: bool,
+}
+
+impl Config {
+    pub fn from_lookup(
+        lookup: &dyn Fn(&str) -> Option<OsString>,
+    ) -> Result<(Config, Vec<String>), ConfigError> {
+        let mut parser = Parser::new(lookup);
+        let allow_insecure_http = parser.bool("ALLOW_INSECURE_HTTP", false)?;
+        let hub_value = parser
+            .string("HUB_URL")?
+            .unwrap_or_else(|| "https://kino.vas3k.cloud".to_owned());
+        let hub = parse_hub_url(&hub_value, allow_insecure_http)?;
+        let token = parser.token()?;
+        let pledged_mbps = parser.pledged_mbps()?;
+        let rate_limit_enabled = parser.bool("RATE_LIMIT_ENABLED", true)?;
+        let pool_size = parser.usize("POOL_SIZE", 8, 2, Some(24))?;
+        let max_active_transfers = parser.usize("MAX_ACTIVE_TRANSFERS", 8, 1, None)?;
+        let max_sub_extractions = parser.usize("MAX_SUB_EXTRACTIONS", 2, 1, None)?;
+        let transfer_semaphore_timeout =
+            parser.duration("TRANSFER_SEMAPHORE_TIMEOUT_SEC", 2.0, 0.1)?;
+        let heartbeat_interval = parser.duration("HEARTBEAT_INTERVAL_SEC", 60.0, 10.0)?;
+        let rescan_interval = parser.duration("RESCAN_INTERVAL_SEC", 86_400.0, 60.0)?;
+        let mtime_check_interval = parser.duration("MTIME_CHECK_INTERVAL_SEC", 3_600.0, 30.0)?;
+        let catalog_refresh_interval =
+            parser.duration("CATALOG_REFRESH_INTERVAL_SEC", 86_400.0, 300.0)?;
+        let paused_catalog_retry = parser.duration("PAUSED_CATALOG_RETRY_SEC", 600.0, 60.0)?;
+        let probe_cache_flush_every = parser.usize("PROBE_CACHE_FLUSH_EVERY", 25, 1, None)?;
+        let probe_fail_retry = parser.duration("PROBE_FAIL_RETRY_SEC", 600.0, 30.0)?;
+        let sub_fail_retry = parser.duration("SUB_FAIL_RETRY_SEC", 1_800.0, 60.0)?;
+        let pool_backoff_base = parser.duration("POOL_BACKOFF_BASE_SEC", 1.0, 0.1)?;
+        let pool_backoff_max = parser.duration("POOL_BACKOFF_MAX_SEC", 60.0, 1.0)?;
+        let auth_revoked_retry = parser.duration("AUTH_REVOKED_RETRY_SEC", 300.0, 5.0)?;
+        let movies_dir = parser.path_or("MOVIES_DIR", "/media/movies")?;
+        let tv_dir = parser.path_or("TV_DIR", "/media/tv")?;
+        let exclude_dirs = parser.string("EXCLUDE_DIRS")?.unwrap_or_default();
+        let plex_db = parser.optional_path("PLEX_DB")?;
+        let jellyfin_db = parser.optional_path("JELLYFIN_DB")?;
+        let probe_cache = parser.optional_path("PROBE_CACHE")?;
+        let allowlist_cache: Option<PathBuf> = match parser.optional_path("ALLOWLIST_CACHE")? {
+            Some(_) => {
+                parser
+                    .warnings
+                    .push("ALLOWLIST_CACHE is ignored".to_owned());
+                None
+            }
+            None => None,
+        };
+        let log_level = parser.log_level()?;
+        let state_dir_value = parser.optional_path("STATE_DIR")?;
+        let state_dir = match state_dir_value {
+            Some(path) => path,
+            None => match probe_cache.as_ref().and_then(|path| path.parent()) {
+                Some(parent) if parent.as_os_str().is_empty() => PathBuf::from("."),
+                Some(parent) => parent.to_path_buf(),
+                None => PathBuf::from("/state"),
+            },
+        };
+        let tmpdir = parser.path_or("TMPDIR", "/tmp")?;
+        let log_format = parser.enumerated("LOG_FORMAT", "text", &["text", "json"])?;
+        let ffmpeg_path = parser.path_or("FFMPEG_PATH", "/usr/local/bin/ffmpeg")?;
+        if !ffmpeg_path.is_absolute() {
+            return Err(config_error("FFMPEG_PATH", "must be an absolute path"));
+        }
+        let ffprobe_path = parser.path_or("FFPROBE_PATH", "/usr/local/bin/ffprobe")?;
+        if !ffprobe_path.is_absolute() {
+            return Err(config_error("FFPROBE_PATH", "must be an absolute path"));
+        }
+        let probe_timeout = parser.duration("PROBE_TIMEOUT_SEC", 20.0, 0.0)?;
+        let sub_min_read_mbytes_per_sec = parser.float("SUB_MIN_READ_MBYTES_PER_SEC", 30.0, 0.0)?;
+        let sub_timeout_max = parser.duration("SUB_TIMEOUT_MAX_SEC", 3_600.0, 0.0)?;
+        let scan_yield_to_streams = parser.bool("SCAN_YIELD_TO_STREAMS", true)?;
+        let root_missing_grace = parser.duration("ROOT_MISSING_GRACE_SEC", 21_600.0, 0.0)?;
+        let hub_ca_file = parser.optional_path("HUB_CA_FILE")?;
+        let landlock = parser.enumerated("LANDLOCK", "auto", &["auto", "off", "require"])?;
+        let allow_root = parser.bool("ALLOW_ROOT", false)?;
+        let child_memory_limit_mb = parser.u64("CHILD_MEMORY_LIMIT_MB", 512, 0, None)?;
+        let daily_limit_gb = parser.float("DAILY_LIMIT_GB", 0.0, 0.0)?;
+        let monthly_limit_gb = parser.float("MONTHLY_LIMIT_GB", 0.0, 0.0)?;
+        let active_hours = parser.string("ACTIVE_HOURS")?.unwrap_or_default();
+        let active_hours = active_hours.trim().to_owned();
+        if !valid_active_hours(&active_hours) {
+            return Err(config_error("ACTIVE_HOURS", "invalid active hours"));
+        }
+        let tz = parser.string("TZ")?.unwrap_or_else(|| "UTC".to_owned());
+        let tz = tz.trim().to_owned();
+        if !valid_tz(&tz) {
+            return Err(config_error("TZ", "invalid IANA time zone"));
+        }
+        let access_log = parser.bool("ACCESS_LOG", true)?;
+        let config = Config {
+            hub,
+            token,
+            allow_insecure_http,
+            pledged_mbps,
+            rate_limit_enabled,
+            pool_size,
+            max_active_transfers,
+            max_sub_extractions,
+            transfer_semaphore_timeout,
+            heartbeat_interval,
+            rescan_interval,
+            mtime_check_interval,
+            catalog_refresh_interval,
+            paused_catalog_retry,
+            probe_cache_flush_every,
+            probe_fail_retry,
+            sub_fail_retry,
+            pool_backoff_base,
+            pool_backoff_max,
+            auth_revoked_retry,
+            movies_dir,
+            tv_dir,
+            exclude_dirs,
+            plex_db,
+            jellyfin_db,
+            probe_cache,
+            allowlist_cache,
+            log_level,
+            state_dir,
+            tmpdir,
+            log_format,
+            ffmpeg_path,
+            ffprobe_path,
+            probe_timeout,
+            sub_min_read_mbytes_per_sec,
+            sub_timeout_max,
+            scan_yield_to_streams,
+            root_missing_grace,
+            hub_ca_file,
+            landlock,
+            allow_root,
+            child_memory_limit_mb,
+            daily_limit_gb,
+            monthly_limit_gb,
+            active_hours,
+            tz,
+            access_log,
+        };
+        Ok((config, parser.warnings))
+    }
+
+    pub fn from_env() -> Result<(Config, Vec<String>), ConfigError> {
+        Self::from_lookup(&|name| std::env::var_os(name))
+    }
+
+    pub fn render(&self) -> String {
+        let mut lines = Vec::new();
+        lines.push(format!("HUB_URL={}", self.hub.base));
+        lines.push(format!(
+            "ALLOW_INSECURE_HTTP={}",
+            render_bool(self.allow_insecure_http)
+        ));
+        lines.push("DONOR_TOKEN=[redacted]".to_owned());
+        lines.push(format!("PLEDGED_MBPS={}", self.pledged_mbps));
+        lines.push(format!(
+            "RATE_LIMIT_ENABLED={}",
+            render_bool(self.rate_limit_enabled)
+        ));
+        lines.push(format!("POOL_SIZE={}", self.pool_size));
+        lines.push(format!(
+            "MAX_ACTIVE_TRANSFERS={}",
+            self.max_active_transfers
+        ));
+        lines.push(format!("MAX_SUB_EXTRACTIONS={}", self.max_sub_extractions));
+        lines.push(format!(
+            "TRANSFER_SEMAPHORE_TIMEOUT_SEC={}",
+            render_duration(self.transfer_semaphore_timeout)
+        ));
+        lines.push(format!(
+            "HEARTBEAT_INTERVAL_SEC={}",
+            render_duration(self.heartbeat_interval)
+        ));
+        lines.push(format!(
+            "RESCAN_INTERVAL_SEC={}",
+            render_duration(self.rescan_interval)
+        ));
+        lines.push(format!(
+            "MTIME_CHECK_INTERVAL_SEC={}",
+            render_duration(self.mtime_check_interval)
+        ));
+        lines.push(format!(
+            "CATALOG_REFRESH_INTERVAL_SEC={}",
+            render_duration(self.catalog_refresh_interval)
+        ));
+        lines.push(format!(
+            "PAUSED_CATALOG_RETRY_SEC={}",
+            render_duration(self.paused_catalog_retry)
+        ));
+        lines.push(format!(
+            "PROBE_CACHE_FLUSH_EVERY={}",
+            self.probe_cache_flush_every
+        ));
+        lines.push(format!(
+            "PROBE_FAIL_RETRY_SEC={}",
+            render_duration(self.probe_fail_retry)
+        ));
+        lines.push(format!(
+            "SUB_FAIL_RETRY_SEC={}",
+            render_duration(self.sub_fail_retry)
+        ));
+        lines.push(format!(
+            "POOL_BACKOFF_BASE_SEC={}",
+            render_duration(self.pool_backoff_base)
+        ));
+        lines.push(format!(
+            "POOL_BACKOFF_MAX_SEC={}",
+            render_duration(self.pool_backoff_max)
+        ));
+        lines.push(format!(
+            "AUTH_REVOKED_RETRY_SEC={}",
+            render_duration(self.auth_revoked_retry)
+        ));
+        lines.push(format!("MOVIES_DIR={}", render_path(&self.movies_dir)));
+        lines.push(format!("TV_DIR={}", render_path(&self.tv_dir)));
+        lines.push(format!("EXCLUDE_DIRS={}", self.exclude_dirs));
+        lines.push(format!("PLEX_DB={}", render_optional_path(&self.plex_db)));
+        lines.push(format!(
+            "JELLYFIN_DB={}",
+            render_optional_path(&self.jellyfin_db)
+        ));
+        lines.push(format!(
+            "PROBE_CACHE={}",
+            render_optional_path(&self.probe_cache)
+        ));
+        lines.push(format!(
+            "ALLOWLIST_CACHE={}",
+            render_optional_path(&self.allowlist_cache)
+        ));
+        lines.push(format!("LOG_LEVEL={}", self.log_level.as_str()));
+        lines.push(format!("STATE_DIR={}", render_path(&self.state_dir)));
+        lines.push(format!("TMPDIR={}", render_path(&self.tmpdir)));
+        lines.push(format!("LOG_FORMAT={}", self.log_format));
+        lines.push(format!("FFMPEG_PATH={}", render_path(&self.ffmpeg_path)));
+        lines.push(format!("FFPROBE_PATH={}", render_path(&self.ffprobe_path)));
+        lines.push(format!(
+            "PROBE_TIMEOUT_SEC={}",
+            render_duration(self.probe_timeout)
+        ));
+        lines.push(format!(
+            "SUB_MIN_READ_MBYTES_PER_SEC={}",
+            self.sub_min_read_mbytes_per_sec
+        ));
+        lines.push(format!(
+            "SUB_TIMEOUT_MAX_SEC={}",
+            render_duration(self.sub_timeout_max)
+        ));
+        lines.push(format!(
+            "SCAN_YIELD_TO_STREAMS={}",
+            render_bool(self.scan_yield_to_streams)
+        ));
+        lines.push(format!(
+            "ROOT_MISSING_GRACE_SEC={}",
+            render_duration(self.root_missing_grace)
+        ));
+        lines.push(format!(
+            "HUB_CA_FILE={}",
+            render_optional_path(&self.hub_ca_file)
+        ));
+        lines.push(format!("LANDLOCK={}", self.landlock));
+        lines.push(format!("ALLOW_ROOT={}", render_bool(self.allow_root)));
+        lines.push(format!(
+            "CHILD_MEMORY_LIMIT_MB={}",
+            self.child_memory_limit_mb
+        ));
+        lines.push(format!("DAILY_LIMIT_GB={}", self.daily_limit_gb));
+        lines.push(format!("MONTHLY_LIMIT_GB={}", self.monthly_limit_gb));
+        lines.push(format!("ACTIVE_HOURS={}", self.active_hours));
+        lines.push(format!("TZ={}", self.tz));
+        lines.push(format!("ACCESS_LOG={}", render_bool(self.access_log)));
+        lines.join("\n")
+    }
+}
+
+struct Parser<'a> {
+    lookup: &'a dyn Fn(&str) -> Option<OsString>,
+    warnings: Vec<String>,
+}
+
+impl<'a> Parser<'a> {
+    fn new(lookup: &'a dyn Fn(&str) -> Option<OsString>) -> Self {
+        Self {
+            lookup,
+            warnings: Vec::new(),
+        }
+    }
+
+    fn string(&self, name: &str) -> Result<Option<String>, ConfigError> {
+        match (self.lookup)(name) {
+            None => Ok(None),
+            Some(value) => value
+                .into_string()
+                .map(Some)
+                .map_err(|_| config_error(name, "value must be valid UTF-8")),
+        }
+    }
+
+    fn path(&self, name: &str) -> Result<Option<PathBuf>, ConfigError> {
+        Ok(self.string(name)?.map(PathBuf::from))
+    }
+
+    fn optional_path(&self, name: &str) -> Result<Option<PathBuf>, ConfigError> {
+        let value = self.string(name)?;
+        Ok(value.and_then(|value| {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(trimmed))
+            }
+        }))
+    }
+
+    fn path_or(&self, name: &str, default: &str) -> Result<PathBuf, ConfigError> {
+        match self.path(name)? {
+            Some(path) => Ok(path),
+            None => Ok(PathBuf::from(default)),
+        }
+    }
+
+    fn bool(&self, name: &str, default: bool) -> Result<bool, ConfigError> {
+        let raw = self.string(name)?;
+        let Some(raw) = raw else {
+            return Ok(default);
+        };
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => Ok(true),
+            "0" | "false" | "no" | "off" => Ok(false),
+            _ => Err(config_error(name, "expected a boolean")),
+        }
+    }
+
+    fn integer(
+        &mut self,
+        name: &str,
+        default: i128,
+        minimum: i128,
+        maximum: Option<i128>,
+    ) -> Result<i128, ConfigError> {
+        let raw = self.string(name)?;
+        let Some(raw) = raw else {
+            return Ok(default);
+        };
+        let trimmed = raw.trim();
+        let mut value = trimmed
+            .parse::<i128>()
+            .map_err(|_| config_error(name, "expected an integer"))?;
+        if value < minimum {
+            value = minimum;
+            self.warnings.push(format!("{name} clamped to {value}"));
+        }
+        if let Some(maximum) = maximum {
+            if value > maximum {
+                value = maximum;
+                self.warnings.push(format!("{name} clamped to {value}"));
+            }
+        }
+        Ok(value)
+    }
+
+    fn usize(
+        &mut self,
+        name: &str,
+        default: usize,
+        minimum: usize,
+        maximum: Option<usize>,
+    ) -> Result<usize, ConfigError> {
+        let maximum = match maximum {
+            Some(maximum) => maximum,
+            None => usize::MAX,
+        };
+        let value = self.integer(
+            name,
+            default as i128,
+            minimum as i128,
+            Some(maximum as i128),
+        )?;
+        usize::try_from(value).map_err(|_| config_error(name, "value is out of range"))
+    }
+
+    fn u64(
+        &mut self,
+        name: &str,
+        default: u64,
+        minimum: u64,
+        maximum: Option<u64>,
+    ) -> Result<u64, ConfigError> {
+        let maximum = match maximum {
+            Some(maximum) => maximum,
+            None => u64::MAX,
+        };
+        let value = self.integer(
+            name,
+            default as i128,
+            minimum as i128,
+            Some(maximum as i128),
+        )?;
+        u64::try_from(value).map_err(|_| config_error(name, "value is out of range"))
+    }
+
+    fn float(&mut self, name: &str, default: f64, minimum: f64) -> Result<f64, ConfigError> {
+        let raw = self.string(name)?;
+        let Some(raw) = raw else {
+            return Ok(default);
+        };
+        let trimmed = raw.trim();
+        let parsed = trimmed
+            .parse::<f64>()
+            .map_err(|_| config_error(name, "expected a number"))?;
+        if !parsed.is_finite() {
+            return Err(config_error(name, "number must be finite"));
+        }
+        let mut value = parsed;
+        if value < minimum {
+            value = minimum;
+            self.warnings.push(format!("{name} clamped to {value}"));
+        }
+        Ok(value)
+    }
+
+    fn duration(
+        &mut self,
+        name: &str,
+        default_seconds: f64,
+        minimum_seconds: f64,
+    ) -> Result<Duration, ConfigError> {
+        let seconds = self.float(name, default_seconds, minimum_seconds)?;
+        Duration::try_from_secs_f64(seconds)
+            .map_err(|_| config_error(name, "duration is out of range"))
+    }
+
+    fn enumerated(
+        &self,
+        name: &str,
+        default: &str,
+        allowed: &[&str],
+    ) -> Result<String, ConfigError> {
+        let raw = self.string(name)?;
+        let value = match raw {
+            None => default.to_owned(),
+            Some(raw) => raw.trim().to_ascii_lowercase(),
+        };
+        if allowed.contains(&value.as_str()) {
+            Ok(value)
+        } else {
+            Err(config_error(name, "invalid value"))
+        }
+    }
+
+    fn log_level(&self) -> Result<LevelFilter, ConfigError> {
+        let raw = self.string("LOG_LEVEL")?;
+        let value = match raw {
+            None => LevelFilter::Info,
+            Some(raw) => match raw.trim().to_ascii_uppercase().as_str() {
+                "OFF" => LevelFilter::Off,
+                "ERROR" => LevelFilter::Error,
+                "WARN" | "WARNING" => LevelFilter::Warn,
+                "INFO" => LevelFilter::Info,
+                "DEBUG" => LevelFilter::Debug,
+                "TRACE" => LevelFilter::Trace,
+                _ => return Err(config_error("LOG_LEVEL", "unknown log level")),
+            },
+        };
+        Ok(value)
+    }
+
+    fn token(&mut self) -> Result<Secret, ConfigError> {
+        let file = self.path("DONOR_TOKEN_FILE")?;
+        let token = match file {
+            Some(path) if !path.as_os_str().is_empty() => {
+                let contents = fs::read_to_string(&path)
+                    .map_err(|_| config_error("DONOR_TOKEN_FILE", "could not be read"))?;
+                #[cfg(unix)]
+                if let Ok(metadata) = fs::metadata(&path) {
+                    use std::os::unix::fs::PermissionsExt;
+                    if metadata.permissions().mode() & 0o044 != 0 {
+                        self.warnings
+                            .push("DONOR_TOKEN_FILE is readable by group or others".to_owned());
+                    }
+                }
+                contents.trim().to_owned()
+            }
+            _ => {
+                let direct = self.string("DONOR_TOKEN")?.unwrap_or_default();
+                direct.trim().to_owned()
+            }
+        };
+        if token.is_empty() {
+            return Err(config_error("DONOR_TOKEN", "must be non-empty"));
+        }
+        if !token.bytes().all(valid_token_byte) {
+            return Err(config_error(
+                "DONOR_TOKEN",
+                "contains disallowed characters",
+            ));
+        }
+        Ok(Secret::from(token))
+    }
+
+    fn pledged_mbps(&self) -> Result<f64, ConfigError> {
+        for name in ["PLEDGED_MBPS", "RATE_LIMIT_MBPS", "MAX_MBPS"] {
+            if let Some(raw) = (self.lookup)(name) {
+                let empty = match raw.to_str() {
+                    Some(value) => value.is_empty(),
+                    None => false,
+                };
+                if empty {
+                    continue;
+                }
+                let raw = raw
+                    .into_string()
+                    .map_err(|_| config_error(name, "value must be valid UTF-8"))?;
+                return Ok(parse_pledged_mbps(Some(raw.as_str()), 300.0));
+            }
+        }
+        Ok(300.0)
+    }
+}
+
+fn config_error(variable: &str, message: &str) -> ConfigError {
+    ConfigError {
+        variable: variable.to_owned(),
+        message: message.to_owned(),
+    }
+}
+
+fn valid_token_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-')
+}
+
+pub fn parse_pledged_mbps(raw: Option<&str>, default: f64) -> f64 {
+    let Some(raw) = raw else {
+        return default;
+    };
+    let mut chars = raw.trim_start().chars().peekable();
+    let mut number = String::new();
+    while chars.peek().is_some_and(|ch| ch.is_ascii_digit()) {
+        if let Some(ch) = chars.next() {
+            number.push(ch);
+        }
+    }
+    if number.is_empty() {
+        return default;
+    }
+    if chars.peek().is_some_and(|ch| *ch == '.' || *ch == ',') {
+        let _ = chars.next();
+        if chars.peek().is_some_and(|ch| ch.is_ascii_digit()) {
+            number.push('.');
+            while chars.peek().is_some_and(|ch| ch.is_ascii_digit()) {
+                if let Some(ch) = chars.next() {
+                    number.push(ch);
+                }
+            }
+        }
+    }
+    match number.parse::<f64>() {
+        Ok(value) if value >= 0.0 => value,
+        _ => default,
+    }
+}
+
+fn parse_hub_url(raw: &str, allow_http: bool) -> Result<HubUrl, ConfigError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+    {
+        return Err(hub_error("invalid hub URL"));
+    }
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return Err(hub_error("must be an absolute URL"));
+    };
+    let https = match scheme.to_ascii_lowercase().as_str() {
+        "https" => true,
+        "http" if allow_http => false,
+        _ => {
+            return Err(hub_error("must use HTTPS or explicitly allowed HTTP"));
+        }
+    };
+    let (authority, path) = match rest.split_once('/') {
+        Some((authority, path)) => (authority, Some(path)),
+        None => (rest, None),
+    };
+    if authority.is_empty() || authority.contains('@') {
+        return Err(hub_error("invalid authority or userinfo"));
+    }
+    let (host, port_text, bracketed) = if let Some(inner) = authority.strip_prefix('[') {
+        let Some((host, after)) = inner.split_once(']') else {
+            return Err(hub_error("invalid bracketed host"));
+        };
+        if host.is_empty() || !host.contains(':') || after.contains(']') {
+            return Err(hub_error("invalid bracketed host"));
+        }
+        let port_text = if after.is_empty() {
+            None
+        } else {
+            Some(
+                after
+                    .strip_prefix(':')
+                    .ok_or_else(|| hub_error("invalid port"))?,
+            )
+        };
+        (host, port_text, true)
+    } else {
+        if authority.contains('[') || authority.contains(']') {
+            return Err(hub_error("invalid hostname"));
+        }
+        let (host, port_text) = match authority.rsplit_once(':') {
+            Some((host, port)) => {
+                if host.contains(':') {
+                    return Err(hub_error("IPv6 hosts must be bracketed"));
+                }
+                (host, Some(port))
+            }
+            None => (authority, None),
+        };
+        (host, port_text, false)
+    };
+    if host.is_empty()
+        || host.chars().any(|ch| {
+            ch.is_control()
+                || ch.is_whitespace()
+                || matches!(ch, '@' | '/' | '?' | '#' | '[' | ']' | '\\')
+        })
+    {
+        return Err(hub_error("missing or invalid hostname"));
+    }
+    let explicit_port = port_text.is_some();
+    let port = match port_text {
+        Some(value) => {
+            if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(hub_error("invalid port"));
+            }
+            let port = value
+                .parse::<u16>()
+                .map_err(|_| hub_error("invalid port"))?;
+            if port == 0 {
+                return Err(hub_error("invalid port"));
+            }
+            port
+        }
+        None => {
+            if https {
+                443
+            } else {
+                80
+            }
+        }
+    };
+    let host = host.to_lowercase();
+    let url_host = if bracketed {
+        format!("[{host}]")
+    } else {
+        host.clone()
+    };
+    let mut base = format!("{}://{}", if https { "https" } else { "http" }, url_host);
+    if explicit_port {
+        base.push_str(&format!(":{port}"));
+    }
+    if let Some(path) = path {
+        if !path.is_empty() {
+            base.push('/');
+            base.push_str(path);
+        }
+    }
+    let base = base.trim_end_matches('/').to_owned();
+    Ok(HubUrl {
+        https,
+        host,
+        port,
+        base,
+    })
+}
+
+fn hub_error(message: &str) -> ConfigError {
+    config_error("HUB_URL", message)
+}
+
+fn valid_tz(value: &str) -> bool {
+    if value.is_empty()
+        || value.starts_with('/')
+        || value.ends_with('/')
+        || value.contains("..")
+        || value.contains("//")
+    {
+        return false;
+    }
+    value
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '+' | '/' | '.'))
+}
+
+fn valid_active_hours(value: &str) -> bool {
+    if value.is_empty() {
+        return true;
+    }
+    value.split(',').all(|entry| {
+        let entry = entry.trim();
+        let Some((start, end)) = entry.split_once('-') else {
+            return false;
+        };
+        if end.contains('-') {
+            return false;
+        }
+        valid_clock(start.trim()) && valid_clock(end.trim())
+    })
+}
+
+fn valid_clock(value: &str) -> bool {
+    let mut parts = value.split(':');
+    let (Some(hour), Some(minute), None) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    if hour.len() != 2
+        || minute.len() != 2
+        || !hour.bytes().all(|byte| byte.is_ascii_digit())
+        || !minute.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return false;
+    }
+    let Ok(hour) = hour.parse::<u32>() else {
+        return false;
+    };
+    let Ok(minute) = minute.parse::<u32>() else {
+        return false;
+    };
+    hour < 24 && minute < 60
+}
+
+fn render_bool(value: bool) -> &'static str {
+    if value { "true" } else { "false" }
+}
+
+fn render_duration(value: Duration) -> String {
+    value.as_secs_f64().to_string()
+}
+
+fn render_path(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+fn render_optional_path(path: &Option<PathBuf>) -> String {
+    match path {
+        Some(path) => render_path(path),
+        None => String::new(),
+    }
 }
