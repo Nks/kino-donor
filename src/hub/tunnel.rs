@@ -89,6 +89,17 @@ pub fn load_ca_certificates(
     Ok(certificates)
 }
 
+#[derive(Debug)]
+pub struct RefusedCommand;
+
+impl fmt::Display for RefusedCommand {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("command line too long")
+    }
+}
+
+impl std::error::Error for RefusedCommand {}
+
 #[derive(Clone, Copy)]
 enum StreamRule {
     Until(Instant),
@@ -122,8 +133,14 @@ impl DeadlineStream {
 
 impl Read for DeadlineStream {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        self.before_io()?;
-        self.socket.read(buffer)
+        loop {
+            self.before_io()?;
+            match (self.socket.read(buffer), self.rule) {
+                (Err(error), StreamRule::Until(_)) if error.kind() == io::ErrorKind::WouldBlock => {
+                }
+                (result, _) => return result,
+            }
+        }
     }
 }
 
@@ -198,6 +215,11 @@ impl Tunnel {
         }
     }
 
+    #[doc(hidden)]
+    pub fn write_timeout(&self) -> io::Result<Option<Duration>> {
+        self.raw.write_timeout()
+    }
+
     pub fn read_command(&mut self, timeout: Duration) -> io::Result<Vec<u8>> {
         let Some(deadline) = Instant::now().checked_add(timeout) else {
             return Err(io::Error::new(
@@ -241,10 +263,7 @@ impl Tunnel {
                     if carriage_return {
                         if line.len() == MAX_COMMAND_BYTES {
                             self.reject_command()?;
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "command line too long",
-                            ));
+                            return Err(io::Error::other(RefusedCommand));
                         }
                         line.push(b'\r');
                     }
@@ -269,10 +288,7 @@ impl Tunnel {
                 carriage_return = false;
                 if line.len() == MAX_COMMAND_BYTES {
                     self.reject_command()?;
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "command line too long",
-                    ));
+                    return Err(io::Error::other(RefusedCommand));
                 }
                 line.push(b'\r');
             }
@@ -282,10 +298,7 @@ impl Tunnel {
             }
             if line.len() == MAX_COMMAND_BYTES {
                 self.reject_command()?;
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "command line too long",
-                ));
+                return Err(io::Error::other(RefusedCommand));
             }
             line.push(byte);
         }

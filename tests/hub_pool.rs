@@ -14,14 +14,15 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use common::{
-    MODE_AUTH, MODE_CLOSE, MODE_COMMAND, MODE_DROP, MODE_HOLD, MODE_STALL, make_cert,
-    make_config, MockHub,
+    MODE_AUTH, MODE_CLOSE, MODE_COMMAND, MODE_DROP, MODE_EMPTY_LINE, MODE_HOLD, MODE_STALL,
+    MockHub, make_cert, make_config,
 };
 use kino_donor::config::Config;
 use kino_donor::hub::pool::{
-    BoolCallback, PoolHandle, PoolPhase, PoolState, Supervisor, SupervisorCtx, TunnelHandler,
+    BoolCallback, IdleCommand, PoolHandle, PoolPhase, PoolState, Supervisor, SupervisorCtx,
+    TunnelHandler, classify_idle_read,
 };
-use kino_donor::hub::tunnel::TlsSetup;
+use kino_donor::hub::tunnel::{RefusedCommand, TlsSetup};
 use kino_donor::shutdown::Stop;
 
 #[test]
@@ -137,7 +138,7 @@ fn pool_state_auth_pause_requires_a_successful_probe() {
         Duration::from_secs(1),
         Duration::from_millis(500),
     );
-    state.auth_rejected(started, 401);
+    state.auth_rejected_with_jitter(started, 401, 0.0);
     assert_eq!(state.phase(started), PoolPhase::AuthPaused);
     assert_eq!(state.last_auth_code(), Some(401));
     assert_eq!(state.wanted(started), 0);
@@ -226,6 +227,205 @@ fn pool_state_loss_waits_once_then_refills_with_recovery_gaps() {
     assert_eq!(state.connecting(), 7);
 }
 
+fn full_pool(pool_size: usize, backoff_max: Duration, now: Instant) -> PoolState {
+    let mut state = PoolState::new(
+        pool_size,
+        Duration::from_secs(1),
+        backoff_max,
+        Duration::from_secs(300),
+    );
+    for _ in 0..pool_size {
+        let attempt = state.try_start_connect(now).unwrap();
+        assert!(state.connect_succeeded(now, attempt));
+    }
+    state
+}
+
+const USED_GAP: Duration = Duration::from_millis(30);
+const SPREAD_GAP: Duration = Duration::from_millis(100);
+
+#[test]
+fn pool_state_loss_holds_back_only_the_lost_tunnels() {
+    let started = Instant::now();
+    let mut state = full_pool(8, Duration::from_secs(60), started);
+    let lost_at = started + Duration::from_secs(5);
+    state.idle_lost(lost_at, 1.0);
+    state.idle_lost(lost_at, 1.0);
+    assert_eq!(state.wanted(lost_at), 0);
+    for _ in 0..3 {
+        state.command_received(lost_at);
+    }
+    assert_eq!(state.wanted(lost_at), 3);
+    assert_eq!(state.connect_gap(0.0), USED_GAP);
+    for _ in 0..3 {
+        let attempt = state.try_start_connect(lost_at).unwrap();
+        assert!(state.connect_succeeded(lost_at, attempt));
+    }
+    assert_eq!(state.idle(), 6);
+    assert_eq!(state.wanted(lost_at), 0);
+    let due = lost_at + Duration::from_secs(3);
+    assert_eq!(state.next_wake(lost_at), Some(due));
+
+    let replacement = state.try_start_connect(due).unwrap();
+    assert!(state.try_start_connect(due).is_none());
+    state.command_received(due);
+    assert_eq!(state.wanted(due), 1);
+    let used = state.try_start_connect(due).unwrap();
+    assert!(state.connect_succeeded(due, used));
+    assert_eq!(state.wanted(due), 0);
+
+    assert!(state.connect_succeeded(due, replacement));
+    assert_eq!(state.wanted(due), 1);
+    assert_eq!(state.connect_gap(0.0), SPREAD_GAP);
+    state.command_received(due);
+    assert_eq!(state.wanted(due), 2);
+    assert_eq!(state.connect_gap(0.0), USED_GAP);
+}
+
+fn lose_and_recover(state: &mut PoolState, now: Instant) -> (Duration, Instant) {
+    state.idle_lost(now, 1.0);
+    let due = state.next_wake(now).unwrap();
+    let attempt = state.try_start_connect(due).unwrap();
+    assert!(state.connect_succeeded(due, attempt));
+    (due - now, due)
+}
+
+#[test]
+fn pool_state_losses_in_a_row_double_the_wait_and_warn_once() {
+    let mut state = full_pool(1, Duration::from_secs(60), Instant::now());
+    let mut now = Instant::now();
+    let mut warnings = Vec::new();
+    for expected in [3, 6, 12, 24, 48, 60, 60] {
+        let (wait, recovered) = lose_and_recover(&mut state, now);
+        assert_eq!(wait, Duration::from_secs(expected));
+        warnings.extend(state.take_loss_warning());
+        now = recovered + Duration::from_secs(119);
+    }
+    assert_eq!(warnings, vec![Duration::from_secs(6)]);
+    assert_eq!(state.failures(), 0);
+
+    now += Duration::from_secs(1);
+    for _ in 0..4 {
+        let (wait, recovered) = lose_and_recover(&mut state, now);
+        assert_eq!(wait, Duration::from_secs(3));
+        assert_eq!(state.take_loss_warning(), None);
+        now = recovered + Duration::from_secs(240);
+    }
+}
+
+#[test]
+fn pool_state_loss_after_recovered_failures_doubles_the_wait() {
+    let started = Instant::now();
+    let mut state = full_pool(1, Duration::from_secs(60), started);
+    let lost_at = started + Duration::from_secs(300);
+    state.idle_lost(lost_at, 0.0);
+    let attempt = state.try_start_connect(lost_at).unwrap();
+    let retry = lost_at + state.connect_failed(lost_at, attempt, 1.0);
+    let probe = state.try_start_connect(retry).unwrap();
+    assert!(state.connect_succeeded(retry, probe));
+    let ended = retry + Duration::from_secs(5);
+    assert!(state.idle_lost(ended, 1.0));
+    assert_eq!(state.next_wake(ended), Some(ended + Duration::from_secs(6)));
+}
+
+#[test]
+fn pool_state_cancelled_loss_connect_keeps_the_loss_open() {
+    let started = Instant::now();
+    let mut state = full_pool(8, Duration::from_secs(60), started);
+    let lost_at = started + Duration::from_secs(5);
+    for _ in 0..8 {
+        state.idle_lost(lost_at, 0.0);
+    }
+    let cancelled = state.try_start_connect(lost_at).unwrap();
+    state.connect_cancelled(lost_at, cancelled);
+    let resumed = lost_at + Duration::from_secs(60);
+    assert_eq!(state.wanted(resumed), 1);
+    let attempt = state.try_start_connect(resumed).unwrap();
+    assert_eq!(state.wanted(resumed), 0);
+    assert!(state.connect_succeeded(resumed, attempt));
+    assert_eq!(state.wanted(resumed), 7);
+    assert_eq!(state.connect_gap(0.0), SPREAD_GAP);
+}
+
+#[test]
+fn pool_state_recovery_of_a_full_pool_leaves_no_spread_behind() {
+    let started = Instant::now();
+    let mut state = full_pool(4, Duration::from_secs(60), started);
+    state.auth_rejected_with_jitter(started, 401, 0.0);
+    let resumed = started + Duration::from_secs(300);
+    let probe = state.try_start_connect(resumed).unwrap();
+    assert!(state.connect_succeeded(resumed, probe));
+    state.command_received(resumed);
+    assert_eq!(state.phase(resumed), PoolPhase::Healthy);
+    assert_eq!(state.wanted(resumed), 0);
+    let later = resumed + Duration::from_secs(3600);
+    for used in 1..=3 {
+        state.command_received(later);
+        assert_eq!(state.wanted(later), used);
+        assert_eq!(state.connect_gap(0.0), USED_GAP);
+    }
+}
+
+#[test]
+fn pool_state_refill_after_failures_is_spread() {
+    let started = Instant::now();
+    let mut state = PoolState::new(
+        8,
+        Duration::from_secs(1),
+        Duration::from_secs(60),
+        Duration::from_secs(300),
+    );
+    let attempt = state.try_start_connect(started).unwrap();
+    let retry = started + state.connect_failed(started, attempt, 1.0);
+    let probe = state.try_start_connect(retry).unwrap();
+    assert!(state.connect_succeeded(retry, probe));
+    state.command_received(retry);
+    assert_eq!(state.wanted(retry), 8);
+    assert_eq!(state.connect_gap(0.0), USED_GAP);
+    let _ = state.try_start_connect(retry).unwrap();
+    for left in (1..=7).rev() {
+        assert_eq!(state.wanted(retry), left);
+        assert_eq!(state.connect_gap(0.0), SPREAD_GAP);
+        let _ = state.try_start_connect(retry).unwrap();
+    }
+    assert_eq!(state.wanted(retry), 0);
+}
+
+#[test]
+fn only_a_read_of_full_length_is_our_own_timeout() {
+    let limit = Duration::from_secs(260);
+    let keepalive = || std::io::Error::from_raw_os_error(libc::ETIMEDOUT);
+    assert_eq!(keepalive().kind(), std::io::ErrorKind::TimedOut);
+    let classify = |error, lasted| classify_idle_read(Err(error), lasted, limit);
+    assert_eq!(
+        classify(keepalive(), Duration::from_secs(60)),
+        IdleCommand::Lost
+    );
+    assert_eq!(
+        classify(std::io::ErrorKind::WouldBlock.into(), limit),
+        IdleCommand::Timeout
+    );
+    assert_eq!(
+        classify(std::io::ErrorKind::TimedOut.into(), limit),
+        IdleCommand::Timeout
+    );
+    for kind in [
+        std::io::ErrorKind::InvalidData,
+        std::io::ErrorKind::ConnectionReset,
+        std::io::ErrorKind::UnexpectedEof,
+    ] {
+        assert_eq!(classify(kind.into(), limit), IdleCommand::Lost);
+    }
+    assert_eq!(
+        classify(std::io::Error::other(RefusedCommand), Duration::ZERO),
+        IdleCommand::Refused
+    );
+    assert_eq!(
+        classify_idle_read(Ok(Vec::new()), Duration::ZERO, limit),
+        IdleCommand::Refused
+    );
+}
+
 #[test]
 fn pool_state_auth_pause_includes_random_jitter() {
     let started = Instant::now();
@@ -269,7 +469,26 @@ impl Drop for RunningPool {
     }
 }
 
+const LONG_IDLE: Duration = Duration::from_secs(60);
+const SHORT_LIFETIME: Duration = Duration::from_millis(300);
+
 fn start_pool(config: Config, blocked: BoolCallback, handler: TunnelHandler) -> RunningPool {
+    start_pool_with_times(
+        config,
+        blocked,
+        handler,
+        Duration::from_secs(260),
+        Duration::from_secs(5),
+    )
+}
+
+fn start_pool_with_times(
+    config: Config,
+    blocked: BoolCallback,
+    handler: TunnelHandler,
+    idle_timeout: Duration,
+    short_lifetime: Duration,
+) -> RunningPool {
     let tls = TlsSetup::new(&config).unwrap();
     let stop = Stop::new();
     let ctx = SupervisorCtx::new(
@@ -280,7 +499,7 @@ fn start_pool(config: Config, blocked: BoolCallback, handler: TunnelHandler) -> 
         blocked,
         handler,
     );
-    let handle = Supervisor::run(ctx);
+    let handle = Supervisor::run_with_times(ctx, idle_timeout, short_lifetime);
     RunningPool { handle, stop }
 }
 
@@ -301,6 +520,190 @@ fn wait_until(mut predicate: impl FnMut() -> bool, timeout: Duration) -> bool {
         std::thread::sleep(Duration::from_millis(10));
     }
     predicate()
+}
+
+fn start_pool_of_eight(hub: &MockHub, config: Config, idle_timeout: Duration) -> RunningPool {
+    let pool = start_pool_with_times(
+        config,
+        never_blocked(),
+        no_handler(),
+        idle_timeout,
+        SHORT_LIFETIME,
+    );
+    assert!(wait_until(
+        || pool.handle.idle() == 8 && hub.active_sockets() == 8,
+        Duration::from_secs(5)
+    ));
+    std::thread::sleep(SHORT_LIFETIME + Duration::from_millis(100));
+    pool
+}
+
+fn gaps(times: &[Instant]) -> Vec<Duration> {
+    times.windows(2).map(|pair| pair[1] - pair[0]).collect()
+}
+
+fn assert_spread_refill(end_tunnels: impl Fn(&MockHub)) {
+    let cert = make_cert();
+    let hub = MockHub::start(&cert, MODE_HOLD);
+    let mut config = make_config(&cert, hub.port);
+    config.pool_size = 8;
+    config.pool_backoff_max = Duration::from_secs(60);
+    let pool = start_pool_of_eight(&hub, config, LONG_IDLE);
+    end_tunnels(&hub);
+    assert!(wait_until(
+        || hub.connections() == 16 && pool.handle.idle() == 8,
+        Duration::from_secs(20)
+    ));
+    let gaps = gaps(&hub.connected_at()[8..]);
+    assert!(
+        gaps.iter().all(|gap| *gap >= Duration::from_millis(70)),
+        "gaps: {gaps:?}"
+    );
+}
+
+#[test]
+fn hub_refill_after_lost_tunnels_is_spread() {
+    assert_spread_refill(MockHub::drop_all);
+}
+
+#[test]
+fn hub_broken_tls_records_are_a_loss() {
+    assert_spread_refill(MockHub::break_all);
+}
+
+#[test]
+fn hub_own_idle_timeout_reconnects_at_once() {
+    let cert = make_cert();
+    let hub = MockHub::start(&cert, MODE_HOLD);
+    let mut config = make_config(&cert, hub.port);
+    config.pool_size = 8;
+    let idle_timeout = Duration::from_millis(1500);
+    let _pool = start_pool_of_eight(&hub, config, idle_timeout);
+    assert!(wait_until(
+        || hub.connections() >= 16,
+        Duration::from_secs(10)
+    ));
+    let times = hub.connected_at();
+    let waited = times[8] - times[0];
+    assert!(waited >= idle_timeout, "waited: {waited:?}");
+    assert!(
+        waited < idle_timeout + Duration::from_millis(500),
+        "waited: {waited:?}"
+    );
+    let refill = times[15] - times[8];
+    assert!(refill < Duration::from_millis(600), "refill: {refill:?}");
+}
+
+#[test]
+fn hub_down_after_lost_tunnels_sees_one_connect_per_growing_wait() {
+    let cert = make_cert();
+    let hub = MockHub::start(&cert, MODE_HOLD);
+    let mut config = make_config(&cert, hub.port);
+    config.pool_size = 8;
+    config.pool_backoff_base = Duration::from_millis(400);
+    config.pool_backoff_max = Duration::from_secs(60);
+    let pool = start_pool_of_eight(&hub, config, LONG_IDLE);
+    hub.set_mode(MODE_DROP);
+    hub.drop_all();
+    assert!(wait_until(
+        || hub.connections() >= 13,
+        Duration::from_secs(20)
+    ));
+    let gaps = gaps(&hub.connected_at()[8..13]);
+    for (index, gap) in gaps.iter().enumerate() {
+        let longest = Duration::from_millis(400 << index);
+        assert!(
+            *gap >= longest.mul_f64(0.45) && *gap <= longest + Duration::from_millis(500),
+            "gaps: {gaps:?}"
+        );
+    }
+    hub.set_mode(MODE_HOLD);
+    assert!(wait_until(
+        || pool.handle.idle() == 8,
+        Duration::from_secs(25)
+    ));
+}
+
+fn start_busy_pool(hub: &MockHub, mut config: Config) -> (RunningPool, Arc<CommandGate>) {
+    config.pool_size = 8;
+    config.max_active_transfers = 16;
+    let gate = Arc::new(CommandGate::new());
+    let handler: TunnelHandler = {
+        let gate = Arc::clone(&gate);
+        Arc::new(move |_, _| {
+            let mut state = lock(&gate.state);
+            while !state.release {
+                state = gate.changed.wait(state).unwrap();
+            }
+        })
+    };
+    let pool = start_pool_with_times(config, never_blocked(), handler, LONG_IDLE, SHORT_LIFETIME);
+    assert!(wait_until(
+        || pool.handle.idle() == 8 && hub.active_sockets() == 8,
+        Duration::from_secs(5)
+    ));
+    std::thread::sleep(SHORT_LIFETIME + Duration::from_millis(100));
+    (pool, gate)
+}
+
+#[test]
+fn hub_used_tunnels_are_replaced_during_a_loss() {
+    let cert = make_cert();
+    let hub = MockHub::start(&cert, MODE_HOLD);
+    let config = make_config(&cert, hub.port);
+    let (pool, gate) = start_busy_pool(&hub, config);
+    hub.set_next_mode(MODE_STALL);
+    hub.drop_one();
+    assert!(wait_until(
+        || pool.handle.idle() == 7,
+        Duration::from_secs(1)
+    ));
+    hub.send_commands(7);
+    let refilled = wait_until(
+        || pool.handle.active() == 7 && pool.handle.idle() >= 6,
+        Duration::from_secs(2),
+    );
+    let idle = pool.handle.idle();
+    gate.release();
+    assert!(refilled, "idle: {idle}");
+}
+
+#[test]
+fn hub_used_tunnels_are_replaced_while_the_connect_after_a_loss_is_open() {
+    let cert = make_cert();
+    let hub = MockHub::start(&cert, MODE_HOLD);
+    let config = make_config(&cert, hub.port);
+    let (pool, gate) = start_busy_pool(&hub, config);
+    hub.set_next_mode(MODE_STALL);
+    hub.drop_one();
+    assert!(wait_until(
+        || hub.connections() == 9,
+        Duration::from_secs(5)
+    ));
+    hub.send_commands(5);
+    let refilled = wait_until(
+        || pool.handle.active() == 5 && pool.handle.idle() == 7,
+        Duration::from_secs(2),
+    );
+    let idle = pool.handle.idle();
+    gate.release();
+    assert!(refilled, "idle: {idle}");
+}
+
+#[test]
+fn hub_refused_command_line_does_not_put_the_pool_into_backoff() {
+    let cert = make_cert();
+    let hub = MockHub::start(&cert, MODE_HOLD);
+    hub.set_next_mode(MODE_EMPTY_LINE);
+    let mut config = make_config(&cert, hub.port);
+    config.pool_size = 2;
+    config.pool_backoff_base = Duration::from_secs(20);
+    config.pool_backoff_max = Duration::from_secs(60);
+    let pool = start_pool(config, never_blocked(), no_handler());
+    assert!(wait_until(
+        || hub.connections() == 3 && pool.handle.idle() == 2,
+        Duration::from_secs(6)
+    ));
 }
 
 #[test]
