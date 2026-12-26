@@ -289,12 +289,15 @@ extract_copy corpus/hevc-zlib.mkv 0:s:0 out-hevc.srt CORPUS-SRT-MARKER
 extract_convert corpus/movtext.mp4 0:s:0 out-movtext.srt CORPUS-SRT-MARKER
 extract_copy corpus/vp9.webm 0:s:0 out-vp9.vtt CORPUS-VTT-MARKER
 
+film="file:$WORK/corpus/h264.mkv"
+timeout 30 "$KINO_FFPROBE" -v error -protocol_whitelist file \
+  -i "$film" -show_format >/dev/null || fail "ffprobe cannot open $film when file is allowed"
 expect_refused "$KINO_FFPROBE" -v error -protocol_whitelist fd \
-  -i 'https://example.invalid/x.mkv' -show_format
-expect_refused "$KINO_FFPROBE" -v error -protocol_whitelist fd \
-  -i 'file:/etc/passwd' -show_format
-expect_refused "$KINO_FFMPEG" -v error -protocol_whitelist fd,file \
-  -i 'https://example.invalid/x.mkv' -f null -
+  -i "$film" -show_format
+timeout 30 "$KINO_FFMPEG" -nostdin -v error -protocol_whitelist file -i "$film" \
+  -map 0:s:0 -c:s copy -protocol_whitelist file allowed.srt || fail "ffmpeg cannot open $film when file is allowed"
+expect_refused "$KINO_FFMPEG" -nostdin -v error -protocol_whitelist fd -i "$film" \
+  -map 0:s:0 -c:s copy -protocol_whitelist file refused.srt
 
 set +e
 timeout 10 "$KINO_FFPROBE" -v error -protocol_whitelist fd -fd 0 -i fd: \
