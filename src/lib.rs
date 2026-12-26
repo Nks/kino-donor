@@ -10,6 +10,7 @@ pub mod hub;
 pub mod landlock;
 pub mod logging;
 pub mod media;
+pub mod run;
 pub mod serve;
 pub mod shutdown;
 pub mod types;

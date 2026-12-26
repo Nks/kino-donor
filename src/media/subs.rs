@@ -23,11 +23,8 @@ pub const MAX_SUB_TOTAL_BYTES: usize = 15 * 1024 * 1024;
 
 const MIN_MAX_TRACK_BYTES: usize = 65_536;
 const MAX_EMBEDDED_TRACKS: usize = 12;
-const MAX_SUB_TRACKS: usize = 32;
-const MAX_LISTED_ENTRIES: usize = 2_000;
-const TEMP_BUDGET_BYTES: usize = 24 * 1024 * 1024;
-const MAX_OUTPUT_BYTES: usize = 6 * 1024 * 1024;
-const FFMPEG_FILE_SIZE_HEADROOM_BYTES: usize = 1024 * 1024;
+const FFMPEG_OUTPUT_BYTES: u64 = 6 * 1024 * 1024;
+const FFMPEG_FILE_SIZE_HEADROOM_BYTES: u64 = 1024 * 1024;
 const STDERR_TAIL_BYTES: usize = 300;
 const FAILURE_CACHE_MAX: usize = 2_048;
 const TEMP_PREFIX: &str = "vkd_sub_";
@@ -240,10 +237,9 @@ pub fn extract(
             .iter()
             .filter(|entry| {
                 is_video_name(&entry.name)
-                    && entry
-                        .resolved
-                        .as_ref()
-                        .is_none_or(|resolved| resolved.kind == NodeKind::File)
+                    && entry.resolved.as_ref().is_some_and(|resolved| {
+                        resolved.kind == NodeKind::File
+                    })
             })
             .count()
     });
@@ -259,22 +255,31 @@ pub fn extract(
                     && is_subtitle_directory(&entry.name)
                     && !entry.excluded
                 {
-                    candidate_dirs.push((resolved.rel.clone(), None));
+                    let alias = if parent.is_empty() {
+                        entry.name.clone()
+                    } else {
+                        format!("{parent}/{}", entry.name)
+                    };
+                    candidate_dirs.push((resolved.rel.clone(), alias, None));
                 }
             }
         }
         candidate_dirs.insert(
             0,
-            (parent.clone(), Some(parent_entries.unwrap_or_default())),
+            (
+                parent.clone(),
+                parent.clone(),
+                Some(parent_entries.unwrap_or_default()),
+            ),
         );
     }
     let mut listed_dirs = HashSet::new();
-    candidate_dirs.retain(|(dir, _)| listed_dirs.insert(dir.clone()));
-    'dirs: for (dir, cached_entries) in candidate_dirs {
+    candidate_dirs.retain(|(dir, _, _)| listed_dirs.insert(dir.clone()));
+    for (dir, alias, cached_entries) in candidate_dirs {
         let mut entries = match cached_entries {
             Some(entries) => entries,
             None => {
-                let Some(entries) = list_entries(ctx, root, &dir) else {
+                let Some(entries) = list_entries_at(ctx, root, &dir, &alias) else {
                     continue;
                 };
                 entries
@@ -302,10 +307,6 @@ pub fn extract(
                 && !sidecar_stem_low.starts_with(&format!("{target_stem_low}_"))
             {
                 continue;
-            }
-            if tracks.len() >= MAX_SUB_TRACKS {
-                partial = true;
-                break 'dirs;
             }
             let suffix_part = if sidecar_stem_low.starts_with(&target_stem_low) {
                 sidecar_stem
@@ -378,7 +379,7 @@ pub fn extract(
     if ctx.stop.is_set() {
         return Err(SubsError::Stopped);
     }
-    let (mut wanted, embedded_truncated) = match run_ffprobe(ctx, opened.file, &target.rel) {
+    let (wanted, embedded_truncated) = match run_ffprobe(ctx, opened.file, &target.rel) {
         Ok(wanted) => wanted,
         Err(error) => return Ok(error_reply(error, tracks)),
     };
@@ -388,16 +389,11 @@ pub fn extract(
     if wanted.is_empty() {
         return Ok(ok_reply(tracks, partial));
     }
-    if total_bytes >= MAX_SUB_TOTAL_BYTES || tracks.len() >= MAX_SUB_TRACKS {
+    if total_bytes >= MAX_SUB_TOTAL_BYTES {
         return Ok(ok_reply(tracks, true));
     }
     if ctx.stop.is_set() {
         return Err(SubsError::Stopped);
-    }
-    let slots = MAX_SUB_TRACKS.saturating_sub(tracks.len());
-    if wanted.len() > slots {
-        wanted.truncate(slots);
-        partial = true;
     }
     if wanted.is_empty() {
         return Ok(ok_reply(tracks, partial));
@@ -432,8 +428,7 @@ pub fn extract(
     .into_iter()
     .map(OsString::from)
     .collect::<Vec<_>>();
-    let output_limit = output_limit(wanted.len()).min(max_track_bytes);
-    let output_limit_u64 = u64::try_from(output_limit).unwrap_or(u64::MAX);
+    let file_size_limit = FFMPEG_OUTPUT_BYTES.saturating_add(FFMPEG_FILE_SIZE_HEADROOM_BYTES);
     let mut output_tracks = Vec::new();
     for (output_index, wanted) in wanted.into_iter().enumerate() {
         let output_path = temp.path().join(format!("s{output_index}{}", wanted.ext));
@@ -442,7 +437,7 @@ pub fn extract(
         args.push(OsString::from("-c:s"));
         args.push(OsString::from(wanted.codec));
         args.push(OsString::from("-fs"));
-        args.push(OsString::from(output_limit.to_string()));
+        args.push(OsString::from(FFMPEG_OUTPUT_BYTES.to_string()));
         args.push(output_path.clone().into_os_string());
         output_tracks.push((output_path, wanted));
     }
@@ -455,12 +450,11 @@ pub fn extract(
         max_stdout: 65_536,
         limits: Limits {
             memory_mb: ctx.config.child_memory_limit_mb,
-            file_size_bytes: output_limit_u64
-                .saturating_add(FFMPEG_FILE_SIZE_HEADROOM_BYTES as u64),
+            file_size_bytes: file_size_limit,
             ..Default::default()
         },
     };
-    let output = match sandbox::run(spec) {
+    let output = match sandbox::run_with_landlock(spec, ctx.config.landlock) {
         Ok(output) => output,
         Err(error) => {
             let cached = matches!(error, ChildError::Timeout | ChildError::OutputTooLarge);
@@ -484,10 +478,6 @@ pub fn extract(
         return Err(SubsError::Stopped);
     }
     for (path, wanted) in output_tracks {
-        if tracks.len() >= MAX_SUB_TRACKS {
-            partial = true;
-            break;
-        }
         let Ok(metadata) = std::fs::symlink_metadata(&path) else {
             partial = true;
             continue;
@@ -499,7 +489,7 @@ pub fn extract(
         if metadata.len() == 0 {
             continue;
         }
-        if metadata.len() >= output_limit_u64 {
+        if metadata.len() <= 8 || metadata.len() > max_track_bytes as u64 {
             partial = true;
             continue;
         }
@@ -533,9 +523,6 @@ fn add_track(
     mut track: SubTrack,
     raw: Vec<u8>,
 ) -> bool {
-    if tracks.len() >= MAX_SUB_TRACKS {
-        return false;
-    }
     let Some(next_total) = (*total_bytes).checked_add(raw.len()) else {
         return false;
     };
@@ -546,12 +533,6 @@ fn add_track(
     tracks.push(track);
     *total_bytes = next_total;
     true
-}
-
-pub(crate) fn output_limit(outputs: usize) -> usize {
-    (TEMP_BUDGET_BYTES / outputs.max(1))
-        .saturating_sub(FFMPEG_FILE_SIZE_HEADROOM_BYTES)
-        .min(MAX_OUTPUT_BYTES)
 }
 
 fn ok_reply(tracks: Vec<SubTrack>, partial: bool) -> SubsReply {
@@ -619,7 +600,7 @@ fn run_ffprobe(
             ..Default::default()
         },
     };
-    let output = match sandbox::run(spec) {
+    let output = match sandbox::run_with_landlock(spec, ctx.config.landlock) {
         Ok(output) => output,
         Err(error) => {
             let error_name = match error {
@@ -786,7 +767,7 @@ fn value_string(value: &Value) -> String {
     }
 }
 
-fn subtitle_timeout(config: &Config, file_size: u64) -> Duration {
+pub fn subtitle_timeout(config: &Config, file_size: u64) -> Duration {
     let megabytes = file_size as f64 / (1024.0 * 1024.0);
     let rate = config.sub_min_read_mbytes_per_sec;
     let extra = if rate.is_finite() && rate > 0.0 {
@@ -794,7 +775,7 @@ fn subtitle_timeout(config: &Config, file_size: u64) -> Duration {
     } else {
         0.0
     };
-    let seconds = 60.0 + extra;
+    let seconds = (60.0 + extra).max(90.0);
     let maximum = config.sub_timeout_max;
     let maximum_nanos = maximum.as_nanos();
     if !seconds.is_finite() || seconds <= 0.0 {
@@ -876,6 +857,15 @@ fn resolve_path(root: &MediaRoot, rel: &str) -> Option<ResolvedNode> {
 }
 
 fn list_entries(ctx: &SubsCtx<'_>, root: &MediaRoot, dir: &str) -> Option<Vec<EntryInfo>> {
+    list_entries_at(ctx, root, dir, dir)
+}
+
+fn list_entries_at(
+    ctx: &SubsCtx<'_>,
+    root: &MediaRoot,
+    dir: &str,
+    logical_dir: &str,
+) -> Option<Vec<EntryInfo>> {
     let path = if dir.is_empty() {
         Path::new(".")
     } else {
@@ -883,17 +873,17 @@ fn list_entries(ctx: &SubsCtx<'_>, root: &MediaRoot, dir: &str) -> Option<Vec<En
     };
     let read = root.dir().read_dir(path).ok()?;
     let mut entries = Vec::new();
-    for entry in read.take(MAX_LISTED_ENTRIES) {
+    for entry in read {
         let Ok(entry) = entry else {
             continue;
         };
         let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
-        let rel = if dir.is_empty() {
+        let rel = if logical_dir.is_empty() {
             name.clone()
         } else {
-            format!("{dir}/{name}")
+            format!("{logical_dir}/{name}")
         };
         if name.contains('\\') {
             if is_subtitle_name(&name) || is_subtitle_directory(&name) {
@@ -908,6 +898,9 @@ fn list_entries(ctx: &SubsCtx<'_>, root: &MediaRoot, dir: &str) -> Option<Vec<En
         let is_dir = resolved
             .as_ref()
             .is_some_and(|resolved| resolved.kind == NodeKind::Directory);
+        if !is_video_name(&name) && !is_subtitle_name(&name) && !is_dir {
+            continue;
+        }
         let excluded = (ctx.is_excluded)(&rel, is_dir)
             || resolved.as_ref().is_some_and(|resolved| {
                 resolved.rel != rel && (ctx.is_excluded)(&resolved.rel, is_dir)

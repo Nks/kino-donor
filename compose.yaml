@@ -2,14 +2,15 @@ services:
   kino-donor:
     image: ghcr.io/nks/kino-donor:3
     restart: unless-stopped
+    # Must be able to read the media folders.
     user: "1000:1000"
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     tmpfs:
-      - /tmp:size=64m,noexec,nosuid,nodev
-    mem_limit: 256m
-    memswap_limit: 256m
+      - /tmp:size=96m,noexec,nosuid,nodev
+    mem_limit: 448m
+    memswap_limit: 448m
     cpus: 2
     pids_limit: 128
     logging:
@@ -19,6 +20,7 @@ services:
         max-file: "3"
     environment:
       DONOR_TOKEN_FILE: /run/secrets/donor_token
+      CHILD_MEMORY_LIMIT_MB: "320"
       MOVIES_DIR: /media/movies
       TV_DIR: /media/tv
       # Pledged bandwidth in Mbps; 0 disables rate limiting.
@@ -57,4 +59,6 @@ volumes:
 
 secrets:
   donor_token:
+    # sudo chown 1000:1000 donor_token.txt && chmod 0400 donor_token.txt
+    # The ids must match user: if that is changed.
     file: ./donor_token.txt

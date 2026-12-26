@@ -85,7 +85,7 @@ impl HubClient {
                     })?
                     .len();
                 if actual_len != item.len {
-                    return Err(self.transport("publish file length mismatch; retry publish"));
+                    return Err(HubError::PublishChanged);
                 }
                 (Some(file), item.len)
             }
@@ -257,6 +257,7 @@ pub enum HubError {
     Auth(u16),
     Status(u16),
     Transport(String),
+    PublishChanged,
 }
 
 impl fmt::Display for HubError {
@@ -265,6 +266,7 @@ impl fmt::Display for HubError {
             HubError::Auth(status) => write!(formatter, "hub authentication rejected ({status})"),
             HubError::Status(status) => write!(formatter, "unexpected hub status ({status})"),
             HubError::Transport(message) => formatter.write_str(message),
+            HubError::PublishChanged => formatter.write_str("publish file changed"),
         }
     }
 }

@@ -3,6 +3,7 @@ use std::fs::File;
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -11,7 +12,7 @@ use log::warn;
 
 use crate::catalog::ignore::{KinoIgnore, Rule, is_excluded, parse_env, parse_kinoignore};
 use crate::catalog::index::{Entry, Index, SharedIndex};
-use crate::catalog::state::{CatalogWriter, Record, StateDir};
+use crate::catalog::state::{Journal, Record, StateDir};
 use crate::config::Config;
 use crate::fsroot::{MediaRoot, Roots};
 use crate::shutdown::Stop;
@@ -22,6 +23,8 @@ const MAX_IGNORE_BYTES: u64 = 256 * 1024;
 const MAX_WALK_DEPTH: usize = 64;
 const VIDEO_EXTENSIONS: [&str; 7] = ["mkv", "mp4", "m4v", "avi", "ts", "webm", "mov"];
 const MISSING_RETRY_SEC: u64 = 60;
+const WRITE_RETRY_BASE_SEC: u64 = 60;
+const MIN_ACTION_WAIT: Duration = Duration::from_secs(1);
 const YIELD_MAX_SEC: u64 = 30;
 const YIELD_POLL_MS: u64 = 100;
 
@@ -92,17 +95,29 @@ pub struct ScanCtx {
     pub on_published: Box<dyn Fn() + Send + Sync>,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum FailedAt {
+    Unix(u64),
+    Monotonic(Instant),
+}
+
+type FailedKey = (Kind, String);
+type FailedMap = HashMap<FailedKey, FailedAt>;
+type FailedSet = HashSet<FailedKey>;
+
 #[derive(Debug, Default)]
 struct ScannerState {
     saved_dirs: HashMap<String, i64>,
-    failed: HashMap<(Kind, String), u64>,
+    failed: FailedMap,
     first_missing: HashMap<Kind, Instant>,
     unreadable_since: HashMap<(Kind, String), Instant>,
+    pending_retry: Option<PendingRetry>,
 }
 
 pub struct Scanner {
     ctx: ScanCtx,
     state: Mutex<ScannerState>,
+    write_failed: AtomicBool,
 }
 
 pub(crate) struct IgnoreLoad {
@@ -126,6 +141,162 @@ enum ProbeAttempt {
     Probed(ProbeOutcome, u64, i64),
 }
 
+#[derive(Debug, Default)]
+struct CatalogPlan {
+    records: Vec<Record>,
+    changed: bool,
+}
+
+impl CatalogPlan {
+    fn push(&mut self, record: Record, previous: Option<&Record>) {
+        let unchanged = match previous {
+            Some(old) => records_equal(old, &record),
+            None => false,
+        };
+        if !unchanged {
+            self.changed = true;
+        }
+        self.records.push(record);
+    }
+
+    fn push_unchanged(&mut self, record: Record) {
+        self.records.push(record);
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&Record) -> bool) {
+        let old_len = self.records.len();
+        self.records.retain(|record| keep(record));
+        if self.records.len() != old_len {
+            self.changed = true;
+        }
+    }
+
+    fn finish(
+        &self,
+        state: &StateDir,
+        previous_len: usize,
+        had_catalog: bool,
+    ) -> std::io::Result<Option<Index>> {
+        if !self.changed && self.records.len() == previous_len && had_catalog {
+            return Ok(None);
+        }
+        let mut writer = state.writer()?;
+        for record in &self.records {
+            writer.push(record)?;
+        }
+        let (index, _) = writer.finish()?;
+        Ok(Some(index))
+    }
+}
+
+#[derive(Debug)]
+struct PendingRetry {
+    plan: CatalogPlan,
+    failed: FailedMap,
+    previous_len: usize,
+    had_catalog: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScanAction {
+    FullPass,
+    MtimeCheck,
+    RetryFailed,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Schedule {
+    full_pass: Instant,
+    mtime_check: Instant,
+    failed_probes: Option<Instant>,
+    write_retry: Option<(ScanAction, Instant)>,
+    write_delay: Option<Duration>,
+}
+
+impl Schedule {
+    fn write_failed(&mut self, action: ScanAction, at: Instant, maximum: Duration) {
+        let delay = match self.write_delay {
+            Some(current) => current.saturating_mul(2),
+            None => Duration::from_secs(WRITE_RETRY_BASE_SEC),
+        }
+        .min(maximum);
+        self.write_delay = Some(delay);
+        self.write_retry = Some((action, at + delay));
+    }
+
+    fn write_succeeded(&mut self) {
+        self.write_retry = None;
+        self.write_delay = None;
+    }
+}
+
+fn records_equal(left: &Record, right: &Record) -> bool {
+    if left.kind != right.kind
+        || left.path != right.path
+        || left.size != right.size
+        || left.mtime_ns != right.mtime_ns
+        || left.ids != right.ids
+    {
+        return false;
+    }
+    match (&left.probe, &right.probe) {
+        (ProbeOutcome::Ok(left), ProbeOutcome::Ok(right)) => left == right,
+        (ProbeOutcome::Failed { .. }, ProbeOutcome::Failed { .. }) => true,
+        _ => false,
+    }
+}
+
+fn action_rank(action: ScanAction) -> u8 {
+    match action {
+        ScanAction::RetryFailed => 0,
+        ScanAction::MtimeCheck => 1,
+        ScanAction::FullPass => 2,
+    }
+}
+
+fn earlier_action(
+    current: Option<(ScanAction, Instant)>,
+    candidate: (ScanAction, Instant),
+) -> Option<(ScanAction, Instant)> {
+    match current {
+        None => Some(candidate),
+        Some(current) => {
+            let replace = candidate.1 < current.1
+                || (candidate.1 == current.1 && action_rank(candidate.0) < action_rank(current.0));
+            if replace {
+                Some(candidate)
+            } else {
+                Some(current)
+            }
+        }
+    }
+}
+
+fn next_action(schedule: &Schedule, now: Instant) -> (ScanAction, Instant) {
+    let mut earliest = if let Some((action, at)) = schedule.write_retry {
+        Some((action, at))
+    } else {
+        let full = Some((ScanAction::FullPass, schedule.full_pass));
+        match schedule.failed_probes {
+            Some(at) => earlier_action(full, (ScanAction::RetryFailed, at)),
+            None => full,
+        }
+    };
+    earliest = earlier_action(earliest, (ScanAction::MtimeCheck, schedule.mtime_check));
+    match earliest {
+        Some(action) => action,
+        None => (ScanAction::FullPass, now),
+    }
+}
+
+fn action_wait(schedule: &Schedule, now: Instant) -> (ScanAction, Duration) {
+    let (action, at) = next_action(schedule, now);
+    (
+        action,
+        at.saturating_duration_since(now).max(MIN_ACTION_WAIT),
+    )
+}
+
 impl Scanner {
     pub fn new(ctx: ScanCtx) -> Self {
         let mut state = ScannerState {
@@ -138,7 +309,8 @@ impl Scanner {
                     if entry.probe_failed {
                         if let Ok(record) = ctx.state.read_record(entry.offset) {
                             if let ProbeOutcome::Failed { at_unix } = record.probe {
-                                state.failed.insert((*kind, rel.to_string()), at_unix);
+                                let key = (*kind, rel.to_string());
+                                state.failed.insert(key, FailedAt::Unix(at_unix));
                             }
                         }
                     }
@@ -149,10 +321,12 @@ impl Scanner {
         Self {
             ctx,
             state: Mutex::new(state),
+            write_failed: AtomicBool::new(false),
         }
     }
 
     pub fn scan_once(&self) -> ScanSummary {
+        self.write_failed.store(false, Ordering::Release);
         let mut summary = ScanSummary::default();
         let had_catalog = self.ctx.index.is_ready();
         if self.ctx.stop.is_set() {
@@ -166,8 +340,10 @@ impl Scanner {
                 for ((kind, rel), entry) in index.iter() {
                     if entry.probe_failed && !guard.failed.contains_key(&(*kind, rel.to_string())) {
                         if let Ok(record) = self.ctx.state.read_record(entry.offset) {
-                            if let ProbeOutcome::Failed { at_unix } = record.probe {
-                                guard.failed.insert((*kind, rel.to_string()), at_unix);
+                            if let ProbeOutcome::Failed { at_unix } = &record.probe {
+                                guard
+                                    .failed
+                                    .insert((*kind, rel.to_string()), FailedAt::Unix(*at_unix));
                             }
                         }
                     }
@@ -179,32 +355,37 @@ impl Scanner {
         let previous_index = self.ctx.index.load();
         let journal_map = self.ctx.state.load_journal();
         let env_rules = parse_env(&self.ctx.config.exclude_dirs);
-        let mut writer = match self.ctx.state.writer() {
-            Ok(writer) => writer,
-            Err(_) => {
-                summary.scan_errors += 1;
-                return summary;
+        let mut journal = if journal_map.is_empty() {
+            None
+        } else {
+            match self
+                .ctx
+                .state
+                .journal(self.ctx.config.probe_cache_flush_every)
+            {
+                Ok(handle) => Some(handle),
+                Err(_) => {
+                    summary.scan_errors += 1;
+                    self.write_failed.store(true, Ordering::Release);
+                    None
+                }
             }
         };
-        let journal = self
-            .ctx
-            .state
-            .journal(self.ctx.config.probe_cache_flush_every)
-            .ok();
-        let (saved_snapshot, first_missing_snapshot, unreadable_snapshot) = {
+        let (saved_snapshot, first_missing_snapshot, unreadable_snapshot, failed_snapshot) = {
             let guard = lock(&self.state);
             (
                 guard.saved_dirs.clone(),
                 guard.first_missing.clone(),
                 guard.unreadable_since.clone(),
+                guard.failed.clone(),
             )
         };
         let mut saved_dirs = saved_snapshot.clone();
         let mut first_missing = first_missing_snapshot;
         let mut unreadable_since = unreadable_snapshot;
-        let mut new_failed: HashMap<(Kind, String), u64> = HashMap::new();
+        let mut new_failed = failed_snapshot;
+        let mut plan = CatalogPlan::default();
         let mut aborted = false;
-        let mut catalog_changed = false;
         let mut active_unreadable = HashSet::new();
 
         'kinds: for kind in Kind::ALL {
@@ -215,51 +396,47 @@ impl Scanner {
             let Some(root) = self.ctx.roots.get(kind) else {
                 let prefix = format!("{}\u{0}", kind.as_str());
                 saved_dirs.retain(|key, _| !key.starts_with(prefix.as_str()));
-                if previous_index
-                    .iter()
-                    .any(|((entry_kind, _), _)| *entry_kind == kind)
-                {
-                    catalog_changed = true;
-                }
+                let new_missing = !first_missing.contains_key(&kind);
                 let kept = self.preserve_missing_root(
-                    &mut writer,
+                    &mut plan,
                     &previous_index,
                     kind,
                     &mut first_missing,
                     &mut summary,
-                    &mut new_failed,
                 );
                 if kept {
+                    if new_missing {
+                        plan.changed = true;
+                    }
                     summary.roots_failed.push(kind);
                 }
                 continue;
             };
-            match root.dir().metadata(".") {
-                Ok(_) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let unavailable = match root.dir().metadata(".") {
+                Ok(_) => false,
+                Err(_) => {
                     summary.scan_errors += 1;
-                    let prefix = format!("{}\u{0}", kind.as_str());
-                    saved_dirs.retain(|key, _| !key.starts_with(prefix.as_str()));
-                    if previous_index
-                        .iter()
-                        .any(|((entry_kind, _), _)| *entry_kind == kind)
-                    {
-                        catalog_changed = true;
-                    }
-                    let kept = self.preserve_missing_root(
-                        &mut writer,
-                        &previous_index,
-                        kind,
-                        &mut first_missing,
-                        &mut summary,
-                        &mut new_failed,
-                    );
-                    if kept {
-                        summary.roots_failed.push(kind);
-                    }
-                    continue;
+                    true
                 }
-                Err(_) => {}
+            };
+            if unavailable {
+                let prefix = format!("{}\u{0}", kind.as_str());
+                saved_dirs.retain(|key, _| !key.starts_with(prefix.as_str()));
+                let new_missing = !first_missing.contains_key(&kind);
+                let kept = self.preserve_missing_root(
+                    &mut plan,
+                    &previous_index,
+                    kind,
+                    &mut first_missing,
+                    &mut summary,
+                );
+                if kept {
+                    if new_missing {
+                        plan.changed = true;
+                    }
+                    summary.roots_failed.push(kind);
+                }
+                continue;
             }
             first_missing.remove(&kind);
             let mut walk_result = walk(root.as_ref(), &env_rules);
@@ -273,13 +450,9 @@ impl Scanner {
             for dir in walk_result.dirs.iter() {
                 saved_dirs.insert(encode_dir_key(kind, &dir.rel), dir.mtime_ns);
             }
-            for unreadable_rel in walk_result.unreadable_dirs.iter() {
-                if let Some(old) = saved_snapshot.get(&encode_dir_key(kind, unreadable_rel)) {
-                    saved_dirs.insert(encode_dir_key(kind, unreadable_rel), *old);
-                }
-            }
             let mut exclusion_state = new_walk_state(&env_rules);
             let mut kept = false;
+            let mut grace_dirs: Vec<String> = Vec::new();
             for ((entry_kind, rel), entry) in previous_index.iter() {
                 if *entry_kind != kind {
                     continue;
@@ -292,7 +465,6 @@ impl Scanner {
                 {
                     continue;
                 }
-                catalog_changed = true;
                 let Some(grace_rel) = previous_grace_key(
                     root.as_ref(),
                     &env_rules,
@@ -303,6 +475,7 @@ impl Scanner {
                 ) else {
                     continue;
                 };
+                let new_grace = !unreadable_since.contains_key(&(kind, grace_rel.clone()));
                 if !grace_allows(
                     &mut unreadable_since,
                     &mut active_unreadable,
@@ -312,14 +485,32 @@ impl Scanner {
                 ) {
                     continue;
                 }
-                if let Some(record) = self.push_previous(&mut writer, *entry) {
+                if let Some(record) = self.previous_record(*entry) {
+                    if new_grace {
+                        plan.changed = true;
+                    }
+                    plan.push_unchanged(record);
                     summary.preserved += 1;
-                    note_failed(&mut new_failed, &record);
                     kept = true;
+                    grace_dirs.push(grace_rel);
                 }
             }
             if kept {
                 summary.roots_failed.push(kind);
+            }
+            for (key, expected) in &saved_snapshot {
+                let Some((entry_kind, rel)) = decode_dir_key(key) else {
+                    continue;
+                };
+                if entry_kind != kind {
+                    continue;
+                }
+                if !grace_dirs.iter().any(|grace| is_under_path(&rel, grace)) {
+                    continue;
+                }
+                if !saved_dirs.contains_key(key) {
+                    saved_dirs.insert(key.clone(), *expected);
+                }
             }
             for walked_file in walk_result.files.iter() {
                 if self.ctx.stop.is_set() {
@@ -327,6 +518,9 @@ impl Scanner {
                     break 'kinds;
                 }
                 summary.found += 1;
+                let old_record = previous_index
+                    .get(kind, &walked_file.rel)
+                    .and_then(|entry| self.previous_record(entry));
                 if let Some(probe) = journal_map.get(&(
                     kind,
                     walked_file.rel.clone(),
@@ -343,54 +537,32 @@ impl Scanner {
                         probe: probe.clone(),
                         ids,
                     };
-                    let unchanged = previous_index
-                        .get(kind, &walked_file.rel)
-                        .and_then(|entry| self.ctx.state.read_record(entry.offset).ok())
-                        .is_some_and(|old| old.eq(&record));
-                    if writer.push(&record).is_ok() {
-                        summary.reused_from_journal += 1;
-                        if !unchanged {
-                            catalog_changed = true;
-                        }
-                        note_failure(&mut summary, &mut new_failed, &record);
-                    } else {
-                        catalog_changed = true;
-                        summary.scan_errors += 1;
-                    }
+                    plan.push(record, old_record.as_ref());
+                    summary.reused_from_journal += 1;
                     continue;
                 }
                 let mut reused = false;
-                if let Some(entry) = previous_index.get(kind, &walked_file.rel) {
+                if let (Some(entry), Some(old)) = (
+                    previous_index.get(kind, &walked_file.rel),
+                    old_record.as_ref(),
+                ) {
                     if entry.size == walked_file.size && entry.mtime_ns == walked_file.mtime_ns {
-                        if let Ok(old) = self.ctx.state.read_record(entry.offset) {
-                            if old.size == walked_file.size && old.mtime_ns == walked_file.mtime_ns
-                            {
-                                let ids = (self.ctx.provider_ids)(
-                                    root.as_ref(),
-                                    &walked_file.rel,
-                                    walked_file.size,
-                                );
-                                let record = Record {
-                                    kind,
-                                    path: walked_file.rel.clone(),
-                                    size: walked_file.size,
-                                    mtime_ns: walked_file.mtime_ns,
-                                    probe: old.probe.clone(),
-                                    ids,
-                                };
-                                let unchanged = old.eq(&record);
-                                if writer.push(&record).is_ok() {
-                                    summary.reused += 1;
-                                    if !unchanged {
-                                        catalog_changed = true;
-                                    }
-                                    note_failure(&mut summary, &mut new_failed, &record);
-                                    reused = true;
-                                } else {
-                                    catalog_changed = true;
-                                }
-                            }
-                        }
+                        let ids = (self.ctx.provider_ids)(
+                            root.as_ref(),
+                            &walked_file.rel,
+                            walked_file.size,
+                        );
+                        let record = Record {
+                            kind,
+                            path: walked_file.rel.clone(),
+                            size: walked_file.size,
+                            mtime_ns: walked_file.mtime_ns,
+                            probe: old.probe.clone(),
+                            ids,
+                        };
+                        plan.push(record, old_record.as_ref());
+                        summary.reused += 1;
+                        reused = true;
                     }
                 }
                 if reused {
@@ -402,13 +574,9 @@ impl Scanner {
                         break 'kinds;
                     }
                     ProbeAttempt::OpenError => {
-                        if previous_index.get(kind, &walked_file.rel).is_some() {
-                            catalog_changed = true;
-                        }
                         summary.scan_errors += 1;
                     }
                     ProbeAttempt::Probed(probe, size, mtime_ns) => {
-                        catalog_changed = true;
                         summary.probed += 1;
                         let ids = (self.ctx.provider_ids)(root.as_ref(), &walked_file.rel, size);
                         let record = Record {
@@ -419,16 +587,20 @@ impl Scanner {
                             probe,
                             ids,
                         };
-                        if let Some(journal_handle) = journal.as_ref() {
-                            if journal_handle.append(&record).is_err() {
-                                warn!("failed to journal probe result");
+                        note_probe_failure(&mut summary, &mut new_failed, &record);
+                        let unchanged = old_record
+                            .as_ref()
+                            .is_some_and(|old| records_equal(old, &record));
+                        if !unchanged {
+                            if let Some(journal_handle) =
+                                self.journal_for_append(&mut journal, &mut summary)
+                            {
+                                if journal_handle.append(&record).is_err() {
+                                    warn!("failed to journal probe result");
+                                }
                             }
                         }
-                        if writer.push(&record).is_ok() {
-                            note_failure(&mut summary, &mut new_failed, &record);
-                        } else {
-                            summary.scan_errors += 1;
-                        }
+                        plan.push(record, old_record.as_ref());
                     }
                 }
             }
@@ -438,105 +610,105 @@ impl Scanner {
             return summary;
         }
         unreadable_since.retain(|key, _| active_unreadable.contains(key));
-        if !catalog_changed && had_catalog {
-            summary.items = previous_index.len();
-            if saved_dirs != saved_snapshot {
-                let _ = self.ctx.state.save_dirs(&saved_dirs);
-            }
-            {
-                let mut guard = lock(&self.state);
-                guard.saved_dirs = saved_dirs;
-                guard.failed = new_failed;
-                guard.first_missing = first_missing;
-                guard.unreadable_since = unreadable_since;
-            }
-            if let Some(journal_handle) = journal.as_ref() {
-                let _ = journal_handle.clear();
-            }
+        reconcile_failed(&mut new_failed, &plan);
+        if saved_dirs != saved_snapshot && self.ctx.state.save_dirs(&saved_dirs).is_err() {
+            summary.scan_errors += 1;
+            self.write_failed.store(true, Ordering::Release);
             return summary;
         }
-        let (finished_index, _publish) = match writer.finish() {
-            Ok(finished) => finished,
+        match plan.finish(&self.ctx.state, previous_index.len(), had_catalog) {
+            Ok(None) => {
+                summary.items = previous_index.len();
+                {
+                    let mut guard = lock(&self.state);
+                    guard.saved_dirs = saved_dirs;
+                    guard.failed = new_failed;
+                    guard.first_missing = first_missing;
+                    guard.unreadable_since = unreadable_since;
+                    guard.pending_retry = None;
+                }
+                if let Some(journal_handle) = journal.as_ref() {
+                    let _ = journal_handle.clear();
+                }
+                summary
+            }
+            Ok(Some(finished_index)) => {
+                summary.items = finished_index.len();
+                summary.published = true;
+                self.ctx.index.store(finished_index);
+                {
+                    let mut guard = lock(&self.state);
+                    guard.saved_dirs = saved_dirs;
+                    guard.failed = new_failed;
+                    guard.first_missing = first_missing;
+                    guard.unreadable_since = unreadable_since;
+                    guard.pending_retry = None;
+                }
+                if let Some(journal_handle) = journal.as_ref() {
+                    let _ = journal_handle.clear();
+                }
+                (self.ctx.on_published)();
+                summary
+            }
             Err(_) => {
                 summary.scan_errors += 1;
-                return summary;
+                self.write_failed.store(true, Ordering::Release);
+                summary
             }
-        };
-        summary.items = finished_index.len();
-        summary.published = true;
-        self.ctx.index.store(finished_index);
-        if saved_dirs != saved_snapshot {
-            let _ = self.ctx.state.save_dirs(&saved_dirs);
         }
-        {
-            let mut guard = lock(&self.state);
-            guard.saved_dirs = saved_dirs;
-            guard.failed = new_failed;
-            guard.first_missing = first_missing;
-            guard.unreadable_since = unreadable_since;
-        }
-        if let Some(journal_handle) = journal.as_ref() {
-            let _ = journal_handle.clear();
-        }
-        (self.ctx.on_published)();
-        summary
     }
 
     pub fn retry_failed_probes(&self) -> ScanSummary {
+        self.write_failed.store(false, Ordering::Release);
         let mut summary = ScanSummary::default();
         if self.ctx.stop.is_set() {
             summary.aborted = true;
             return summary;
         }
+        let pending = {
+            let mut guard = lock(&self.state);
+            guard.pending_retry.take()
+        };
+        if let Some(pending) = pending {
+            return self.finish_pending_retry(pending);
+        }
         let previous_index = self.ctx.index.load();
+        let had_catalog = self.ctx.index.is_ready();
         if previous_index.is_empty() {
+            lock(&self.state).failed.clear();
             return summary;
         }
-        let due: HashSet<(Kind, String)> = {
+        let (failed_snapshot, due): (FailedMap, FailedSet) = {
             let guard = lock(&self.state);
-            guard
+            let due = guard
                 .failed
                 .iter()
-                .filter(|(_, at_unix)| {
-                    let due_at = match UNIX_EPOCH
-                        .checked_add(Duration::from_secs(**at_unix))
-                        .and_then(|base| base.checked_add(self.ctx.config.probe_fail_retry))
-                    {
-                        Some(value) => value,
-                        None => return true,
-                    };
-                    due_at <= SystemTime::now()
+                .filter(|(_, at)| {
+                    failed_due(**at, self.ctx.config.probe_fail_retry) <= Instant::now()
                 })
                 .map(|(key, _)| (key.0, key.1.clone()))
-                .collect()
+                .collect();
+            (guard.failed.clone(), due)
         };
         if due.is_empty() {
             return summary;
         }
         (self.ctx.begin_pass)();
-        let mut writer = match self.ctx.state.writer() {
-            Ok(writer) => writer,
-            Err(_) => {
-                summary.scan_errors += 1;
-                return summary;
-            }
-        };
-        let journal = self
-            .ctx
-            .state
-            .journal(self.ctx.config.probe_cache_flush_every)
-            .ok();
-        let mut new_failed: HashMap<(Kind, String), u64> = HashMap::new();
+        let env_rules = parse_env(&self.ctx.config.exclude_dirs);
+        let mut journal = None;
+        let mut plan = CatalogPlan::default();
+        let mut new_failed = failed_snapshot;
         let mut aborted = false;
         for ((kind, rel), entry) in sorted_entries(&previous_index) {
             if self.ctx.stop.is_set() {
                 aborted = true;
                 break;
             }
-            if !due.contains(&(kind, rel.to_string())) {
-                if let Some(record) = self.push_previous(&mut writer, entry) {
+            let key = (kind, rel.to_string());
+            if !due.contains(&key) {
+                if let Some(record) = self.previous_record(entry) {
+                    plan.push_unchanged(record);
                     summary.reused += 1;
-                    note_failed(&mut new_failed, &record);
                 } else {
                     summary.scan_errors += 1;
                 }
@@ -544,23 +716,29 @@ impl Scanner {
             }
             summary.found += 1;
             let Some(root) = self.ctx.roots.get(kind) else {
-                if let Some(record) = self.push_previous(&mut writer, entry) {
+                if let Some(record) = self.previous_record(entry) {
+                    plan.push_unchanged(record);
                     summary.preserved += 1;
-                    note_failed(&mut new_failed, &record);
+                    note_attempt(&mut new_failed, &key);
                 } else {
                     summary.scan_errors += 1;
                 }
                 continue;
             };
+            if self.retry_path_excluded(root.as_ref(), &env_rules, rel.as_ref(), entry.size) {
+                continue;
+            }
+            let old_record = self.previous_record(entry);
             match self.probe_file(root.as_ref(), rel.as_ref()) {
                 ProbeAttempt::Aborted => {
                     aborted = true;
                     break;
                 }
                 ProbeAttempt::OpenError => {
-                    if let Some(record) = self.push_previous(&mut writer, entry) {
+                    if let Some(record) = old_record {
+                        plan.push_unchanged(record);
                         summary.preserved += 1;
-                        note_failed(&mut new_failed, &record);
+                        note_attempt(&mut new_failed, &key);
                     } else {
                         summary.scan_errors += 1;
                     }
@@ -576,16 +754,20 @@ impl Scanner {
                         probe,
                         ids,
                     };
-                    if let Some(journal_handle) = journal.as_ref() {
-                        if journal_handle.append(&record).is_err() {
-                            warn!("failed to journal probe result");
+                    note_probe_failure(&mut summary, &mut new_failed, &record);
+                    let unchanged = old_record
+                        .as_ref()
+                        .is_some_and(|old| records_equal(old, &record));
+                    if !unchanged {
+                        if let Some(journal_handle) =
+                            self.journal_for_append(&mut journal, &mut summary)
+                        {
+                            if journal_handle.append(&record).is_err() {
+                                warn!("failed to journal probe result");
+                            }
                         }
                     }
-                    if writer.push(&record).is_ok() {
-                        note_failure(&mut summary, &mut new_failed, &record);
-                    } else {
-                        summary.scan_errors += 1;
-                    }
+                    plan.push(record, old_record.as_ref());
                 }
             }
         }
@@ -593,25 +775,161 @@ impl Scanner {
             summary.aborted = true;
             return summary;
         }
-        let (finished_index, _publish) = match writer.finish() {
-            Ok(finished) => finished,
+        reconcile_failed(&mut new_failed, &plan);
+        match plan.finish(&self.ctx.state, previous_index.len(), had_catalog) {
+            Ok(None) => {
+                summary.items = previous_index.len();
+                {
+                    let mut guard = lock(&self.state);
+                    guard.failed = new_failed;
+                    guard.pending_retry = None;
+                }
+                if let Some(journal_handle) = journal.as_ref() {
+                    let _ = journal_handle.clear();
+                }
+                summary
+            }
+            Ok(Some(finished_index)) => {
+                summary.items = finished_index.len();
+                summary.published = true;
+                self.ctx.index.store(finished_index);
+                {
+                    let mut guard = lock(&self.state);
+                    guard.failed = new_failed;
+                    guard.pending_retry = None;
+                }
+                if let Some(journal_handle) = journal.as_ref() {
+                    let _ = journal_handle.clear();
+                }
+                (self.ctx.on_published)();
+                summary
+            }
             Err(_) => {
                 summary.scan_errors += 1;
-                return summary;
+                self.write_failed.store(true, Ordering::Release);
+                self.restore_pending_retry(PendingRetry {
+                    plan,
+                    failed: new_failed,
+                    previous_len: previous_index.len(),
+                    had_catalog,
+                });
+                summary
             }
-        };
-        summary.items = finished_index.len();
-        summary.published = true;
-        self.ctx.index.store(finished_index);
+        }
+    }
+
+    fn finish_pending_retry(&self, mut pending: PendingRetry) -> ScanSummary {
+        let mut summary = ScanSummary::default();
+        if self.ctx.stop.is_set() {
+            self.restore_pending_retry(pending);
+            summary.aborted = true;
+            return summary;
+        }
+        (self.ctx.begin_pass)();
+        let env_rules = parse_env(&self.ctx.config.exclude_dirs);
+        pending.plan.retain(|record| {
+            let Some(root) = self.ctx.roots.get(record.kind) else {
+                return !env_path_excluded(&env_rules, &record.path, record.size);
+            };
+            !self.retry_path_excluded(root.as_ref(), &env_rules, &record.path, record.size)
+        });
+        reconcile_failed(&mut pending.failed, &pending.plan);
+        let previous_len = pending.previous_len;
+        let had_catalog = pending.had_catalog;
+        let journal = self
+            .ctx
+            .state
+            .journal(self.ctx.config.probe_cache_flush_every)
+            .ok();
+        match pending
+            .plan
+            .finish(&self.ctx.state, previous_len, had_catalog)
         {
-            let mut guard = lock(&self.state);
-            guard.failed = new_failed;
+            Ok(None) => {
+                summary.items = previous_len;
+                let failed = pending.failed.clone();
+                {
+                    let mut guard = lock(&self.state);
+                    guard.failed = failed;
+                    guard.pending_retry = None;
+                }
+                if let Some(journal_handle) = journal.as_ref() {
+                    let _ = journal_handle.clear();
+                }
+                summary
+            }
+            Ok(Some(finished_index)) => {
+                summary.items = finished_index.len();
+                summary.published = true;
+                self.ctx.index.store(finished_index);
+                let failed = pending.failed.clone();
+                {
+                    let mut guard = lock(&self.state);
+                    guard.failed = failed;
+                    guard.pending_retry = None;
+                }
+                if let Some(journal_handle) = journal.as_ref() {
+                    let _ = journal_handle.clear();
+                }
+                (self.ctx.on_published)();
+                summary
+            }
+            Err(_) => {
+                summary.scan_errors += 1;
+                self.write_failed.store(true, Ordering::Release);
+                self.restore_pending_retry(pending);
+                summary
+            }
         }
-        if let Some(journal_handle) = journal {
-            let _ = journal_handle.clear();
+    }
+
+    fn restore_pending_retry(&self, pending: PendingRetry) {
+        let mut guard = lock(&self.state);
+        guard.failed = pending.failed.clone();
+        guard.pending_retry = Some(pending);
+    }
+
+    fn journal_for_append<'a>(
+        &self,
+        slot: &'a mut Option<Journal>,
+        summary: &mut ScanSummary,
+    ) -> Option<&'a Journal> {
+        if slot.is_none() {
+            match self
+                .ctx
+                .state
+                .journal(self.ctx.config.probe_cache_flush_every)
+            {
+                Ok(handle) => *slot = Some(handle),
+                Err(_) => {
+                    summary.scan_errors += 1;
+                    return None;
+                }
+            }
         }
-        (self.ctx.on_published)();
-        summary
+        slot.as_ref()
+    }
+
+    fn retry_path_excluded(
+        &self,
+        root: &MediaRoot,
+        env_rules: &[Rule],
+        rel: &str,
+        size: u64,
+    ) -> bool {
+        if env_path_excluded(env_rules, rel, size) {
+            return true;
+        }
+        let mut state = new_walk_state(env_rules);
+        if let Some(resolved) = canonical_relative(root, Path::new(rel)) {
+            if let Some(parts) = path_part_refs(&resolved) {
+                if target_is_excluded(root, &mut state, &resolved, &parts, size) {
+                    return true;
+                }
+            }
+        }
+        let walk_result = Walk::default();
+        previous_excluded(root, env_rules, &walk_result, rel, size, &mut state)
     }
 
     pub fn mtime_changed(&self) -> bool {
@@ -629,72 +947,101 @@ impl Scanner {
             let path = if rel.is_empty() { "." } else { rel.as_str() };
             match root.dir().metadata(path) {
                 Ok(metadata) if mtime_from(&metadata) == *expected => {}
-                _ => return true,
+                Ok(_) => return true,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::NotFound
+                        || error.kind() == std::io::ErrorKind::PermissionDenied => {}
+                Err(_) => return true,
             }
         }
         false
     }
 
     pub fn run(&self) {
+        if self.ctx.stop.is_set() {
+            return;
+        }
+        let first = self.scan_once();
+        if self.ctx.stop.is_set() || first.aborted {
+            return;
+        }
+        let finished = Instant::now();
+        let mut schedule = Schedule {
+            full_pass: finished,
+            mtime_check: finished + self.ctx.config.mtime_check_interval,
+            failed_probes: self.failed_due_instant(),
+            write_retry: None,
+            write_delay: None,
+        };
+        self.after_full(&mut schedule, &first, finished);
         loop {
             if self.ctx.stop.is_set() {
                 return;
             }
-            let summary = self.scan_once();
-            if self.ctx.stop.is_set() || summary.aborted {
+            let (action, wait) = action_wait(&schedule, Instant::now());
+            if self.ctx.stop.wait(wait) {
                 return;
             }
-            let next_full = Instant::now()
-                + if !summary.roots_failed.is_empty() {
-                    Duration::from_secs(MISSING_RETRY_SEC).min(self.ctx.config.mtime_check_interval)
-                } else if summary.probe_failures > 0 {
-                    self.ctx
-                        .config
-                        .rescan_interval
-                        .min(self.ctx.config.probe_fail_retry + Duration::from_secs(5))
-                } else {
-                    self.ctx.config.rescan_interval
-                };
-            let mut next_mtime = Instant::now() + self.ctx.config.mtime_check_interval;
-            loop {
-                if self.ctx.stop.is_set() {
-                    return;
+            if self.ctx.stop.is_set() {
+                return;
+            }
+            match action {
+                ScanAction::FullPass => {
+                    let summary = self.scan_once();
+                    if self.ctx.stop.is_set() || summary.aborted {
+                        return;
+                    }
+                    self.after_full(&mut schedule, &summary, Instant::now());
                 }
-                let mut earliest = next_full.min(next_mtime);
-                if let Some(due) = self.failed_due_instant() {
-                    if due < earliest {
-                        earliest = due;
+                ScanAction::MtimeCheck => {
+                    let changed = self.mtime_changed();
+                    let finished = Instant::now();
+                    schedule.mtime_check = finished + self.ctx.config.mtime_check_interval;
+                    if changed {
+                        schedule.full_pass = finished;
                     }
                 }
-                let wait_duration = earliest.saturating_duration_since(Instant::now());
-                if self.ctx.stop.wait(wait_duration) {
-                    return;
-                }
-                if Instant::now() >= next_mtime {
-                    if self.mtime_changed() {
-                        break;
+                ScanAction::RetryFailed => {
+                    let summary = self.retry_failed_probes();
+                    if self.ctx.stop.is_set() || summary.aborted {
+                        return;
                     }
-                    next_mtime = Instant::now() + self.ctx.config.mtime_check_interval;
-                }
-                if let Some(due) = self.failed_due_instant() {
-                    if Instant::now() >= due {
-                        let retry = self.retry_failed_probes();
-                        if self.ctx.stop.is_set() || retry.aborted {
-                            return;
-                        }
-                        if !retry.published && retry.scan_errors > 0 {
-                            break;
-                        }
-                        if retry.published {
-                            next_mtime = Instant::now() + self.ctx.config.mtime_check_interval;
-                        }
-                        continue;
-                    }
-                }
-                if Instant::now() >= next_full {
-                    break;
+                    self.after_retry(&mut schedule, Instant::now());
                 }
             }
+        }
+    }
+
+    fn after_full(&self, schedule: &mut Schedule, summary: &ScanSummary, finished: Instant) {
+        schedule.failed_probes = self.failed_due_instant();
+        if self.write_failed.load(Ordering::Acquire) {
+            schedule.full_pass = finished;
+            schedule.write_failed(
+                ScanAction::FullPass,
+                finished,
+                self.ctx.config.mtime_check_interval,
+            );
+        } else {
+            schedule.write_succeeded();
+            schedule.full_pass = finished
+                + if summary.roots_failed.is_empty() {
+                    self.ctx.config.rescan_interval
+                } else {
+                    Duration::from_secs(MISSING_RETRY_SEC)
+                };
+        }
+    }
+
+    fn after_retry(&self, schedule: &mut Schedule, finished: Instant) {
+        schedule.failed_probes = self.failed_due_instant();
+        if self.write_failed.load(Ordering::Acquire) {
+            schedule.write_failed(
+                ScanAction::RetryFailed,
+                finished,
+                self.ctx.config.mtime_check_interval,
+            );
+        } else {
+            schedule.write_succeeded();
         }
     }
 
@@ -712,12 +1059,11 @@ impl Scanner {
 
     fn preserve_missing_root(
         &self,
-        writer: &mut CatalogWriter,
+        plan: &mut CatalogPlan,
         previous_index: &Index,
         kind: Kind,
         first_missing: &mut HashMap<Kind, Instant>,
         summary: &mut ScanSummary,
-        new_failed: &mut HashMap<(Kind, String), u64>,
     ) -> bool {
         let env_rules = parse_env(&self.ctx.config.exclude_dirs);
         let grace = self.ctx.config.root_missing_grace;
@@ -748,21 +1094,20 @@ impl Scanner {
             if env_path_excluded(&env_rules, rel, entry.size) {
                 continue;
             }
-            if let Some(record) = self.push_previous(writer, *entry) {
+            if let Some(record) = self.previous_record(*entry) {
+                plan.push_unchanged(record);
                 summary.preserved += 1;
-                note_failed(new_failed, &record);
                 kept = true;
             }
         }
         kept
     }
 
-    fn push_previous(&self, writer: &mut CatalogWriter, entry: Entry) -> Option<Record> {
+    fn previous_record(&self, entry: Entry) -> Option<Record> {
         let record = self.ctx.state.read_record(entry.offset).ok()?;
         if record.size != entry.size || record.mtime_ns != entry.mtime_ns {
             return None;
         }
-        writer.push(&record).ok()?;
         Some(record)
     }
 
@@ -792,20 +1137,12 @@ impl Scanner {
     fn failed_due_instant(&self) -> Option<Instant> {
         let guard = lock(&self.state);
         let mut earliest: Option<Instant> = None;
-        for (_, at_unix) in guard.failed.iter() {
-            let due_at = UNIX_EPOCH
-                .checked_add(Duration::from_secs(*at_unix))
-                .and_then(|base| base.checked_add(self.ctx.config.probe_fail_retry))?;
-            match due_at.duration_since(SystemTime::now()) {
-                Ok(remaining) => {
-                    let instant = Instant::now() + remaining;
-                    earliest = Some(match earliest {
-                        Some(current) if current <= instant => current,
-                        _ => instant,
-                    });
-                }
-                Err(_) => return Some(Instant::now()),
-            }
+        for (_, at) in guard.failed.iter() {
+            let instant = failed_due(*at, self.ctx.config.probe_fail_retry);
+            earliest = Some(match earliest {
+                Some(current) if current <= instant => current,
+                _ => instant,
+            });
         }
         earliest
     }
@@ -1451,25 +1788,147 @@ fn missing_within_grace(
     }
 }
 
-fn note_failed(failed: &mut HashMap<(Kind, String), u64>, record: &Record) {
-    if let ProbeOutcome::Failed { at_unix } = record.probe {
-        failed.insert((record.kind, record.path.clone()), at_unix);
+fn note_attempt(failed: &mut FailedMap, key: &(Kind, String)) {
+    failed.insert(key.clone(), FailedAt::Monotonic(Instant::now()));
+}
+
+fn note_probe_failure(summary: &mut ScanSummary, failed: &mut FailedMap, record: &Record) {
+    if matches!(&record.probe, ProbeOutcome::Failed { .. }) {
+        summary.probe_failures += 1;
+        failed.insert(
+            (record.kind, record.path.clone()),
+            FailedAt::Monotonic(Instant::now()),
+        );
     }
 }
 
-fn note_failure(
-    summary: &mut ScanSummary,
-    failed: &mut HashMap<(Kind, String), u64>,
-    record: &Record,
-) {
-    if matches!(record.probe, ProbeOutcome::Failed { .. }) {
-        summary.probe_failures += 1;
+fn reconcile_failed(failed: &mut FailedMap, plan: &CatalogPlan) {
+    let mut active = HashSet::new();
+    for record in &plan.records {
+        if let ProbeOutcome::Failed { at_unix } = &record.probe {
+            let key = (record.kind, record.path.clone());
+            active.insert(key.clone());
+            failed.entry(key).or_insert(FailedAt::Unix(*at_unix));
+        }
     }
-    note_failed(failed, record);
+    failed.retain(|key, _| active.contains(key));
+}
+
+fn failed_due(at: FailedAt, retry: Duration) -> Instant {
+    match at {
+        FailedAt::Unix(at_unix) => unix_due(at_unix, retry),
+        FailedAt::Monotonic(last) => last + retry,
+    }
+}
+
+fn unix_due(at_unix: u64, retry: Duration) -> Instant {
+    let due = UNIX_EPOCH
+        .checked_add(Duration::from_secs(at_unix))
+        .and_then(|base| base.checked_add(retry));
+    match due {
+        Some(due) => match due.duration_since(SystemTime::now()) {
+            Ok(remaining) => Instant::now() + remaining,
+            Err(_) => Instant::now(),
+        },
+        None => Instant::now(),
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(test)]
+mod schedule_tests {
+    use super::*;
+
+    fn schedule(now: Instant) -> Schedule {
+        Schedule {
+            full_pass: now + Duration::from_secs(60),
+            mtime_check: now + Duration::from_secs(30),
+            failed_probes: Some(now + Duration::from_secs(10)),
+            write_retry: None,
+            write_delay: None,
+        }
+    }
+
+    #[test]
+    fn next_action_uses_the_earliest_independent_clock() {
+        let now = Instant::now();
+        let mut schedule = schedule(now);
+        assert_eq!(
+            next_action(&schedule, now),
+            (ScanAction::RetryFailed, now + Duration::from_secs(10))
+        );
+        schedule.failed_probes = None;
+        assert_eq!(
+            next_action(&schedule, now),
+            (ScanAction::MtimeCheck, now + Duration::from_secs(30))
+        );
+        schedule.mtime_check = now + Duration::from_secs(90);
+        assert_eq!(
+            next_action(&schedule, now),
+            (ScanAction::FullPass, now + Duration::from_secs(60))
+        );
+    }
+
+    #[test]
+    fn write_retry_defers_writes_but_not_mtime_checks() {
+        let now = Instant::now();
+        let mut schedule = schedule(now);
+        schedule.full_pass = now;
+        schedule.failed_probes = Some(now);
+        schedule.write_retry = Some((ScanAction::FullPass, now + Duration::from_secs(60)));
+        assert_eq!(
+            next_action(&schedule, now),
+            (ScanAction::MtimeCheck, now + Duration::from_secs(30))
+        );
+        schedule.mtime_check = now + Duration::from_secs(120);
+        assert_eq!(
+            next_action(&schedule, now),
+            (ScanAction::FullPass, now + Duration::from_secs(60))
+        );
+    }
+
+    #[test]
+    fn action_wait_has_a_one_second_floor() {
+        let now = Instant::now();
+        let mut schedule = schedule(now);
+        schedule.failed_probes = Some(now);
+        assert_eq!(
+            action_wait(&schedule, now),
+            (ScanAction::RetryFailed, MIN_ACTION_WAIT)
+        );
+    }
+
+    #[test]
+    fn write_backoff_doubles_caps_and_resets() {
+        let now = Instant::now();
+        let mut schedule = schedule(now);
+        let maximum = Duration::from_secs(150);
+        schedule.write_failed(ScanAction::FullPass, now, maximum);
+        assert_eq!(
+            schedule.write_retry,
+            Some((ScanAction::FullPass, now + Duration::from_secs(60)))
+        );
+        schedule.write_failed(ScanAction::FullPass, now + Duration::from_secs(60), maximum);
+        assert_eq!(
+            schedule.write_retry,
+            Some((ScanAction::FullPass, now + Duration::from_secs(180)))
+        );
+        schedule.write_failed(
+            ScanAction::FullPass,
+            now + Duration::from_secs(180),
+            maximum,
+        );
+        assert_eq!(
+            schedule.write_retry,
+            Some((ScanAction::FullPass, now + Duration::from_secs(330)))
+        );
+        schedule.write_succeeded();
+        assert_eq!(schedule.write_retry, None);
+        assert_eq!(schedule.write_delay, None);
+    }
 }
