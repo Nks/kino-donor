@@ -101,6 +101,11 @@ def fd_count() -> int:
     return len(entries)
 
 
+def rss_values() -> tuple[int, int]:
+    status = Path("/proc/1/status")
+    return read_stat(status, "VmRSS:") * 1024, read_stat(status, "VmHWM:") * 1024
+
+
 def main() -> int:
     try:
         if len(sys.argv) == 3 and sys.argv[1] == "cgroup":
@@ -114,10 +119,14 @@ def main() -> int:
         if len(sys.argv) == 2 and sys.argv[1] == "fd":
             print(fd_count())
             return 0
+        if len(sys.argv) == 2 and sys.argv[1] == "rss":
+            rss, peak = rss_values()
+            print(f"rss={rss}\nrss_peak={peak}")
+            return 0
     except Exception as exc:
         print(f"metrics reader failed: {exc}", file=sys.stderr)
         return 1
-    print("usage: metrics.py cgroup FULL_CONTAINER_ID | metrics.py fd", file=sys.stderr)
+    print("usage: metrics.py cgroup FULL_CONTAINER_ID | metrics.py fd | metrics.py rss", file=sys.stderr)
     return 2
 
 

@@ -22,7 +22,7 @@ if [ "$MODE" != python ] && [ "$MODE" != rust ]; then
     exit 2
 fi
 
-DOCKER_CONTEXT=${DOCKER_CONTEXT:-default}
+DOCKER_CONTEXT=${DOCKER_CONTEXT:-$(docker context show)}
 PREFIX=${E2E_NAME:-kino-donor-e2e}
 RUN_ID="$$-$(date +%s)"
 BASE="$PREFIX-$RUN_ID"
@@ -47,6 +47,16 @@ CLEANUP_FAILED=0
 CLEANUP_DONE=0
 READONLY_RANGE_OK=0
 AGENT_NUMBER=0
+LIBRARY=${E2E_SOAK_LIBRARY:-0}
+RSS_IDLE_LIMIT=15000000
+RSS_PEAK_LIMIT=25000000
+
+case "$LIBRARY" in
+    ''|*[!0-9]*)
+        printf 'library size must be a number of files\n' >&2
+        exit 2
+        ;;
+esac
 
 docker_cmd() {
     docker --context "$DOCKER_CONTEXT" "$@"
@@ -342,9 +352,9 @@ create_agent() {
             --cap-drop ALL \
             --security-opt no-new-privileges \
             --user 1000:1000 \
-            --tmpfs /tmp:size=64m,noexec,nosuid,nodev \
-            --memory 256m \
-            --memory-swap 256m \
+            --tmpfs /tmp:size=96m,noexec,nosuid,nodev \
+            --memory 448m \
+            --memory-swap 448m \
             --cpus 2.0 \
             --pids-limit 128
         docker_cmd create --name "$AGENT" --network "$NET" --network-alias agent \
@@ -353,6 +363,7 @@ create_agent() {
             --volume "$CERT_VOL:/certs:ro" \
             -e HUB_URL=https://hub:8443 -e DONOR_TOKEN="$TOKEN" \
             -e HUB_CA_FILE=/certs/ca.crt -e STATE_DIR=/state -e TMPDIR=/tmp \
+            -e CHILD_MEMORY_LIMIT_MB=320 \
             -e MOVIES_DIR=/media/movies -e TV_DIR=/media/tv -e EXCLUDE_DIRS=excluded \
             -e POOL_SIZE=8 -e MAX_ACTIVE_TRANSFERS=8 -e MAX_SUB_EXTRACTIONS=2 \
             -e HEARTBEAT_INTERVAL_SEC=10 -e RESCAN_INTERVAL_SEC=86400 \
@@ -443,6 +454,48 @@ read_open_files() {
     return 0
 }
 
+read_rss() {
+    if ! metrics_text=$(docker_cmd exec "$FD_HELPER" python3 /metrics.py rss 2>"$SCRATCH/rss-error.log"); then
+        printf 'FAIL soak RSS: /proc/1/status unreadable\n'
+        RESULT=1
+        return 1
+    fi
+    METRIC_RSS=$(metric_field rss)
+    METRIC_HWM=$(metric_field rss_peak)
+    for metric_value in "$METRIC_RSS" "$METRIC_HWM"; do
+        case "$metric_value" in
+            ''|*[!0-9]*)
+                printf 'FAIL soak RSS: invalid value\n'
+                RESULT=1
+                return 1
+                ;;
+        esac
+    done
+    return 0
+}
+
+judge_rss() {
+    if [ "$MODE" = python ]; then
+        printf 'ok soak %s: %s bytes (budget %s, not judged for Python)\n' "$1" "$2" "$3"
+    elif [ "$2" -lt "$3" ]; then
+        printf 'ok soak %s: %s bytes (budget %s)\n' "$1" "$2" "$3"
+    else
+        printf 'FAIL soak %s: %s bytes (budget %s)\n' "$1" "$2" "$3"
+        RESULT=1
+    fi
+}
+
+make_library() {
+    run_delay_helper "python3 -c '
+import os
+for number in range($LIBRARY):
+    show = \"Example Show %03d\" % (number // 20)
+    folder = \"/media/tv/\" + show + \"/Season 01\"
+    os.makedirs(folder, exist_ok=True)
+    os.link(\"/media/movies/film.mkv\", \"%s/%s - S01E%02d.mkv\" % (folder, show, number % 20 + 1))
+'"
+}
+
 progress_value() {
     printf '%s\n' "$1" | awk -v column="$2" 'NF >= column { print $column; exit }'
 }
@@ -511,6 +564,11 @@ run_soak() {
     peak_total=$METRIC_PEAK
     peak_anon=$METRIC_ANON
     open_start=$OPEN_COUNT
+    if ! read_rss; then
+        exit 1
+    fi
+    idle_rss=$METRIC_RSS
+    idle_hwm=$METRIC_HWM
     cpu_start=$METRIC_CPU
     printf 'ok soak setup: idle total=%s anon=%s bytes\n' "$idle_total" "$idle_anon"
     if ! docker_cmd exec -d "$RUNNER" sh /detached.sh soak-load soak \
@@ -589,6 +647,9 @@ run_soak() {
     if ! read_open_files; then
         exit 1
     fi
+    if ! read_rss; then
+        exit 1
+    fi
     cpu_end=$METRIC_CPU
     final_total=$METRIC_TOTAL
     final_anon=$METRIC_ANON
@@ -614,6 +675,10 @@ run_soak() {
     printf 'ok soak idle memory: total=%s anon=%s bytes\n' "$idle_total" "$idle_anon"
     printf 'ok soak peak memory: total=%s anon=%s bytes high-water=%s\n' "$peak_total" "$peak_anon" "$final_peak"
     printf 'ok soak memory without file cache: idle=%s peak=%s bytes\n' "$idle_used" "$peak_used"
+    printf 'ok soak RSS: idle=%s end=%s high-water before load=%s after load=%s bytes\n' \
+        "$idle_rss" "$METRIC_RSS" "$idle_hwm" "$METRIC_HWM"
+    judge_rss "idle RSS, $LIBRARY extra files" "$idle_rss" "$RSS_IDLE_LIMIT"
+    judge_rss "peak RSS, $streams streams" "$METRIC_HWM" "$RSS_PEAK_LIMIT"
     printf 'ok soak CPU per 100 MB/s: %s CPU seconds\n' "$cpu_per"
     printf 'ok soak open files: start=%s end=%s\n' "$open_start" "$open_end"
     return 0
@@ -649,6 +714,9 @@ docker_cmd cp "$SCRIPT_DIR/media.sh" "$MEDIA:/media.sh" || die 'could not copy m
 docker_cmd start "$MEDIA" >/dev/null || die 'could not start media generator'
 media_rc=$(docker_cmd wait "$MEDIA") || die 'media generator did not finish'
 [ "$media_rc" = 0 ] || die "media generator exited $media_rc"
+if [ "$LIBRARY" -gt 0 ]; then
+    make_library || die 'could not create the library'
+fi
 
 docker_cmd create --name "$HUB" --network "$NET" --network-alias hub \
     --volume "$CERT_VOL:/certs" --volume "$FIX_VOL:/fixtures:ro" \
@@ -666,7 +734,7 @@ docker_cmd cp "$SCRIPT_DIR/detached.sh" "$RUNNER:/detached.sh" || die 'could not
 docker_cmd start "$RUNNER" >/dev/null || die 'could not start scenario container'
 
 create_agent 0 || die 'could not start donor agent'
-if ! docker_cmd exec "$RUNNER" python3 /scenario.py ready \
+if ! docker_cmd exec "$RUNNER" python3 /scenario.py ready --library "$LIBRARY" \
     --hub https://hub:8443 --ca /certs/ca.crt --manifest /fixtures/manifest.json; then
     die 'donor agent did not become ready'
 fi
