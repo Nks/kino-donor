@@ -363,6 +363,7 @@ enum HttpResponse {
         paused: bool,
         hub_url: Option<String>,
     },
+    Raw(&'static str),
     Status(u16),
     Redirect,
     Transport,
@@ -426,6 +427,15 @@ fn start_http_server_on(
                             text.push_str(&format!(",\"hub_url\":\"{url}\""));
                         }
                         text.push('}');
+                        let _ = tls.write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{text}",
+                                text.len()
+                            )
+                            .as_bytes(),
+                        );
+                    }
+                    HttpResponse::Raw(text) => {
                         let _ = tls.write_all(
                             format!(
                                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{text}",
@@ -835,6 +845,37 @@ fn hub_heartbeat_body_matches_publish_file() {
     let parsed: serde_json::Value = serde_json::from_slice(&requests[1].body).unwrap();
     assert!(parsed.get("items").is_none());
     assert_eq!(parsed["scanning"], true);
+}
+
+#[test]
+fn hub_heartbeat_paused_counts_by_truth_value() {
+    let cert = make_cert();
+    for (body, expected) in [
+        (r#"{"paused":true}"#, true),
+        (r#"{"paused":1}"#, true),
+        (r#"{"paused":0.5}"#, true),
+        (r#"{"paused":"true"}"#, true),
+        (r#"{"paused":"false"}"#, true),
+        (r#"{"paused":[0]}"#, true),
+        (r#"{"paused":{"a":1}}"#, true),
+        (r#"{"paused":false}"#, false),
+        (r#"{"paused":0}"#, false),
+        (r#"{"paused":0.0}"#, false),
+        (r#"{"paused":""}"#, false),
+        (r#"{"paused":null}"#, false),
+        (r#"{"paused":[]}"#, false),
+        (r#"{"paused":{}}"#, false),
+        ("{}", false),
+        ("[]", false),
+        ("not json", false),
+    ] {
+        let (port, _captured) = start_http_server(&cert, HttpResponse::Raw(body));
+        let cfg = make_config("127.0.0.1", port, Some(cert.ca_file.clone()));
+        let tls = tls_for(&cfg);
+        let client = HubClient::new(&cfg, &tls);
+        let reply = client.heartbeat(&Heartbeat::default(), None).unwrap();
+        assert_eq!(reply.paused, expected, "body: {body}");
+    }
 }
 
 #[test]

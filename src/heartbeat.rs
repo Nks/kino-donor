@@ -342,10 +342,8 @@ fn perform_beat(ctx: &HeartbeatCtx<'_>, state: &mut BeatState) {
     if ctx.stop.is_set() {
         return;
     }
-    let current = (ctx.publish)();
-    if current.is_some() {
-        ctx.shared.finish_scan();
-    }
+    let scanning = ctx.shared.scanning();
+    let current = if scanning { None } else { (ctx.publish)() };
     let observed = observed_mbps(ctx);
     let now = Instant::now();
     let sent = state.catalog.snapshot_for_heartbeat(
@@ -356,7 +354,7 @@ fn perform_beat(ctx: &HeartbeatCtx<'_>, state: &mut BeatState) {
     let heartbeat = Heartbeat {
         pledged_mbps: ctx.settings.pledged_mbps,
         rtt_ms: state.last_rtt_ms,
-        scanning: ctx.shared.scanning(),
+        scanning,
         observed_mbps: observed,
     };
     if ctx.stop.is_set() {

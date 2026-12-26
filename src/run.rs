@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::app::App;
 use crate::catalog::ids::{self, merge};
-use crate::catalog::scan::{ScanCtx, Scanner};
+use crate::catalog::scan::{ScanCtx, ScanSummary, Scanner};
 use crate::catalog::state::StateDir;
 use crate::config::{Config, LandlockMode as ConfigLandlockMode, LogFormat};
 use crate::fsroot::{MediaRoot, Roots};
@@ -31,6 +31,7 @@ use crate::shutdown::install_signal_handlers;
 use crate::types::{Kind, ProbeOutcome, ProviderIds};
 
 const POOL_STOP_TIMEOUT: Duration = Duration::from_secs(8);
+const FIRST_SCAN_RETRY: Duration = Duration::from_secs(60);
 
 struct RunLogger {
     inner: logging::Logger,
@@ -105,7 +106,7 @@ pub fn run() -> ExitCode {
     let (config, warnings) = match Config::from_env() {
         Ok(config) => config,
         Err(error) => {
-            eprintln!("configuration error: {}", error.variable);
+            eprintln!("Configuration error: {error}");
             return ExitCode::from(2);
         }
     };
@@ -145,14 +146,23 @@ pub fn run() -> ExitCode {
         return ExitCode::from(1);
     }
 
+    log::info!("{}", start_line(app.as_ref()));
+
     let shared_heartbeat = Arc::new(SharedHeartbeat::new());
     let wake_signal = Arc::new(WakeSignal::new());
     let active_tunnels = Arc::new(ActiveTunnels::new());
     let pool_slot: Arc<Mutex<Option<PoolHandle>>> = Arc::new(Mutex::new(None));
-    let scanner = make_scanner(&app, &shared_heartbeat, &wake_signal, &pool_slot);
+    let scanned = scanned_callback(&shared_heartbeat, &wake_signal, &pool_slot);
+    let scanner = make_scanner(&app, &scanned);
+    let scanner_app = Arc::clone(&app);
+    let scanner_shared = Arc::clone(&shared_heartbeat);
     let _scanner_thread = match thread::Builder::new()
         .name("catalog-scanner".to_owned())
-        .spawn(move || scanner.run())
+        .spawn(move || {
+            if first_scan_done(&scanner, &scanner_app, &scanner_shared, scanned.as_ref()) {
+                scanner.run();
+            }
+        })
     {
         Ok(handle) => handle,
         Err(error) => {
@@ -223,7 +233,9 @@ pub fn run() -> ExitCode {
 
     let housekeeping_handlers = HeartbeatHandlers::new(&heartbeat_shared);
     heartbeat::housekeeping(housekeeping_handlers.ctx(&heartbeat_shared));
-    finish_shutdown(app.as_ref(), &pool);
+    if finish_shutdown(app.as_ref(), &pool) {
+        log::info!("Donor agent stopped cleanly");
+    }
     ExitCode::SUCCESS
 }
 
@@ -254,20 +266,83 @@ fn allow_root_env() -> bool {
     std::env::var_os("ALLOW_ROOT").is_some_and(|value| value.as_os_str() == "1")
 }
 
-fn make_scanner(
-    app: &Arc<App>,
+fn start_line(app: &App) -> String {
+    let config = app.cfg.as_ref();
+    format!(
+        "Starting Vas3k.Kino donor agent {} -> {} (pool={}, limit={:.1} Mbps [{}], max_transfers={}, rescan={}s, mtime={}s)",
+        env!("CARGO_PKG_VERSION"),
+        config.hub.host,
+        config.pool_size,
+        config.pledged_mbps,
+        if app.limiter.enabled() { "ON" } else { "OFF" },
+        config.max_active_transfers,
+        config.rescan_interval.as_secs(),
+        config.mtime_check_interval.as_secs(),
+    )
+}
+
+fn scanned_callback(
     shared_heartbeat: &Arc<SharedHeartbeat>,
     wake_signal: &Arc<WakeSignal>,
     pool_slot: &Arc<Mutex<Option<PoolHandle>>>,
-) -> Scanner {
+) -> Arc<TickHandler> {
+    let shared = Arc::clone(shared_heartbeat);
+    let wake = Arc::clone(wake_signal);
+    let pool_slot = Arc::clone(pool_slot);
+    Arc::new(move || {
+        shared.finish_scan();
+        wake.notify();
+        let pool = lock(&pool_slot).clone();
+        if let Some(pool) = pool {
+            pool.notify();
+        }
+    })
+}
+
+fn first_scan_done(
+    scanner: &Scanner,
+    app: &App,
+    shared: &SharedHeartbeat,
+    scanned: &TickHandler,
+) -> bool {
+    if !app.index.is_ready() {
+        return true;
+    }
+    loop {
+        let summary = scanner.scan_once();
+        if summary.aborted || app.stop.is_set() {
+            return false;
+        }
+        if !shared.scanning() {
+            return true;
+        }
+        if saved_catalog_confirmed(app, &summary) {
+            scanned();
+            return true;
+        }
+        if app
+            .stop
+            .wait(FIRST_SCAN_RETRY.min(app.cfg.mtime_check_interval))
+        {
+            return false;
+        }
+    }
+}
+
+fn saved_catalog_confirmed(app: &App, summary: &ScanSummary) -> bool {
+    let root_present = Kind::ALL
+        .into_iter()
+        .any(|kind| app.roots.get(kind).is_some());
+    let nothing_unsaved = summary.items > 0 || summary.found == 0;
+    root_present && nothing_unsaved && summary.items == app.index.load().len()
+}
+
+fn make_scanner(app: &Arc<App>, scanned: &Arc<TickHandler>) -> Scanner {
     let config = Arc::clone(&app.cfg);
     let probe_config = Arc::clone(&app.cfg);
     let ids = provider_ids(Arc::clone(&app.cfg));
     let roots = Roots::open(app.cfg.as_ref());
-    let begin_shared = Arc::clone(shared_heartbeat);
-    let published_shared = Arc::clone(shared_heartbeat);
-    let published_wake = Arc::clone(wake_signal);
-    let published_pool = Arc::clone(pool_slot);
+    let published = Arc::clone(scanned);
     let transfers = app.transfers.clone();
     Scanner::new(ScanCtx {
         config,
@@ -278,19 +353,10 @@ fn make_scanner(
         probe: Box::new(move |file: File| -> ProbeOutcome {
             probe::probe(probe_config.as_ref(), file)
         }),
-        begin_pass: Box::new(move || {
-            begin_shared.scanning.store(true, Ordering::Release);
-        }),
+        begin_pass: Box::new(|| {}),
         provider_ids: Box::new(ids),
         transfers_in_use: Box::new(move || transfers.in_use()),
-        on_published: Box::new(move || {
-            published_shared.finish_scan();
-            published_wake.notify();
-            let pool = lock(&published_pool).clone();
-            if let Some(pool) = pool {
-                pool.notify();
-            }
-        }),
+        on_published: Box::new(move || published()),
     })
 }
 
@@ -448,14 +514,17 @@ impl HeartbeatHandlers {
     }
 }
 
-fn finish_shutdown(app: &App, pool: &PoolHandle) {
+fn finish_shutdown(app: &App, pool: &PoolHandle) -> bool {
     app.stop.request();
-    if !pool.wait_stopped(POOL_STOP_TIMEOUT) {
+    let stopped = pool.wait_stopped(POOL_STOP_TIMEOUT);
+    if !stopped {
         log::warn!("hub pool did not stop within 8 seconds");
     }
-    if let Err(error) = app.usage.flush() {
+    let flushed = app.usage.flush();
+    if let Err(error) = &flushed {
         log::warn!("could not flush usage counters: {error}");
     }
+    stopped && flushed.is_ok()
 }
 
 fn enforce(config: &Config) -> io::Result<Enforced> {

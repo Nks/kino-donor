@@ -31,7 +31,8 @@ struct AgentShared {
     command_index: AtomicUsize,
     range_response: Mutex<Option<Vec<u8>>>,
     error_responses: Mutex<Vec<Vec<u8>>>,
-    heartbeat_body: Mutex<Option<Vec<u8>>>,
+    heartbeat_bodies: Mutex<Vec<(Instant, Vec<u8>)>>,
+    reject_heartbeats: AtomicBool,
     catalog_seen: AtomicBool,
     hold: AtomicBool,
     heartbeats: AtomicUsize,
@@ -65,7 +66,8 @@ impl AgentHub {
             command_index: AtomicUsize::new(0),
             range_response: Mutex::new(None),
             error_responses: Mutex::new(Vec::new()),
-            heartbeat_body: Mutex::new(None),
+            heartbeat_bodies: Mutex::new(Vec::new()),
+            reject_heartbeats: AtomicBool::new(false),
             catalog_seen: AtomicBool::new(false),
             hold: AtomicBool::new(hold),
             heartbeats: AtomicUsize::new(0),
@@ -112,7 +114,20 @@ impl AgentHub {
     }
 
     fn heartbeat_body(&self) -> Option<Vec<u8>> {
-        lock(&self.shared.heartbeat_body).clone()
+        lock(&self.shared.heartbeat_bodies)
+            .last()
+            .map(|(_, body)| body.clone())
+    }
+
+    fn heartbeats(&self) -> Vec<(Instant, serde_json::Value)> {
+        lock(&self.shared.heartbeat_bodies)
+            .iter()
+            .map(|(at, body)| (*at, serde_json::from_slice(body).unwrap()))
+            .collect()
+    }
+
+    fn reject_heartbeats(&self) {
+        self.shared.reject_heartbeats.store(true, Ordering::Release);
     }
 
     fn heartbeat_count(&self) -> usize {
@@ -195,8 +210,15 @@ fn handle_connection(
         if contains(&body, b"movie.mkv") && contains(&body, b"\"items\"") {
             shared.catalog_seen.store(true, Ordering::Release);
         }
-        *lock(&shared.heartbeat_body) = Some(body);
-        write_response(&mut tls, br#"{"paused":false}"#);
+        lock(&shared.heartbeat_bodies).push((Instant::now(), body));
+        if shared.reject_heartbeats.load(Ordering::Acquire) {
+            let _ = tls.write_all(
+                b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            let _ = tls.flush();
+        } else {
+            write_response(&mut tls, br#"{"paused":false}"#);
+        }
         lock(&shared.sockets).remove(&id);
         return;
     }
@@ -883,4 +905,311 @@ fn saved_index_serves_while_the_first_rescan_is_blocked() {
     assert!(served, "saved index was not served during the rescan");
     assert!(scan_was_blocked, "rescan ended before the range arrived");
     assert!(status.success(), "restarted agent exit status was {status}");
+}
+
+struct GatedProbe {
+    root: PathBuf,
+    script: PathBuf,
+    gates: Vec<std::fs::File>,
+}
+
+impl GatedProbe {
+    fn new(dirs: &AgentDirs) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = dirs.movies.parent().unwrap().to_path_buf();
+        let script = root.join("gated-probe.sh");
+        let text = format!(
+            "#!/bin/sh\ncd '{}'\nn=1\nwhile [ -e started.$n ]; do n=$((n+1)); done\n: > started.$n\nread -r _ < gate.$n\nexit 1\n",
+            root.display()
+        );
+        std::fs::write(&script, text).unwrap();
+        let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&script, permissions).unwrap();
+        let gates = (1..=2)
+            .map(|run| {
+                let gate = root.join(format!("gate.{run}"));
+                assert!(
+                    Command::new("mkfifo")
+                        .arg(&gate)
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&gate)
+                    .unwrap()
+            })
+            .collect();
+        Self {
+            root,
+            script,
+            gates,
+        }
+    }
+
+    fn wait_started(&self, run: usize) -> bool {
+        let started = self.root.join(format!("started.{run}"));
+        wait_until(|| started.exists(), Duration::from_secs(10))
+    }
+
+    fn release(&self, run: usize) {
+        (&self.gates[run - 1]).write_all(b"\n").unwrap();
+    }
+}
+
+fn item_paths(heartbeat: &serde_json::Value) -> Option<String> {
+    heartbeat.get("items").map(serde_json::Value::to_string)
+}
+
+fn is_scanning(heartbeat: &serde_json::Value) -> bool {
+    heartbeat["scanning"].as_bool().unwrap()
+}
+
+fn save_first_catalog(dirs: &AgentDirs, cert: &TestCert) {
+    let hub = AgentHub::start(cert);
+    let mut agent = spawn_agent(dirs, &hub, cert, &[]);
+    assert!(
+        wait_until(|| hub.catalog_seen(), Duration::from_secs(25)),
+        "initial catalog was not saved"
+    );
+    let (status, _, _) = stop_agent(&mut agent);
+    assert!(status.success(), "initial agent exit status was {status}");
+}
+
+#[test]
+fn restart_keeps_the_old_catalog_private_until_the_first_scan_ends() {
+    let cert = make_cert();
+    let dirs = AgentDirs::new();
+    std::fs::create_dir(dirs.movies.join("Private")).unwrap();
+    std::fs::write(
+        dirs.movies.join("Private/secret.mkv"),
+        vec![b'z'; FILE_SIZE],
+    )
+    .unwrap();
+    save_first_catalog(&dirs, &cert);
+    let saved = std::fs::read_to_string(dirs.state.join("publish.v1.json")).unwrap();
+    assert!(saved.contains("secret.mkv"));
+
+    std::fs::write(dirs.movies.join("slow.mkv"), vec![b'y'; FILE_SIZE]).unwrap();
+    let probe = GatedProbe::new(&dirs);
+    let hub = AgentHub::start(&cert);
+    let mut agent = spawn_agent(
+        &dirs,
+        &hub,
+        &cert,
+        &[
+            ("EXCLUDE_DIRS", "Private"),
+            ("FFPROBE_PATH", probe.script.to_str().unwrap()),
+            ("PROBE_TIMEOUT_SEC", "60"),
+        ],
+    );
+    assert!(probe.wait_started(1), "first scan did not start");
+    assert!(
+        wait_until(|| hub.heartbeats().len() == 1, Duration::from_secs(5)),
+        "no heartbeat during the first scan"
+    );
+    assert!(
+        wait_until(|| hub.range_response().is_some(), Duration::from_secs(10)),
+        "saved catalog was not served during the first scan"
+    );
+    std::fs::write(dirs.movies.join("second.mkv"), vec![b'w'; FILE_SIZE]).unwrap();
+    let during_first = hub.heartbeats();
+    probe.release(1);
+
+    let released = wait_until(
+        || hub.heartbeats().len() > during_first.len(),
+        Duration::from_secs(5),
+    );
+    assert!(released, "the finished scan did not wake the heartbeat");
+    assert!(probe.wait_started(2), "second scan did not start");
+    let before = hub.heartbeats().len();
+    assert!(
+        wait_until(|| hub.heartbeats().len() > before, Duration::from_secs(15)),
+        "no heartbeat during the second scan"
+    );
+    probe.release(2);
+    assert!(
+        wait_until(
+            || hub
+                .heartbeats()
+                .iter()
+                .any(|(_, body)| item_paths(body).is_some_and(|items| items.contains("second.mkv"))),
+            Duration::from_secs(5)
+        ),
+        "the second scan was not published"
+    );
+    let (status, _, _) = stop_agent(&mut agent);
+    assert!(status.success(), "agent exit status was {status}");
+
+    for (_, body) in &during_first {
+        assert!(is_scanning(body));
+        assert!(item_paths(body).is_none());
+    }
+    let heartbeats = hub.heartbeats();
+    let after_first = &heartbeats[during_first.len()..];
+    assert!(after_first.iter().all(|(_, body)| !is_scanning(body)));
+    let first_items = item_paths(&after_first[0].1).unwrap();
+    assert!(first_items.contains("movie.mkv") && first_items.contains("slow.mkv"));
+    assert!(!first_items.contains("second.mkv"));
+    assert!(
+        heartbeats
+            .iter()
+            .all(|(_, body)| !body.to_string().contains("secret.mkv"))
+    );
+}
+
+#[test]
+fn restart_without_changes_releases_the_saved_catalog() {
+    let cert = make_cert();
+    let dirs = AgentDirs::new();
+    save_first_catalog(&dirs, &cert);
+    let hub = AgentHub::start(&cert);
+    let mut agent = spawn_agent(&dirs, &hub, &cert, &[]);
+    let released = wait_until(
+        || {
+            hub.heartbeats()
+                .iter()
+                .any(|(_, body)| !is_scanning(body))
+        },
+        Duration::from_secs(5),
+    );
+    let (status, _, _) = stop_agent(&mut agent);
+    assert!(status.success(), "agent exit status was {status}");
+    assert!(released, "an unchanged first scan did not end scanning");
+    let heartbeats = hub.heartbeats();
+    let first_done = heartbeats
+        .iter()
+        .position(|(_, body)| !is_scanning(body))
+        .unwrap();
+    assert!(
+        heartbeats[..first_done]
+            .iter()
+            .all(|(_, body)| item_paths(body).is_none())
+    );
+    assert!(
+        item_paths(&heartbeats[first_done].1)
+            .unwrap()
+            .contains("movie.mkv")
+    );
+}
+
+#[test]
+fn failing_hub_gets_one_early_heartbeat_per_scan() {
+    let cert = make_cert();
+    let dirs = AgentDirs::new();
+    let probe = GatedProbe::new(&dirs);
+    let hub = AgentHub::start(&cert);
+    hub.reject_heartbeats();
+    let mut agent = spawn_agent(
+        &dirs,
+        &hub,
+        &cert,
+        &[
+            ("FFPROBE_PATH", probe.script.to_str().unwrap()),
+            ("PROBE_TIMEOUT_SEC", "60"),
+        ],
+    );
+    assert!(probe.wait_started(1), "first scan did not start");
+    assert!(
+        wait_until(|| hub.heartbeats().len() == 1, Duration::from_secs(5)),
+        "first heartbeat did not arrive"
+    );
+    thread::sleep(Duration::from_secs(2));
+    assert_eq!(hub.heartbeats().len(), 1);
+    probe.release(1);
+    let early = wait_until(|| hub.heartbeats().len() == 2, Duration::from_secs(4));
+    let regular = wait_until(|| hub.heartbeats().len() == 4, Duration::from_secs(25));
+    let (status, _, _) = stop_agent(&mut agent);
+    assert!(status.success(), "agent exit status was {status}");
+    assert!(early, "the finished scan did not wake the heartbeat");
+    assert!(regular, "heartbeats stopped after failures");
+    let times = hub
+        .heartbeats()
+        .iter()
+        .map(|(at, _)| *at)
+        .collect::<Vec<_>>();
+    for pair in times[1..].windows(2) {
+        assert!(
+            pair[1].duration_since(pair[0]) >= Duration::from_millis(9_500),
+            "a failing hub was asked again within the interval"
+        );
+    }
+}
+
+#[test]
+fn start_and_clean_stop_are_logged_without_the_token() {
+    let cert = make_cert();
+    let dirs = AgentDirs::new();
+    let hub = AgentHub::start(&cert);
+    let mut agent = spawn_agent(
+        &dirs,
+        &hub,
+        &cert,
+        &[
+            ("LOG_LEVEL", "info"),
+            ("POOL_SIZE", "3"),
+            ("PLEDGED_MBPS", "250"),
+            ("RATE_LIMIT_ENABLED", "1"),
+            ("MAX_ACTIVE_TRANSFERS", "5"),
+            ("RESCAN_INTERVAL_SEC", "7200"),
+            ("MTIME_CHECK_INTERVAL_SEC", "900"),
+        ],
+    );
+    assert!(
+        wait_until(|| hub.catalog_seen(), Duration::from_secs(25)),
+        "catalog was not sent to the hub"
+    );
+    let (status, stdout, stderr) = stop_agent(&mut agent);
+    assert!(status.success(), "agent exit status was {status}");
+    let expected = format!(
+        "INFO Starting Vas3k.Kino donor agent {} -> 127.0.0.1 (pool=3, limit=250.0 Mbps [ON], max_transfers=5, rescan=7200s, mtime=900s)",
+        env!("CARGO_PKG_VERSION")
+    );
+    assert_eq!(
+        stdout.lines().filter(|line| line.ends_with(&expected)).count(),
+        1,
+        "stdout: {stdout}"
+    );
+    assert!(
+        stdout
+            .trim_end()
+            .ends_with("INFO Donor agent stopped cleanly"),
+        "stdout: {stdout}"
+    );
+    assert!(!stdout.contains(TOKEN) && !stderr.contains(TOKEN));
+}
+
+#[test]
+fn configuration_errors_name_the_variable_and_the_reason() {
+    let cert = make_cert();
+    let dirs = AgentDirs::new();
+    let hub = AgentHub::start(&cert);
+    for (name, value, expected) in [
+        (
+            "HEARTBEAT_INTERVAL_SEC",
+            "soon",
+            "Configuration error: HEARTBEAT_INTERVAL_SEC: expected a number",
+        ),
+        (
+            "DONOR_TOKEN",
+            "sensitive value!",
+            "Configuration error: DONOR_TOKEN: contains disallowed characters",
+        ),
+        (
+            "HUB_URL",
+            "https://user:sensitive@hub.example",
+            "Configuration error: HUB_URL: invalid authority or userinfo",
+        ),
+    ] {
+        let mut agent = spawn_agent(&dirs, &hub, &cert, &[(name, value)]);
+        let status = wait_for_child(&mut agent.child, Duration::from_secs(10));
+        let (stdout, stderr) = child_output(&mut agent);
+        assert_eq!(status.code(), Some(2));
+        assert_eq!(stderr.trim_end(), expected);
+        assert!(!stdout.contains("sensitive"));
+    }
 }
