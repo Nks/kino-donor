@@ -1,8 +1,9 @@
+use std::collections::HashMap;
 use std::fs::File;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -11,7 +12,7 @@ use crate::app::App;
 use crate::catalog::ids::{self, merge};
 use crate::catalog::scan::{ScanCtx, Scanner};
 use crate::catalog::state::StateDir;
-use crate::config::{Config, LandlockMode as ConfigLandlockMode};
+use crate::config::{Config, LandlockMode as ConfigLandlockMode, LogFormat};
 use crate::fsroot::{MediaRoot, Roots};
 use crate::health;
 use crate::heartbeat::{
@@ -21,7 +22,7 @@ use crate::heartbeat::{
 };
 use crate::hub::http::HubClient;
 use crate::hub::pool::{BoolCallback, PoolHandle, Supervisor, SupervisorCtx, TunnelHandler};
-use crate::hub::tunnel::TlsSetup;
+use crate::hub::tunnel::{TlsSetup, TunnelCloser};
 use crate::landlock::{self, Enforced, Policy};
 use crate::logging;
 use crate::media::{probe, sandbox, subs};
@@ -30,6 +31,71 @@ use crate::shutdown::install_signal_handlers;
 use crate::types::{Kind, ProbeOutcome, ProviderIds};
 
 const POOL_STOP_TIMEOUT: Duration = Duration::from_secs(8);
+
+struct RunLogger {
+    inner: logging::Logger,
+    access_log: bool,
+    format: LogFormat,
+}
+
+static RUN_LOGGER: std::sync::OnceLock<RunLogger> = std::sync::OnceLock::new();
+
+impl log::Log for RunLogger {
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        (self.access_log && access_record(metadata))
+            || log::Log::enabled(&self.inner, metadata)
+    }
+
+    fn log(&self, record: &log::Record) {
+        if self.access_log && access_record(record.metadata()) {
+            let message = record.args().to_string();
+            if message.starts_with("access ")
+                && !log::Log::enabled(&self.inner, record.metadata())
+            {
+                let line = match self.format {
+                    LogFormat::Text => message,
+                    LogFormat::Json => serde_json::json!({
+                        "timestamp": jiff::Timestamp::now().to_string(),
+                        "level": "INFO",
+                        "target": record.target(),
+                        "message": message,
+                    })
+                    .to_string(),
+                };
+                let mut output = io::stdout().lock();
+                let _ = writeln!(output, "{line}");
+                let _ = output.flush();
+                return;
+            }
+        }
+        log::Log::log(&self.inner, record);
+    }
+
+    fn flush(&self) {
+        log::Log::flush(&self.inner);
+    }
+}
+
+fn access_record(metadata: &log::Metadata) -> bool {
+    metadata.level() == log::Level::Info
+        && (metadata.target() == "kino_donor::serve"
+            || metadata.target().starts_with("kino_donor::serve::"))
+}
+
+fn init_run_logging(config: &Config) {
+    let logger = RUN_LOGGER.get_or_init(|| RunLogger {
+        inner: logging::Logger::new(config),
+        access_log: config.access_log,
+        format: config.log_format,
+    });
+    let _ = log::set_logger(logger);
+    let max_level = if config.access_log && config.log_level < log::LevelFilter::Info {
+        log::LevelFilter::Info
+    } else {
+        config.log_level
+    };
+    log::set_max_level(max_level);
+}
 
 pub fn run() -> ExitCode {
     if rustix::process::geteuid().as_raw() == 0 && !allow_root_env() {
@@ -44,7 +110,7 @@ pub fn run() -> ExitCode {
         }
     };
     sandbox::hide_from_children();
-    logging::init(&config);
+    init_run_logging(&config);
     for warning in warnings {
         log::warn!("{warning}");
     }
@@ -65,8 +131,8 @@ pub fn run() -> ExitCode {
     log::info!("{enforced}");
     let app = match App::new(Arc::new(config)) {
         Ok(app) => Arc::new(app),
-        Err(_) => {
-            eprintln!("startup: could not open application state");
+        Err(error) => {
+            eprintln!("startup: could not open application state: {error}");
             return ExitCode::from(1);
         }
     };
@@ -81,6 +147,7 @@ pub fn run() -> ExitCode {
 
     let shared_heartbeat = Arc::new(SharedHeartbeat::new());
     let wake_signal = Arc::new(WakeSignal::new());
+    let active_tunnels = Arc::new(ActiveTunnels::new());
     let pool_slot: Arc<Mutex<Option<PoolHandle>>> = Arc::new(Mutex::new(None));
     let scanner = make_scanner(&app, &shared_heartbeat, &wake_signal, &pool_slot);
     let _scanner_thread = match thread::Builder::new()
@@ -99,10 +166,22 @@ pub fn run() -> ExitCode {
     let can_serve_app = Arc::clone(&app);
     let can_serve: BoolCallback = Arc::new(move || can_serve_app.index.is_ready());
     let blocked_app = Arc::clone(&app);
-    let blocked: BoolCallback = Arc::new(move || blocked_app.usage.is_blocked());
+    let blocked_active = Arc::clone(&active_tunnels);
+    let blocked: BoolCallback = Arc::new(move || {
+        blocked_app.usage.tick();
+        let blocked = blocked_app.usage.is_blocked();
+        if blocked {
+            blocked_active.close_all();
+        }
+        blocked
+    });
     let handler_app = Arc::clone(&app);
+    let handler_active = Arc::clone(&active_tunnels);
     let handle: TunnelHandler = Arc::new(move |tunnel, line| {
-        let _ = serve::handle_line(handler_app.as_ref(), tunnel, line);
+        let id = handler_active.register(tunnel.closer());
+        let result = serve::handle_line(handler_app.as_ref(), tunnel, line);
+        handler_active.unregister(id);
+        let _ = result;
     });
     let pool = Supervisor::run(SupervisorCtx::new(
         Arc::clone(&app.cfg),
@@ -301,6 +380,7 @@ impl HeartbeatHandlers {
         let publish: Arc<PublishHandler> = Arc::new(move || state.publish());
         let app = Arc::clone(&shared.app);
         let usage_blocked: Arc<BlockedHandler> = Arc::new(move || {
+            app.usage.tick();
             app.usage
                 .blocked()
                 .map(|reason| format!("{reason:?}"))
@@ -443,6 +523,40 @@ fn parent_path(path: &Path) -> PathBuf {
 fn push_path(paths: &mut Vec<PathBuf>, path: PathBuf) {
     if !paths.contains(&path) {
         paths.push(path);
+    }
+}
+
+struct ActiveTunnels {
+    next_id: AtomicU64,
+    closers: Mutex<HashMap<u64, TunnelCloser>>,
+}
+
+impl ActiveTunnels {
+    fn new() -> Self {
+        Self {
+            next_id: AtomicU64::new(0),
+            closers: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn register(&self, closer: TunnelCloser) -> u64 {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let _ = lock(&self.closers).insert(id, closer);
+        id
+    }
+
+    fn unregister(&self, id: u64) {
+        let _ = lock(&self.closers).remove(&id);
+    }
+
+    fn close_all(&self) {
+        let closers = lock(&self.closers)
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        for closer in closers {
+            closer.close();
+        }
     }
 }
 

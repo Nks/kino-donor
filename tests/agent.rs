@@ -12,6 +12,7 @@ mod common;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -32,6 +33,10 @@ struct AgentShared {
     error_responses: Mutex<Vec<Vec<u8>>>,
     heartbeat_body: Mutex<Option<Vec<u8>>>,
     catalog_seen: AtomicBool,
+    hold: AtomicBool,
+    heartbeats: AtomicUsize,
+    tunnels: AtomicUsize,
+    transfer_bytes: AtomicU64,
 }
 
 struct AgentHub {
@@ -42,6 +47,14 @@ struct AgentHub {
 
 impl AgentHub {
     fn start(cert: &TestCert) -> Self {
+        Self::start_with_hold(cert, false)
+    }
+
+    fn start_hold(cert: &TestCert) -> Self {
+        Self::start_with_hold(cert, true)
+    }
+
+    fn start_with_hold(cert: &TestCert, hold: bool) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0u16)).unwrap();
         let port = listener.local_addr().unwrap().port();
         listener.set_nonblocking(true).unwrap();
@@ -54,6 +67,10 @@ impl AgentHub {
             error_responses: Mutex::new(Vec::new()),
             heartbeat_body: Mutex::new(None),
             catalog_seen: AtomicBool::new(false),
+            hold: AtomicBool::new(hold),
+            heartbeats: AtomicUsize::new(0),
+            tunnels: AtomicUsize::new(0),
+            transfer_bytes: AtomicU64::new(0),
         });
         let config = server_config(cert);
         let listener_shared = Arc::clone(&shared);
@@ -96,6 +113,22 @@ impl AgentHub {
 
     fn heartbeat_body(&self) -> Option<Vec<u8>> {
         lock(&self.shared.heartbeat_body).clone()
+    }
+
+    fn heartbeat_count(&self) -> usize {
+        self.shared.heartbeats.load(Ordering::Acquire)
+    }
+
+    fn tunnel_count(&self) -> usize {
+        self.shared.tunnels.load(Ordering::Acquire)
+    }
+
+    fn transfer_bytes(&self) -> u64 {
+        self.shared.transfer_bytes.load(Ordering::Acquire)
+    }
+
+    fn active_sockets(&self) -> usize {
+        lock(&self.shared.sockets).len()
     }
 
     fn drop_all(&self) {
@@ -152,6 +185,7 @@ fn handle_connection(
         return;
     }
     if request.starts_with("POST /bridge/api/heartbeat ") {
+        shared.heartbeats.fetch_add(1, Ordering::AcqRel);
         let length = content_length(&head).unwrap_or(0).min(1024 * 1024);
         let mut body = vec![0u8; length];
         if tls.read_exact(&mut body).is_err() {
@@ -170,10 +204,24 @@ fn handle_connection(
         lock(&shared.sockets).remove(&id);
         return;
     }
+    shared.tunnels.fetch_add(1, Ordering::AcqRel);
     let _ = tls.write_all(
         b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: vas3k-donor\r\nConnection: Upgrade\r\n\r\n",
     );
     let _ = tls.flush();
+    if shared.hold.load(Ordering::Acquire) {
+        let command = format!(
+            "{{\"op\":\"range\",\"kind\":\"movies\",\"path\":\"movie.mkv\",\"start\":0,\"end\":{}}}\n",
+            FILE_SIZE - 1
+        );
+        let _ = tls.write_all(command.as_bytes());
+        let _ = tls.flush();
+        let header = read_line(&mut tls);
+        *lock(&shared.range_response) = Some(header);
+        drain_counted(&mut tls, &shared);
+        lock(&shared.sockets).remove(&id);
+        return;
+    }
     match shared.command_index.fetch_add(1, Ordering::AcqRel) {
         0 => {
             let _ = tls.write_all(
@@ -281,6 +329,18 @@ fn drain(stream: &mut impl Read) {
     }
 }
 
+fn drain_counted(stream: &mut impl Read, shared: &AgentShared) {
+    let mut buffer = [0u8; 4096];
+    loop {
+        match stream.read(&mut buffer) {
+            Ok(0) | Err(_) => break,
+            Ok(count) => {
+                shared.transfer_bytes.fetch_add(count as u64, Ordering::AcqRel);
+            }
+        }
+    }
+}
+
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && haystack.windows(needle.len()).any(|window| window == needle)
 }
@@ -338,6 +398,103 @@ fn wait_for_child(child: &mut Child, timeout: Duration) -> ExitStatus {
         }
         thread::sleep(Duration::from_millis(20));
     }
+}
+
+struct AgentDirs {
+    _temp: tempfile::TempDir,
+    movies: PathBuf,
+    tv: PathBuf,
+    state: PathBuf,
+    scratch: PathBuf,
+}
+
+impl AgentDirs {
+    fn new() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let movies = temp.path().join("movies");
+        let tv = temp.path().join("tv");
+        let state = temp.path().join("state");
+        let scratch = temp.path().join("scratch");
+        for directory in [&movies, &tv, &state, &scratch] {
+            std::fs::create_dir_all(directory).unwrap();
+        }
+        let mut data = vec![b'x'; FILE_SIZE];
+        data[..16].copy_from_slice(b"0123456789abcdef");
+        std::fs::write(movies.join("movie.mkv"), &data).unwrap();
+        Self {
+            _temp: temp,
+            movies,
+            tv,
+            state,
+            scratch,
+        }
+    }
+}
+
+fn spawn_agent(
+    dirs: &AgentDirs,
+    hub: &AgentHub,
+    cert: &TestCert,
+    extra: &[(&str, &str)],
+) -> ChildGuard {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_kino-donor"));
+    command
+        .arg("run")
+        .env_clear()
+        .env("DONOR_TOKEN", TOKEN)
+        .env("HUB_URL", format!("https://127.0.0.1:{}", hub.port))
+        .env("HUB_CA_FILE", &cert.ca_file)
+        .env("MOVIES_DIR", &dirs.movies)
+        .env("TV_DIR", &dirs.tv)
+        .env("STATE_DIR", &dirs.state)
+        .env("TMPDIR", &dirs.scratch)
+        .env("ALLOW_ROOT", "1")
+        .env("LANDLOCK", "off")
+        .env("POOL_SIZE", "1")
+        .env("HEARTBEAT_INTERVAL_SEC", "10")
+        .env("PROBE_TIMEOUT_SEC", "1")
+        .env("FFMPEG_PATH", "/bin/false")
+        .env("FFPROBE_PATH", "/bin/false")
+        .env("SCAN_YIELD_TO_STREAMS", "0")
+        .env("RATE_LIMIT_ENABLED", "0")
+        .env("ACCESS_LOG", "0")
+        .env("LOG_LEVEL", "off");
+    for &(name, value) in extra {
+        command.env(name, value);
+    }
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    ChildGuard::new(command.spawn().unwrap())
+}
+
+fn child_output(child: &mut ChildGuard) -> (String, String) {
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    child
+        .child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_end(&mut stdout)
+        .unwrap();
+    child
+        .child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_end(&mut stderr)
+        .unwrap();
+    (
+        String::from_utf8_lossy(&stdout).into_owned(),
+        String::from_utf8_lossy(&stderr).into_owned(),
+    )
+}
+
+fn stop_agent(child: &mut ChildGuard) -> (ExitStatus, String, String) {
+    let pid = rustix::process::Pid::from_raw(i32::try_from(child.child.id()).unwrap()).unwrap();
+    rustix::process::kill_process(pid, rustix::process::Signal::TERM).unwrap();
+    let status = wait_for_child(&mut child.child, Duration::from_secs(10));
+    let (stdout, stderr) = child_output(child);
+    (status, stdout, stderr)
 }
 
 #[test]
@@ -454,4 +611,276 @@ fn real_agent_serves_catalog_ranges_and_stops_cleanly() {
         .unwrap();
     assert!(!String::from_utf8_lossy(&stdout).contains(TOKEN));
     assert!(!String::from_utf8_lossy(&stderr).contains(TOKEN));
+}
+
+#[test]
+fn active_hours_block_tunnels_and_heartbeats_but_healthcheck_stays_zero() {
+    let cert = make_cert();
+    let hub = AgentHub::start(&cert);
+    let dirs = AgentDirs::new();
+    let mut child = spawn_agent(
+        &dirs,
+        &hub,
+        &cert,
+        &[("ACTIVE_HOURS", "00:00-00:00"), ("TZ", "UTC")],
+    );
+    assert!(
+        wait_until(
+            || std::fs::read_to_string(dirs.scratch.join("status.json"))
+                .is_ok_and(|status| status.contains("OutsideHours")),
+            Duration::from_secs(10)
+        ),
+        "outside-hours status was not written"
+    );
+    let health = Command::new(env!("CARGO_BIN_EXE_kino-donor"))
+        .arg("healthcheck")
+        .env_clear()
+        .env("TMPDIR", &dirs.scratch)
+        .output()
+        .unwrap();
+    assert!(health.status.success(), "healthcheck failed");
+    assert!(
+        !wait_until(
+            || hub.tunnel_count() > 0 || hub.heartbeat_count() > 0,
+            Duration::from_millis(750)
+        ),
+        "outside-hours agent contacted the hub"
+    );
+    let (status, _, _) = stop_agent(&mut child);
+    assert!(status.success(), "agent exit status was {status}");
+}
+
+#[test]
+fn unwritable_state_with_a_limit_exits_with_the_reason() {
+    let cert = make_cert();
+    let hub = AgentHub::start(&cert);
+    let dirs = AgentDirs::new();
+    std::fs::remove_dir(&dirs.state).unwrap();
+    std::fs::write(&dirs.state, b"not a directory").unwrap();
+    let mut child = spawn_agent(&dirs, &hub, &cert, &[("DAILY_LIMIT_GB", "1")]);
+    let status = wait_for_child(&mut child.child, Duration::from_secs(10));
+    let (_, stderr) = child_output(&mut child);
+    assert!(!status.success(), "agent unexpectedly started");
+    assert!(
+        stderr.contains(dirs.state.to_string_lossy().as_ref()),
+        "startup error did not name the state directory: {stderr}"
+    );
+    assert!(stderr.contains("usage"), "startup error lacked the cause: {stderr}");
+}
+
+#[test]
+fn access_log_is_independent_and_controls_path_output() {
+    let cert = make_cert();
+    let hub = AgentHub::start(&cert);
+    let dirs = AgentDirs::new();
+    let mut child = spawn_agent(
+        &dirs,
+        &hub,
+        &cert,
+        &[("ACCESS_LOG", "1"), ("LOG_LEVEL", "off")],
+    );
+    assert!(
+        wait_until(
+            || hub.range_response().is_some() && hub.error_responses().len() >= 2,
+            Duration::from_secs(20)
+        ),
+        "range responses did not arrive"
+    );
+    let (status, stdout, stderr) = stop_agent(&mut child);
+    assert!(status.success(), "agent exit status was {status}");
+    let access = stdout
+        .lines()
+        .filter(|line| line.contains("access ") && line.contains("path="))
+        .collect::<Vec<_>>();
+    assert!(!access.is_empty(), "access log was empty: {stdout} {stderr}");
+    assert!(
+        access.iter().any(|line| {
+            line.contains("movie.mkv") && line.contains("bytes=") && line.contains("result=ok")
+        }),
+        "access log lacked transfer details: {access:?}"
+    );
+
+    let quiet_hub = AgentHub::start(&cert);
+    let quiet_dirs = AgentDirs::new();
+    let mut quiet_child = spawn_agent(
+        &quiet_dirs,
+        &quiet_hub,
+        &cert,
+        &[("ACCESS_LOG", "0"), ("LOG_LEVEL", "info")],
+    );
+    assert!(
+        wait_until(
+            || quiet_hub.range_response().is_some()
+                && quiet_hub.error_responses().len() >= 2,
+            Duration::from_secs(20)
+        ),
+        "quiet range responses did not arrive"
+    );
+    let (status, stdout, stderr) = stop_agent(&mut quiet_child);
+    assert!(status.success(), "quiet agent exit status was {status}");
+    assert!(!stdout.contains("path="), "path logged without access log: {stdout}");
+    assert!(!stderr.contains("path="), "path logged without access log: {stderr}");
+}
+
+#[test]
+fn paused_file_closes_tunnels_and_removal_resumes() {
+    let cert = make_cert();
+    let hub = AgentHub::start_hold(&cert);
+    let dirs = AgentDirs::new();
+    let mut child = spawn_agent(
+        &dirs,
+        &hub,
+        &cert,
+        &[("RATE_LIMIT_ENABLED", "1"), ("PLEDGED_MBPS", "0.01")],
+    );
+    assert!(
+        wait_until(
+            || hub.transfer_bytes() >= 256 * 1024,
+            Duration::from_secs(10)
+        ),
+        "transfer did not start"
+    );
+    assert!(
+        wait_until(|| hub.heartbeat_count() > 0, Duration::from_secs(10)),
+        "initial heartbeat did not arrive"
+    );
+    std::fs::write(dirs.state.join("paused"), b"paused").unwrap();
+    assert!(
+        wait_until(|| hub.active_sockets() == 0, Duration::from_secs(10)),
+        "paused transfer remained open"
+    );
+    let paused_tunnels = hub.tunnel_count();
+    let paused_heartbeats = hub.heartbeat_count();
+    assert!(
+        !wait_until(
+            || hub.tunnel_count() > paused_tunnels
+                || hub.heartbeat_count() > paused_heartbeats,
+            Duration::from_secs(11)
+        ),
+        "paused agent contacted the hub"
+    );
+    std::fs::remove_file(dirs.state.join("paused")).unwrap();
+    assert!(
+        wait_until(|| hub.tunnel_count() > paused_tunnels, Duration::from_secs(10)),
+        "tunnel did not resume"
+    );
+    assert!(
+        wait_until(
+            || hub.heartbeat_count() > paused_heartbeats,
+            Duration::from_secs(12)
+        ),
+        "heartbeat did not resume"
+    );
+    let (status, _, _) = stop_agent(&mut child);
+    assert!(status.success(), "agent exit status was {status}");
+}
+
+#[test]
+fn daily_limit_cuts_transfer_and_survives_restart() {
+    let cert = make_cert();
+    let hub = AgentHub::start_hold(&cert);
+    let dirs = AgentDirs::new();
+    let extra = [
+        ("DAILY_LIMIT_GB", "0.000262144"),
+        ("RATE_LIMIT_ENABLED", "1"),
+        ("PLEDGED_MBPS", "0.01"),
+    ];
+    let mut child = spawn_agent(&dirs, &hub, &cert, &extra);
+    assert!(
+        wait_until(|| hub.transfer_bytes() > 0, Duration::from_secs(10)),
+        "limited transfer did not start"
+    );
+    assert!(
+        wait_until(|| hub.active_sockets() == 0, Duration::from_secs(10)),
+        "daily limit did not close the transfer"
+    );
+    let sent = hub.transfer_bytes();
+    assert!(
+        sent >= 262_144 && sent < FILE_SIZE as u64,
+        "transfer was not cut at the daily limit: {sent}"
+    );
+    let (status, _, _) = stop_agent(&mut child);
+    assert!(status.success(), "agent exit status was {status}");
+    let stored: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dirs.state.join("usage.json")).unwrap()).unwrap();
+    let recorded = stored
+        .as_object()
+        .unwrap()
+        .values()
+        .filter_map(serde_json::Value::as_u64)
+        .sum::<u64>();
+    assert!(recorded >= 262_144, "usage count was not saved: {recorded}");
+
+    let tunnels = hub.tunnel_count();
+    let heartbeats = hub.heartbeat_count();
+    let _ = std::fs::remove_file(dirs.scratch.join("status.json"));
+    let mut restarted = spawn_agent(&dirs, &hub, &cert, &extra);
+    assert!(
+        wait_until(
+            || std::fs::read_to_string(dirs.scratch.join("status.json"))
+                .is_ok_and(|status| status.contains("DailyQuota")),
+            Duration::from_secs(10)
+        ),
+        "restart did not restore the daily limit"
+    );
+    assert!(
+        !wait_until(
+            || hub.tunnel_count() > tunnels || hub.heartbeat_count() > heartbeats,
+            Duration::from_millis(750)
+        ),
+        "restart reset the daily count"
+    );
+    let (status, _, _) = stop_agent(&mut restarted);
+    assert!(status.success(), "restarted agent exit status was {status}");
+}
+
+#[test]
+fn saved_index_serves_while_the_first_rescan_is_blocked() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let cert = make_cert();
+    let first_hub = AgentHub::start(&cert);
+    let dirs = AgentDirs::new();
+    let mut first = spawn_agent(&dirs, &first_hub, &cert, &[]);
+    assert!(
+        wait_until(|| first_hub.catalog_seen(), Duration::from_secs(25)),
+        "initial catalog was not saved"
+    );
+    let (status, _, _) = stop_agent(&mut first);
+    assert!(status.success(), "initial agent exit status was {status}");
+
+    let root = dirs.movies.parent().unwrap().to_path_buf();
+    std::fs::write(dirs.movies.join("slow.mkv"), vec![b'y'; FILE_SIZE]).unwrap();
+    let gate = root.join("probe.gate");
+    let started = root.join("probe.started");
+    let probe = root.join("probe.sh");
+    let script = format!(
+        "#!/bin/sh\n: > '{}'\nwhile [ ! -e '{}' ]; do\n    /bin/sleep 0.05\ndone\nexit 1\n",
+        started.display(),
+        gate.display()
+    );
+    std::fs::write(&probe, script).unwrap();
+    let mut permissions = std::fs::metadata(&probe).unwrap().permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&probe, permissions).unwrap();
+
+    let second_hub = AgentHub::start(&cert);
+    let mut second = spawn_agent(
+        &dirs,
+        &second_hub,
+        &cert,
+        &[
+            ("FFPROBE_PATH", probe.to_str().unwrap()),
+            ("PROBE_TIMEOUT_SEC", "30"),
+        ],
+    );
+    let scan_started = wait_until(|| started.exists(), Duration::from_secs(10));
+    let served = wait_until(|| second_hub.range_response().is_some(), Duration::from_secs(10));
+    let scan_was_blocked = !gate.exists();
+    std::fs::write(&gate, b"release").unwrap();
+    let (status, _, _) = stop_agent(&mut second);
+    assert!(scan_started, "rescan did not invoke the probe");
+    assert!(served, "saved index was not served during the rescan");
+    assert!(scan_was_blocked, "rescan ended before the range arrived");
+    assert!(status.success(), "restarted agent exit status was {status}");
 }
