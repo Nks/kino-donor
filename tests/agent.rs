@@ -1034,10 +1034,11 @@ fn restart_keeps_the_old_catalog_private_until_the_first_scan_ends() {
     probe.release(2);
     assert!(
         wait_until(
-            || hub
-                .heartbeats()
-                .iter()
-                .any(|(_, body)| item_paths(body).is_some_and(|items| items.contains("second.mkv"))),
+            || {
+                hub.heartbeats().iter().any(|(_, body)| {
+                    item_paths(body).is_some_and(|items| items.contains("second.mkv"))
+                })
+            },
             Duration::from_secs(5)
         ),
         "the second scan was not published"
@@ -1070,11 +1071,7 @@ fn restart_without_changes_releases_the_saved_catalog() {
     let hub = AgentHub::start(&cert);
     let mut agent = spawn_agent(&dirs, &hub, &cert, &[]);
     let released = wait_until(
-        || {
-            hub.heartbeats()
-                .iter()
-                .any(|(_, body)| !is_scanning(body))
-        },
+        || hub.heartbeats().iter().any(|(_, body)| !is_scanning(body)),
         Duration::from_secs(5),
     );
     let (status, _, _) = stop_agent(&mut agent);
@@ -1122,7 +1119,7 @@ fn failing_hub_gets_one_early_heartbeat_per_scan() {
     assert_eq!(hub.heartbeats().len(), 1);
     probe.release(1);
     let early = wait_until(|| hub.heartbeats().len() == 2, Duration::from_secs(4));
-    let regular = wait_until(|| hub.heartbeats().len() == 4, Duration::from_secs(25));
+    let regular = wait_until(|| hub.heartbeats().len() == 4, Duration::from_secs(30));
     let (status, _, _) = stop_agent(&mut agent);
     assert!(status.success(), "agent exit status was {status}");
     assert!(early, "the finished scan did not wake the heartbeat");
@@ -1170,7 +1167,10 @@ fn start_and_clean_stop_are_logged_without_the_token() {
         env!("CARGO_PKG_VERSION")
     );
     assert_eq!(
-        stdout.lines().filter(|line| line.ends_with(&expected)).count(),
+        stdout
+            .lines()
+            .filter(|line| line.ends_with(&expected))
+            .count(),
         1,
         "stdout: {stdout}"
     );
@@ -1212,4 +1212,85 @@ fn configuration_errors_name_the_variable_and_the_reason() {
         assert_eq!(stderr.trim_end(), expected);
         assert!(!stdout.contains("sensitive"));
     }
+}
+
+#[cfg(feature = "media-dbs")]
+#[test]
+fn every_scan_reads_the_media_server_ids_again() {
+    let cert = make_cert();
+    let dirs = AgentDirs::new();
+    save_first_catalog(&dirs, &cert);
+    let database = dirs.state.parent().unwrap().join("jellyfin.db");
+    let connection = rusqlite::Connection::open(&database).unwrap();
+    connection
+        .execute_batch(&format!(
+            "CREATE TABLE BaseItemProviders (ItemId TEXT, ProviderId TEXT, ProviderValue TEXT); CREATE TABLE BaseItems (Id TEXT, Type TEXT, Path TEXT, SeriesId TEXT, Size INTEGER, IsVirtualItem INTEGER); INSERT INTO BaseItemProviders VALUES ('movie-id', 'imdb', 'tt1111111'); INSERT INTO BaseItems VALUES ('movie-id', 'MediaBrowser.Controller.Entities.Movies.Movie', '{}', NULL, {FILE_SIZE}, 0);",
+            dirs.movies.join("movie.mkv").display()
+        ))
+        .unwrap();
+
+    std::fs::write(dirs.movies.join("slow.mkv"), vec![b'y'; FILE_SIZE]).unwrap();
+    let probe = GatedProbe::new(&dirs);
+    let hub = AgentHub::start(&cert);
+    let mut agent = spawn_agent(
+        &dirs,
+        &hub,
+        &cert,
+        &[
+            ("JELLYFIN_DB", database.to_str().unwrap()),
+            ("FFPROBE_PATH", probe.script.to_str().unwrap()),
+            ("PROBE_TIMEOUT_SEC", "60"),
+        ],
+    );
+    assert!(probe.wait_started(1), "first scan did not reach the probe");
+    connection
+        .execute_batch("UPDATE BaseItemProviders SET ProviderValue = 'tt2222222';")
+        .unwrap();
+    probe.release(1);
+    let published = |id: &str| {
+        wait_until(
+            || {
+                hub.heartbeats()
+                    .iter()
+                    .any(|(_, body)| item_paths(body).is_some_and(|items| items.contains(id)))
+            },
+            Duration::from_secs(5),
+        )
+    };
+    let second = published("tt2222222");
+    let saved = std::fs::read_to_string(dirs.state.join("publish.v1.json")).unwrap();
+    let (status, _, _) = stop_agent(&mut agent);
+    assert!(status.success(), "agent exit status was {status}");
+    assert!(second, "a new id did not arrive: {saved}");
+}
+
+#[test]
+fn missing_media_folder_below_the_file_system_root_is_named() {
+    let cert = make_cert();
+    let dirs = AgentDirs::new();
+    let hub = AgentHub::start(&cert);
+    let mut agent = spawn_agent(
+        &dirs,
+        &hub,
+        &cert,
+        &[
+            ("TV_DIR", "/kino-missing-tv"),
+            ("LANDLOCK", "auto"),
+            ("LOG_LEVEL", "warn"),
+        ],
+    );
+    assert!(
+        wait_until(|| hub.catalog_seen(), Duration::from_secs(25)),
+        "catalog was not sent to the hub"
+    );
+    let (status, stdout, _) = stop_agent(&mut agent);
+    assert!(status.success(), "agent exit status was {status}");
+    let warnings = stdout
+        .lines()
+        .filter(|line| {
+            line.contains("WARN") && line.contains("TV_DIR /kino-missing-tv must exist when")
+        })
+        .count();
+    assert_eq!(warnings, 1, "stdout: {stdout}");
+    assert!(!stdout.contains("MOVIES_DIR"), "stdout: {stdout}");
 }

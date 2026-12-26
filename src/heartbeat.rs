@@ -1,3 +1,5 @@
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -7,6 +9,7 @@ use crate::hub::http::{Heartbeat, HeartbeatReply, HubError};
 use crate::shutdown::Stop;
 
 const DEFAULT_RTT_MS: f64 = 20.0;
+const FAILURE_SPREAD: f64 = 0.2;
 const WAIT_SLICE: Duration = Duration::from_secs(1);
 const BLOCKED_WAIT_SLICE: Duration = Duration::from_millis(50);
 
@@ -49,6 +52,7 @@ pub type ObservedHandler = dyn Fn() -> Option<f64> + Send + Sync;
 pub type RejectedHandler = dyn Fn(u16) + Send + Sync;
 pub type WakeHandler = dyn Fn(Duration) -> bool + Send + Sync;
 pub type StatusHandler = dyn Fn(&Status) + Send + Sync;
+pub type RandomHandler = dyn Fn() -> f64 + Send + Sync;
 
 #[derive(Debug)]
 pub struct SharedHeartbeat {
@@ -104,6 +108,7 @@ pub struct HeartbeatCtx<'a> {
     pub stop: &'a Stop,
     pub wake: &'a WakeHandler,
     pub status_writer: &'a StatusHandler,
+    pub random: &'a RandomHandler,
     pub shared: &'a SharedHeartbeat,
     pub settings: HeartbeatSettings,
     pub started_at: u64,
@@ -387,7 +392,9 @@ fn perform_beat(ctx: &HeartbeatCtx<'_>, state: &mut BeatState) {
                 (ctx.auth_rejected)(code);
             }
             log::warn!("Heartbeat failed: {error}");
-            state.next_heartbeat = later(finished, period(ctx.settings.heartbeat_interval));
+            let interval = period(ctx.settings.heartbeat_interval);
+            let spread = FAILURE_SPREAD * (ctx.random)().clamp(0.0, 1.0);
+            state.next_heartbeat = later(finished, interval + interval.mul_f64(spread));
         }
     }
 }
@@ -457,6 +464,11 @@ fn observed_mbps(ctx: &HeartbeatCtx<'_>) -> Option<f64> {
 
 fn round_mbps(x: f64) -> f64 {
     format!("{x:.2}").parse().unwrap_or(x)
+}
+
+pub fn random_fraction() -> f64 {
+    let value = RandomState::new().build_hasher().finish();
+    (value >> 11) as f64 / 9_007_199_254_740_992.0
 }
 
 fn unix_now() -> u64 {

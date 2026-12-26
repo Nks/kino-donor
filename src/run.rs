@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -12,7 +13,7 @@ use crate::app::App;
 use crate::catalog::ids::{self, merge};
 use crate::catalog::scan::{ScanCtx, ScanSummary, Scanner};
 use crate::catalog::state::StateDir;
-use crate::config::{Config, LandlockMode as ConfigLandlockMode, LogFormat};
+use crate::config::{Config, LandlockMode as ConfigLandlockMode, LogFormat, parse_bool};
 use crate::fsroot::{MediaRoot, Roots};
 use crate::health;
 use crate::heartbeat::{
@@ -32,6 +33,7 @@ use crate::types::{Kind, ProbeOutcome, ProviderIds};
 
 const POOL_STOP_TIMEOUT: Duration = Duration::from_secs(8);
 const FIRST_SCAN_RETRY: Duration = Duration::from_secs(60);
+const IDS_IDLE_LIMIT: Duration = Duration::from_secs(60);
 
 struct RunLogger {
     inner: logging::Logger,
@@ -99,7 +101,7 @@ fn init_run_logging(config: &Config) {
 }
 
 pub fn run() -> ExitCode {
-    if rustix::process::geteuid().as_raw() == 0 && !allow_root_env() {
+    if rustix::process::geteuid().as_raw() == 0 && !allow_root(std::env::var_os("ALLOW_ROOT")) {
         eprintln!("refusing to run as root; set ALLOW_ROOT=1");
         return ExitCode::from(1);
     }
@@ -153,7 +155,9 @@ pub fn run() -> ExitCode {
     let active_tunnels = Arc::new(ActiveTunnels::new());
     let pool_slot: Arc<Mutex<Option<PoolHandle>>> = Arc::new(Mutex::new(None));
     let scanned = scanned_callback(&shared_heartbeat, &wake_signal, &pool_slot);
-    let scanner = make_scanner(&app, &scanned);
+    let ids_config = Arc::clone(&app.cfg);
+    let media_ids = Arc::new(PassCache::new(move || MediaServerIds::load(&ids_config)));
+    let scanner = make_scanner(&app, &scanned, &media_ids);
     let scanner_app = Arc::clone(&app);
     let scanner_shared = Arc::clone(&shared_heartbeat);
     let _scanner_thread = match thread::Builder::new()
@@ -162,8 +166,7 @@ pub fn run() -> ExitCode {
             if first_scan_done(&scanner, &scanner_app, &scanner_shared, scanned.as_ref()) {
                 scanner.run();
             }
-        })
-    {
+        }) {
         Ok(handle) => handle,
         Err(error) => {
             log::warn!("cannot start catalog scanner: {error}");
@@ -213,6 +216,7 @@ pub fn run() -> ExitCode {
         throughput: app.throughput.clone(),
         shared: Arc::clone(&shared_heartbeat),
         wake: Arc::clone(&wake_signal),
+        media_ids,
         tmpdir: app.cfg.tmpdir.clone(),
         settings: heartbeat_settings(app.cfg.as_ref()),
         started_at: unix_now(),
@@ -262,8 +266,12 @@ pub fn healthcheck() -> ExitCode {
     }
 }
 
-fn allow_root_env() -> bool {
-    std::env::var_os("ALLOW_ROOT").is_some_and(|value| value.as_os_str() == "1")
+fn allow_root(value: Option<OsString>) -> bool {
+    value
+        .as_deref()
+        .and_then(|value| value.to_str())
+        .and_then(parse_bool)
+        .unwrap_or(false)
 }
 
 fn start_line(app: &App) -> String {
@@ -337,10 +345,16 @@ fn saved_catalog_confirmed(app: &App, summary: &ScanSummary) -> bool {
     root_present && nothing_unsaved && summary.items == app.index.load().len()
 }
 
-fn make_scanner(app: &Arc<App>, scanned: &Arc<TickHandler>) -> Scanner {
+fn make_scanner(
+    app: &Arc<App>,
+    scanned: &Arc<TickHandler>,
+    media_ids: &Arc<PassCache<MediaServerIds>>,
+) -> Scanner {
     let config = Arc::clone(&app.cfg);
     let probe_config = Arc::clone(&app.cfg);
-    let ids = provider_ids(Arc::clone(&app.cfg));
+    let ids = provider_ids(Arc::clone(media_ids));
+    let begin_ids = Arc::clone(media_ids);
+    let published_ids = Arc::clone(media_ids);
     let roots = Roots::open(app.cfg.as_ref());
     let published = Arc::clone(scanned);
     let transfers = app.transfers.clone();
@@ -353,36 +367,86 @@ fn make_scanner(app: &Arc<App>, scanned: &Arc<TickHandler>) -> Scanner {
         probe: Box::new(move |file: File| -> ProbeOutcome {
             probe::probe(probe_config.as_ref(), file)
         }),
-        begin_pass: Box::new(|| {}),
+        begin_pass: Box::new(move || begin_ids.clear()),
         provider_ids: Box::new(ids),
         transfers_in_use: Box::new(move || transfers.in_use()),
-        on_published: Box::new(move || published()),
+        on_published: Box::new(move || {
+            published_ids.clear();
+            published();
+        }),
     })
 }
 
+struct MediaServerIds {
+    #[cfg(feature = "media-dbs")]
+    plex: Option<merge::ProviderIndex>,
+    #[cfg(feature = "media-dbs")]
+    jellyfin: Option<merge::ProviderIndex>,
+}
+
+impl MediaServerIds {
+    fn load(_config: &Config) -> Self {
+        Self {
+            #[cfg(feature = "media-dbs")]
+            plex: _config.plex_db.as_deref().and_then(ids::plex::load),
+            #[cfg(feature = "media-dbs")]
+            jellyfin: _config.jellyfin_db.as_deref().and_then(ids::jellyfin::load),
+        }
+    }
+}
+
+struct PassCache<T> {
+    load: Box<dyn Fn() -> T + Send + Sync>,
+    loaded: Mutex<Option<(Arc<T>, Instant)>>,
+}
+
+impl<T> PassCache<T> {
+    fn new(load: impl Fn() -> T + Send + Sync + 'static) -> Self {
+        Self {
+            load: Box::new(load),
+            loaded: Mutex::new(None),
+        }
+    }
+
+    fn get(&self) -> Arc<T> {
+        let mut loaded = lock(&self.loaded);
+        let value = match loaded.take() {
+            Some((value, _)) => value,
+            None => Arc::new((self.load)()),
+        };
+        *loaded = Some((Arc::clone(&value), Instant::now()));
+        value
+    }
+
+    fn clear(&self) {
+        *lock(&self.loaded) = None;
+    }
+
+    fn clear_idle(&self, limit: Duration) {
+        if let Ok(mut loaded) = self.loaded.try_lock()
+            && loaded
+                .as_ref()
+                .is_some_and(|(_, used)| used.elapsed() >= limit)
+        {
+            *loaded = None;
+        }
+    }
+}
+
 fn provider_ids(
-    _config: Arc<Config>,
+    media_ids: Arc<PassCache<MediaServerIds>>,
 ) -> impl Fn(&MediaRoot, &str, u64) -> ProviderIds + Send + Sync + 'static {
-    #[cfg(feature = "media-dbs")]
-    let plex = _config
-        .plex_db
-        .as_deref()
-        .and_then(ids::plex::load);
-    #[cfg(feature = "media-dbs")]
-    let jellyfin = _config
-        .jellyfin_db
-        .as_deref()
-        .and_then(ids::jellyfin::load);
     move |root, rel, size| {
+        let _loaded = media_ids.get();
         let mut sources = vec![ids::nfo::for_video(root, rel)];
         #[cfg(feature = "media-dbs")]
         {
-            if let Some(index) = jellyfin.as_ref()
+            if let Some(index) = _loaded.jellyfin.as_ref()
                 && let Some(ids) = index.lookup_in_root(root.path(), rel, size)
             {
                 sources.push(ids);
             }
-            if let Some(index) = plex.as_ref()
+            if let Some(index) = _loaded.plex.as_ref()
                 && let Some(ids) = index.lookup_in_root(root.path(), rel, size)
             {
                 sources.push(ids);
@@ -415,6 +479,7 @@ struct HeartbeatShared {
     throughput: crate::serve::ratelimit::Throughput,
     shared: Arc<SharedHeartbeat>,
     wake: Arc<WakeSignal>,
+    media_ids: Arc<PassCache<MediaServerIds>>,
     tmpdir: PathBuf,
     settings: HeartbeatSettings,
     started_at: u64,
@@ -452,7 +517,11 @@ impl HeartbeatHandlers {
                 .map(|reason| format!("{reason:?}"))
         });
         let app = Arc::clone(&shared.app);
-        let usage_tick: Arc<TickHandler> = Arc::new(move || app.usage.tick());
+        let media_ids = Arc::clone(&shared.media_ids);
+        let usage_tick: Arc<TickHandler> = Arc::new(move || {
+            app.usage.tick();
+            media_ids.clear_idle(IDS_IDLE_LIMIT);
+        });
         let pool = shared.pool.clone();
         let active_streams: Arc<StreamsHandler> = Arc::new(move || pool.active());
         let index = shared.index.clone();
@@ -507,6 +576,7 @@ impl HeartbeatHandlers {
             stop: &shared.app.as_ref().stop,
             wake: self.wake.as_ref(),
             status_writer: self.status_writer.as_ref(),
+            random: &heartbeat::random_fraction,
             shared: shared.shared.as_ref(),
             settings: shared.settings,
             started_at: shared.started_at,
@@ -538,8 +608,18 @@ fn enforce(config: &Config) -> io::Result<Enforced> {
 
 fn policy(config: &Config) -> Policy {
     let mut read = Vec::new();
-    for path in [&config.movies_dir, &config.tv_dir] {
-        push_path(&mut read, media_path(path));
+    for (name, path) in [
+        ("MOVIES_DIR", &config.movies_dir),
+        ("TV_DIR", &config.tv_dir),
+    ] {
+        match media_path(path) {
+            Some(path) => push_path(&mut read, path),
+            None if config.landlock == ConfigLandlockMode::Off => {}
+            None => log::warn!(
+                "{name} {} must exist when the agent starts; it stays closed until a restart",
+                path.display()
+            ),
+        }
     }
     for path in config
         .plex_db
@@ -547,7 +627,12 @@ fn policy(config: &Config) -> Policy {
         .chain(config.jellyfin_db.iter())
         .chain(config.probe_cache.iter())
     {
-        push_path(&mut read, parent_path(path));
+        let folder = parent_path(path);
+        if is_file_system_root(&folder) {
+            push_path(&mut read, path.clone());
+        } else {
+            push_path(&mut read, folder);
+        }
     }
     push_path(&mut read, PathBuf::from("/etc/resolv.conf"));
     push_path(&mut read, PathBuf::from("/etc/hosts"));
@@ -577,12 +662,17 @@ fn policy(config: &Config) -> Policy {
     }
 }
 
-fn media_path(path: &Path) -> PathBuf {
+fn media_path(path: &Path) -> Option<PathBuf> {
     if path.exists() {
-        path.to_path_buf()
-    } else {
-        parent_path(path)
+        return Some(path.to_path_buf());
     }
+    let parent = parent_path(path);
+    (!is_file_system_root(&parent)).then_some(parent)
+}
+
+fn is_file_system_root(path: &Path) -> bool {
+    path.canonicalize()
+        .is_ok_and(|resolved| resolved.parent().is_none())
 }
 
 fn parent_path(path: &Path) -> PathBuf {
@@ -712,6 +802,72 @@ mod tests {
         })
         .unwrap();
         policy(&config).connect_ports
+    }
+
+    #[test]
+    fn allow_root_reads_the_same_words_as_the_configuration() {
+        for value in ["1", "true", "YES", " on "] {
+            assert!(allow_root(Some(value.into())), "{value}");
+        }
+        for value in ["0", "false", "no", "off", "", "maybe"] {
+            assert!(!allow_root(Some(value.into())), "{value}");
+        }
+        assert!(!allow_root(None));
+    }
+
+    #[test]
+    fn policy_never_allows_the_whole_file_system() {
+        let temp = tempfile::tempdir().unwrap();
+        let link = temp.path().join("link");
+        std::os::unix::fs::symlink("/", &link).unwrap();
+        let linked = link.join("kino-missing-tv");
+        let nested = temp.path().join("missing-movies");
+        let read = |movies: &str, tv: &str, database: &str| {
+            let (config, _) = Config::from_lookup(&|name| match name {
+                "DONOR_TOKEN" => Some("test-token".into()),
+                "MOVIES_DIR" => Some(movies.into()),
+                "TV_DIR" => Some(tv.into()),
+                "PLEX_DB" => Some(database.into()),
+                _ => None,
+            })
+            .unwrap();
+            policy(&config).read
+        };
+        let closed = read(
+            "/kino-missing-movies",
+            linked.to_str().unwrap(),
+            "/kino-plex.db",
+        );
+        assert_eq!(
+            closed,
+            ["/kino-plex.db", "/etc/resolv.conf", "/etc/hosts"].map(PathBuf::from)
+        );
+        let open = read(nested.to_str().unwrap(), temp.path().to_str().unwrap(), "");
+        assert_eq!(
+            open,
+            [
+                temp.path().to_path_buf(),
+                PathBuf::from("/etc/resolv.conf"),
+                PathBuf::from("/etc/hosts")
+            ]
+        );
+    }
+
+    #[test]
+    fn pass_cache_loads_once_per_pass_and_frees_its_memory() {
+        let loads = Arc::new(AtomicU64::new(0));
+        let counted = Arc::clone(&loads);
+        let cache = PassCache::new(move || counted.fetch_add(1, Ordering::SeqCst));
+        assert_eq!((*cache.get(), *cache.get()), (0, 0));
+        cache.clear();
+        let second = Arc::downgrade(&cache.get());
+        assert_eq!(second.upgrade().as_deref(), Some(&1));
+        cache.clear_idle(Duration::from_secs(60));
+        assert!(second.upgrade().is_some());
+        cache.clear_idle(Duration::ZERO);
+        assert!(second.upgrade().is_none());
+        assert_eq!(*cache.get(), 2);
+        assert_eq!(loads.load(Ordering::SeqCst), 3);
     }
 
     #[test]

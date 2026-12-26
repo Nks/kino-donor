@@ -53,10 +53,7 @@ impl Deref for HubAddress {
     type Target = HubUrl;
 
     fn deref(&self) -> &HubUrl {
-        self.inner
-            .built_in
-            .get()
-            .unwrap_or(&self.inner.configured)
+        self.inner.built_in.get().unwrap_or(&self.inner.configured)
     }
 }
 
@@ -518,11 +515,7 @@ impl<'a> Parser<'a> {
         let Some(raw) = raw else {
             return Ok(default);
         };
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "1" | "true" | "yes" | "on" => Ok(true),
-            "0" | "false" | "no" | "off" => Ok(false),
-            _ => Err(config_error(name, "expected a boolean")),
-        }
+        parse_bool(&raw).ok_or_else(|| config_error(name, "expected a boolean"))
     }
 
     fn integer(
@@ -735,6 +728,14 @@ fn config_error(variable: &str, message: &str) -> ConfigError {
 
 fn valid_token_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-')
+}
+
+pub fn parse_bool(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
 }
 
 pub fn parse_pledged_mbps(raw: Option<&str>, default: f64) -> f64 {
