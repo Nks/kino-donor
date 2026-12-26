@@ -17,24 +17,24 @@ First version in Rust. It replaces the Python agent, version 2.2, and speaks the
 - One static program in an image without a shell or package manager. `compose.yaml` gives it a read-only file system, no capabilities, and limits for memory, CPU, processes and logs.
 - The agent refuses to run as root unless `ALLOW_ROOT=1` is set.
 - Landlock limits the agent to its own folders and to the port of the hub, as far as the kernel supports it.
-- `ffmpeg` and `ffprobe` run without environment variables, get the film as an open file and not as a path, and are held by Landlock, a seccomp allow list and limits for memory, time and output.
+- `ffmpeg` and `ffprobe` run without environment variables, get the film as an open file and not as a path, and are held by Landlock, a seccomp allow list and limits for memory, time and output. Only one of them runs at a time.
 - FFmpeg is a build of its own without network support and without decoders for video or audio.
-- Base images and the FFmpeg source are pinned by checksum. The release workflow adds an SBOM and provenance and signs the image with cosign.
+- Base images and the FFmpeg source are pinned by checksum. The release workflow adds an SBOM and provenance and signs the image with cosign. The licence texts are in the image, in `/licenses`.
 
 ### Changed
 
-- **Reconnecting.** A new connection alone no longer ends the backoff: it must last 5 s or carry a command. After the hub drops its idle connections, the agent waits up to 3 s, opens one connection, and then the others one by one. The wait after a refused token is up to 20 % longer, at random.
+- **Reconnecting.** A new connection alone no longer ends the backoff: it must last 5 s or carry a command. After the hub drops its idle connections, the agent waits up to 3 s, opens one connection, and then the others one by one; the wait grows when this happens again within two minutes. The waits after a refused token and after a failed heartbeat are up to 20 % longer, at random.
 - **Speed limit.** Subtitles count against the speed limit too, and a burst can be larger: 256 KB or 50 ms of traffic, whichever is more. In the Python agent it was never more than 256 KB.
-- **Settings.** A value that cannot be read stops the start; the Python agent used the default. An empty switch means its default. `HUB_URL` with `?`, `#` or a user name is refused. `PLEDGED_MBPS` is still read leniently, but a negative number is refused.
+- **Settings.** A value that cannot be read stops the start; the Python agent used the default. An empty switch means its default. `HUB_URL` with `?`, `#` or a user name is refused. `PLEDGED_MBPS` is still read leniently, but a negative number is refused and a value without a number gives a warning. Numbers that do not fit in 64 bits are invalid, also in commands from the hub.
 - **Proxy variables** are ignored for every connection. The Python agent used them for heartbeats, but never for tunnels.
 - **Files that cannot be opened** are not listed, and a request for one is refused at once.
 - **Links.** Links with an absolute target are not followed, even inside the library. A link to a subtitle must end at a subtitle file. The film numbers of a linked file come from the folder of the link.
-- **`.kinoignore`.** A file larger than 256 KB counts as unusable and hides its folder. An unusable file in the top folder hides that whole library.
+- **`.kinoignore`.** A file larger than 256 KB, with more than 1,000 rules or with a rule longer than 1,024 characters counts as unusable and hides its folder. An unusable file in the top folder hides that whole library.
 - **Names and depth.** Names that are not valid UTF-8 and folders more than 64 levels deep are left out.
-- **Missing media folder.** The last list is kept for `ROOT_MISSING_GRACE_SEC` (6 hours), not without end.
+- **Missing media folder.** When `MOVIES_DIR` or `TV_DIR` is missing, unreadable or without any video, its last list is kept for `ROOT_MISSING_GRACE_SEC` (6 hours), not without end. When your rules hide all of it, the list is emptied at once.
 - **Film details.** `ffprobe` gets one try of 20 s, not one of 10 s and one of 20 s. Failed films are tried again alone, without a new scan of the whole library.
-- **Subtitles.** The time limit assumes a read speed of 30 MB/s and ends at 3600 s; it was 40 MB/s and 2400 s.
-- **Plex and Jellyfin.** The databases are read only at the paths in `PLEX_DB` and `JELLYFIN_DB`; usual places are not searched. A match by file name or by the last two parts of the path also needs the same file size. The databases are read once at the start, not at every scan, and reading stops after 30 s.
+- **Subtitles.** The time limit assumes a read speed of 30 MB/s and ends at 3600 s; it was 40 MB/s and 2400 s. A reply holds at most 256 tracks.
+- **Plex and Jellyfin.** The databases are read only at the paths in `PLEX_DB` and `JELLYFIN_DB`; usual places are not searched. A match by file name or by the last two parts of the path also needs the same file size. Reading a database stops after 30 s.
 - **Order of the list.** Files inside films and series can be in another order.
 
 ### Removed

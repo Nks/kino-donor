@@ -59,6 +59,6 @@ volumes:
 
 secrets:
   donor_token:
-    # sudo chown 1000:1000 donor_token.txt && chmod 0400 donor_token.txt
+    # chmod 0400 donor_token.txt && sudo chown 1000:1000 donor_token.txt
     # The ids must match user: if that is changed.
     file: ./donor_token.txt

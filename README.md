@@ -32,6 +32,14 @@ You need Linux on amd64 or arm64, Docker with Compose, and a donor token. If the
    docker compose up -d
    ```
 
+   What the first two print is explained in "Check before you trust".
+
+**Disks must be mounted before the container starts.** A disk that is mounted on the host later normally stays invisible inside the container, and the library looks empty. Restart the container after you mount it:
+
+```sh
+docker compose restart kino-donor
+```
+
 Compose passes only these settings on from `.env` or your shell: `PLEDGED_MBPS`, `MAX_ACTIVE_TRANSFERS`, `DAILY_LIMIT_GB`, `MONTHLY_LIMIT_GB`, `ACTIVE_HOURS` and `TZ`. Add any other setting under `environment:` in `compose.yaml`. Settings are read once at the start; run `docker compose up -d` again after a change.
 
 The same container without Compose, with the same restrictions:
@@ -49,9 +57,9 @@ These variables keep their names and their meaning:
 What changes:
 
 - **Old cache files are not imported.** The first scan reads the details of every film again. `ALLOWLIST_CACHE` is ignored with a warning. `PROBE_CACHE` only names a folder: its parent is the state folder when `STATE_DIR` is not set.
-- **Plex and Jellyfin databases are not searched for.** They are read only when `PLEX_DB` or `JELLYFIN_DB` names the file and you mount it, and only once at the start.
+- **Plex and Jellyfin databases are not searched for.** They are read only when `PLEX_DB` or `JELLYFIN_DB` names the file and you mount it. They are read again with every scan.
 - **Wrong settings stop the start.** The Python agent used the default instead.
-- **The process is not root any more.** The image runs as 65532:65532 and `compose.yaml` as 1000:1000. As root the agent refuses to start, unless you set `ALLOW_ROOT=1` (exactly `1`).
+- **The process is not root any more.** The image runs as 65532:65532 and `compose.yaml` as 1000:1000. As root the agent refuses to start, unless you set `ALLOW_ROOT=1`.
 
 To pick `user:`, look at who owns the library:
 
@@ -71,7 +79,7 @@ A file that this user cannot open is not published. The hub could ask for it and
 | Streams | `MAX_ACTIVE_TRANSFERS` limits the video transfers at one time, `MAX_SUB_EXTRACTIONS` the subtitle jobs. A request over the limit waits `TRANSFER_SEMAPHORE_TIMEOUT_SEC` and is then refused as busy. | `8`, `2` | `MAX_ACTIVE_TRANSFERS=3` |
 | Daily quota | `DAILY_LIMIT_GB`, in GB of 10^9 bytes, for a calendar day in the time zone `TZ`. | `0`, no limit | `DAILY_LIMIT_GB=50` |
 | Monthly quota | `MONTHLY_LIMIT_GB`, the same for a calendar month. | `0`, no limit | `MONTHLY_LIMIT_GB=500` |
-| Active hours | `ACTIVE_HOURS`, one or more windows in the time zone `TZ`. The end is not included. A window may cross midnight; write midnight as `00:00`, not `24:00`. | empty, always | `ACTIVE_HOURS=01:00-08:00,22:00-00:00` |
+| Active hours | `ACTIVE_HOURS`, one or more windows in the time zone `TZ`. The end is not included. A window may cross midnight. `24:00` is the end of the day. A window that is empty, such as `08:00-08:00`, is refused. | empty, always | `ACTIVE_HOURS=01:00-08:00,22:00-24:00` |
 | Pause | `pause` takes the agent offline until `resume`, also over a restart. | not paused | `pause` |
 | Resume | `resume` ends the pause. A used-up quota or the active hours can still keep the agent offline. | | `resume` |
 | Stats | `stats` shows the traffic of today and this month with the limits, whether the agent serves or why not, active streams, speed, number of files and the last heartbeat. It says so when the agent is not running. | | `stats --json` |
@@ -82,10 +90,49 @@ A file that this user cannot open is not published. The hub could ask for it and
 The commands work on the running container:
 
 ```sh
-docker compose exec kino-donor /kino-donor pause
-docker compose exec kino-donor /kino-donor resume
 docker compose exec kino-donor /kino-donor stats
+```
+
+```text
+state: serving
+today: 12.35 GB of 50 GB
+this month: 12.35 GB of 600 GB
+active streams: 0
+observed speed: 0.0 Mbps
+files: 5 movies, 2 tv
+last heartbeat: 29 s ago
+```
+
+The traffic in `stats` can be up to 60 seconds or 1 GB behind. `stats --json` prints the same for programs:
+
+```sh
 docker compose exec kino-donor /kino-donor stats --json
+```
+
+```text
+{"state":"serving","reason":null,"usage":{"day_bytes":12345678901,"day_limit_bytes":50000000000,"month_bytes":12345678901,"month_limit_bytes":600000000000},"written_at":1798319327,"started_at":1798319297,"active_since":1798319297,"last_heartbeat_ok":1798319298,"interval_sec":60,"blocked":null,"active_streams":0,"observed_mbps":0.0,"movies":5,"tv":2,"version":"3.0.0"}
+```
+
+```sh
+docker compose exec kino-donor /kino-donor pause
+```
+
+```text
+state: offline, reason: owner
+```
+
+```sh
+docker compose exec kino-donor /kino-donor resume
+```
+
+```text
+state: serving
+```
+
+`resume` says so when something else still keeps the agent offline:
+
+```text
+state: offline, reason: daily_quota
 ```
 
 When you pause, when a quota is used up or outside the active hours, the agent sends no heartbeat, closes its connections and stops running transfers. It notices this within about a second. The container keeps running and counts as healthy.
@@ -105,9 +152,9 @@ A `.kinoignore` file has one rule per line:
 - `*` stands for any text, `?` for one character. Capital letters do not matter.
 - A line with only `*` hides everything in the folder.
 - An empty file hides its folder. In `MOVIES_DIR` or `TV_DIR` itself an empty file has no effect; use `*` there.
-- A file that cannot be read, or is larger than 256 KB, hides its folder. In `MOVIES_DIR` or `TV_DIR` itself it hides all of that library.
+- A file that cannot be used hides its folder, with a warning in the log. In `MOVIES_DIR` or `TV_DIR` itself it hides all of that library. This happens when the file cannot be read, is larger than 256 KB, has more than 1,000 rules, or has a rule longer than 1,024 characters.
 
-The rules are checked again at every request, so a new rule stops playback at once. The list at the hub changes after the next check of the folders (`MTIME_CHECK_INTERVAL_SEC`, one hour) or a restart. A change of `EXCLUDE_DIRS` needs a restart.
+The rules are checked again at every request, so a new rule stops playback at once. The list at the hub changes after the next check of the folders (`MTIME_CHECK_INTERVAL_SEC`, one hour) or a restart. A change of `EXCLUDE_DIRS` needs a restart. After a restart the agent sends no list until a new scan has ended, so a name that you have just excluded is not sent again from the old list.
 
 Some things are never published: files other than mkv, mp4, m4v, avi, ts, webm and mov; files below 1 MiB; names that start with a dot; system folders such as `@eaDir`, `#recycle` and `$RECYCLE.BIN`; samples, extras, featurettes and trailers; links to folders and links that leave the library.
 
@@ -117,13 +164,15 @@ Some things are never published: files other than mkv, mp4, m4v, avi, ts, webm a
 
 - The agent only makes outgoing connections. It opens no port and has no web page.
 - It connects to the hub over HTTPS and asks your DNS server for the hub's address. Plain HTTP needs `ALLOW_INSECURE_HTTP=true`. It follows no redirects and ignores proxy variables.
+- If you set another `HUB_URL`, that hub can move the agent to `https://kino.vas3k.cloud`, until the next restart. It cannot move it to any other address. With `HUB_CA_FILE` set the agent does not move at all.
 - The hub can send three commands: ping, send a byte range of a file, and send the subtitles of a film. There is no command to run a program, to write a file or to list a folder.
 
 After a lost connection the agent always waits before it connects again, and the waits are random, so that all donors do not return at the same moment:
 
 - When connecting fails, it tries one connection at a time. The wait starts at `POOL_BACKOFF_BASE_SEC` (1 s) and doubles up to `POOL_BACKOFF_MAX_SEC` (60 s); each wait is a random 50 to 100 % of that. It goes back to the start only after a connection has lasted 5 s or carried a command.
-- When the hub drops the idle connections, for example at a restart, the agent waits a random time of up to 3 s and opens one connection. When that works, the others follow one by one with random gaps.
+- When the hub drops the idle connections, for example at a restart, the agent waits a random time of up to 3 s and opens one connection. When that works, the others follow one by one with random gaps. If the hub drops them again within two minutes, the longest wait doubles each time, up to `POOL_BACKOFF_MAX_SEC`.
 - When the hub refuses the token, the agent waits `AUTH_REVOKED_RETRY_SEC` (300 s) and up to 20 % more.
+- When a heartbeat fails, the next one follows after `HEARTBEAT_INTERVAL_SEC` (60 s) and up to 20 % more.
 
 ### Files
 
@@ -161,7 +210,7 @@ Landlock is a part of the Linux kernel with which a program gives up rights for 
 | Kernel | What is limited |
 | --- | --- |
 | 5.13 and later | Files. Reading: the media folders, the folders of `PLEX_DB`, `JELLYFIN_DB` and `PROBE_CACHE`, `HUB_CA_FILE`, `/etc/hosts` and `/etc/resolv.conf`. Writing: `STATE_DIR`, `TMPDIR`, `/dev/null` and existing files in `/proc`. Running: `ffmpeg`, `ffprobe` and itself. |
-| 6.7 and later | Also TCP: connections only to the port of the hub and port 53, no listening. The limit is on the port, not on the address. |
+| 6.7 and later | Also TCP: connections only to the port of the hub, port 53 and, unless `HUB_CA_FILE` is set, port 443; no listening. The limit is on the port, not on the address. |
 | 6.12 and later | Also signals and abstract sockets to processes outside. |
 
 `LANDLOCK=auto` takes what the kernel offers and continues without the rest. `LANDLOCK=require` refuses to start when the limits for files and TCP are not both there. `LANDLOCK=off` switches it off, also for `ffmpeg` and `ffprobe`. The line that begins with `landlock:` in the log shows what is in force. Landlock can also be missing on a new kernel, when it is not built in or not enabled, or when the container runtime blocks its system calls.
@@ -173,8 +222,8 @@ Landlock is a part of the Linux kernel with which a program gives up rights for 
 - The film is handed over as an open file. The programs do not get its path.
 - They get no environment variables, so no token.
 - Landlock leaves them no files but the program itself and, for `ffmpeg`, one folder for the result. From kernel 6.7 it also denies TCP. Without Landlock this part is missing and the rest stays.
-- Seccomp, a filter of the kernel for system calls, lets through only a short list of calls. Not on it are network sockets, starting other processes, deleting or renaming files, mounting, and signals to other processes. It does not depend on Landlock and has no switch. When it cannot be set, the program is not started: films are then listed without details, and subtitles inside films are not available.
-- Memory, processor time, the size of written files and the number of open files are limited. A run that takes too long is killed. Both run at the lowest priority.
+- Seccomp, a filter of the kernel for system calls, lets through only a short list of calls. Not on it are network sockets, starting other processes, deleting or renaming files, mounting, signals to other processes, and turning data in memory into program code. `ffprobe` cannot open a file for writing either. It does not depend on Landlock and has no switch. When it cannot be set, the program is not started: films are then listed without details, and subtitles inside films are not available.
+- Memory, processor time, the size of written files and the number of open files are limited. A run that takes too long is killed. Only one of the two runs at a time, at the lowest priority.
 - This build of FFmpeg has no network support and no decoders for video or audio.
 
 ### What this does not protect against
@@ -182,12 +231,12 @@ Landlock is a part of the Linux kernel with which a program gives up rights for 
 - **The hub's operator** sees the list and your IP address, can ask for every listed file in full, and can use all the bandwidth and quota that you allow.
 - **Listing the wrong thing.** Whatever is in the two folders and not excluded is published. What was sent once cannot be taken back.
 - **A fault in the kernel or in Docker.** All of the above depends on them.
-- **A fault in the agent itself.** The agent holds the token and can read the whole media folders, also excluded files, and the databases you mount. Without Landlock's TCP limit it could also reach other machines on your network.
+- **A fault in the agent itself.** The agent holds the token and can read the whole media folders, also excluded files, and the databases you mount. It could also reach other machines on your network: on the ports in the table above where Landlock limits TCP, on every port where it does not.
 - **Someone with access to Docker on your machine**, who can read the token and change every setting.
 
 ## All variables
 
-An empty value means the default. Times are in seconds. A value that cannot be read stops the start with exit code 2; a number outside its range is moved to the nearest limit, with a warning. Switches take `1`/`0`, `true`/`false`, `yes`/`no` and `on`/`off`; `ALLOW_ROOT` takes only `1`.
+An empty value means the default. Times are in seconds. A value that cannot be read stops the start with exit code 2; a number outside its range is moved to the nearest limit, with a warning. Switches take `1`/`0`, `true`/`false`, `yes`/`no` and `on`/`off`.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
@@ -196,7 +245,7 @@ An empty value means the default. Times are in seconds. A value that cannot be r
 | `HUB_CA_FILE` | not set | PEM file with certificate authorities for the hub. It replaces the built-in public ones. |
 | `DONOR_TOKEN_FILE` | not set; Compose: `/run/secrets/donor_token` | File with the token. Wins over `DONOR_TOKEN`. |
 | `DONOR_TOKEN` | not set | The token itself. Everybody who can inspect the container can read it; use the file. |
-| `PLEDGED_MBPS` | `300` | Pledged speed and speed limit in Mbps; `0` means no limit. Text without a number at the start counts as `300`. |
+| `PLEDGED_MBPS` | `300` | Pledged speed and speed limit in Mbps; `0` means no limit. A value that does not start with a number counts as `300`, with a warning in the log. |
 | `RATE_LIMIT_MBPS`, `MAX_MBPS` | not set | Other names for `PLEDGED_MBPS`, used when it is not set. `compose.yaml` always sets it. |
 | `RATE_LIMIT_ENABLED` | `true` | Enforce the speed limit. |
 | `DAILY_LIMIT_GB` | `0` | Quota per day in GB; `0` means none. |
@@ -218,10 +267,10 @@ An empty value means the default. Times are in seconds. A value that cannot be r
 | `MTIME_CHECK_INTERVAL_SEC` | `3600` | Time between quick checks for changed folders, at least 30. |
 | `CATALOG_REFRESH_INTERVAL_SEC` | `86400` | Time after which an unchanged list is sent again, at least 300. |
 | `PAUSED_CATALOG_RETRY_SEC` | `600` | Wait before the list is offered again while the hub has the donor paused, at least 60. |
-| `ROOT_MISSING_GRACE_SEC` | `21600` | How long the last list is kept when a media folder is missing, empty or unreadable. |
+| `ROOT_MISSING_GRACE_SEC` | `21600` | How long the last list is kept when `MOVIES_DIR` or `TV_DIR` is missing, unreadable or without any video. |
 | `SCAN_YIELD_TO_STREAMS` | `true` | Slow the scan down while transfers run. |
-| `PLEX_DB` | not set | Plex database, read for film numbers. |
-| `JELLYFIN_DB` | not set | Jellyfin database, read for film numbers. |
+| `PLEX_DB` | not set | Plex database, read for film numbers with every scan. |
+| `JELLYFIN_DB` | not set | Jellyfin database, read for film numbers with every scan. |
 | `PROBE_TIMEOUT_SEC` | `20` | Time limit for one run of `ffprobe`, at least 1. |
 | `PROBE_FAIL_RETRY_SEC` | `600` | Wait before a film whose details could not be read is tried again, at least 30. |
 | `PROBE_CACHE_FLUSH_EVERY` | `25` | Films read between two saves during a scan, at least 1. |
@@ -236,7 +285,7 @@ An empty value means the default. Times are in seconds. A value that cannot be r
 | `PROBE_CACHE` | not set | Old setting. Its parent folder is used when `STATE_DIR` is not set. |
 | `ALLOWLIST_CACHE` | not set | Old setting. Ignored with a warning. |
 | `LANDLOCK` | `auto` | `auto`, `require` or `off`. |
-| `ALLOW_ROOT` | not set | `1` allows running as root. |
+| `ALLOW_ROOT` | `false` | Allow running as root. |
 | `ACCESS_LOG` | `true` | One log line per request. It is written at every `LOG_LEVEL`. |
 | `LOG_LEVEL` | `INFO` | `OFF`, `ERROR`, `WARN`, `INFO`, `DEBUG` or `TRACE`. Python's `CRITICAL`, `FATAL`, `WARNING` and `NOTSET` work too. |
 | `LOG_FORMAT` | `text` | `text` or `json`. |
@@ -245,17 +294,80 @@ An empty value means the default. Times are in seconds. A value that cannot be r
 
 ## Check before you trust
 
-None of these commands needs the token or the network.
+None of these commands connects to the network. They are shown here for the running container; before the first start use `docker compose run --rm kino-donor` with the same command. The library in the examples is invented.
 
-- `check-config` shows the settings in use without the token, whether each media folder can be read and why not, whether `STATE_DIR` can be written, whether both media programs are there, and what Landlock support the kernel has. It exits with 1 when the agent would not start.
-- `scan` goes through the library once with the real rules. It prints every path that would be published with its size, then what is left out and why, then totals. It writes nothing to `STATE_DIR` and sends nothing.
-- `version` prints the version. `healthcheck` is for Docker. Without a command the agent runs. An unknown command or option exits with 2.
+`version` prints the version. An unknown command or option prints the usage and exits with 2.
+
+### check-config
+
+It shows the settings in use without the token, and whether the agent could work with them. Here the list of settings is shortened:
+
+```sh
+docker compose exec kino-donor /kino-donor check-config
+```
+
+```text
+HUB_URL=https://kino.vas3k.cloud
+ALLOW_INSECURE_HTTP=false
+DONOR_TOKEN=[redacted]
+PLEDGED_MBPS=300
+...
+
+landlock: abi=4 files=true network=true scope=false skipped=none
+MOVIES_DIR /media/movies: readable
+TV_DIR /media/tv: readable
+STATE_DIR /state: writable
+FFMPEG_PATH /usr/local/bin/ffmpeg: found
+FFPROBE_PATH /usr/local/bin/ffprobe: found
+run would start
+```
+
+The exit code is 0 when the agent would start and 1 when it would not; the last lines then give the reasons. A missing token is such a reason. A media folder that cannot be read, or a media program that is missing, is not: the agent starts without it. So look for `not readable` and `not found` too.
+
+### scan
+
+It goes through the library once with the real rules and prints every path that would be published, with its size in bytes, then what is left out and why, then totals. It writes nothing to `STATE_DIR` and does not need the token. The exit code is 1 when something could not be read.
+
+```sh
+docker compose exec kino-donor /kino-donor scan
+```
+
+```text
+publish	movies	4200000000	Arrival at Dawn (2019)/Arrival at Dawn (2019).mkv
+publish	movies	1500000000	Boats.mp4
+publish	movies	700000000	Kids/Moon Garden.mkv
+publish	movies	1500000000	Paper Boats (2007).mp4
+publish	movies	700000000	odd\nname.mkv
+publish	tv	950000000	Harbour Lights/Season 01/Harbour Lights S01E01.mkv
+publish	tv	910000000	Harbour Lights/Season 01/Harbour Lights S01E02.mkv
+exclude	movies	hidden, sample, extras or system name	.trash/
+exclude	movies	hidden, sample, extras or system name	Arrival at Dawn (2019)/Arrival at Dawn-sample.mkv
+exclude	movies	not a video file	Arrival at Dawn (2019)/poster.jpg
+exclude	movies	.kinoignore	Family/
+exclude	movies	not a video file	Kids/.kinoignore
+exclude	movies	.kinoignore	Kids/draft cut.mkv
+exclude	movies	link to an excluded file	Kids/party.mkv
+exclude	movies	EXCLUDE_DIRS	Private/
+exclude	movies	smaller than 1 MiB	half-copied.mkv
+exclude	movies	link is broken, absolute or leaves the library	passwd.mkv
+exclude	tv	hidden, sample, extras or system name	Harbour Lights/Extras/
+total	publish	7	10460000000 bytes
+total	exclude	2	.kinoignore
+total	exclude	1	EXCLUDE_DIRS
+total	exclude	3	hidden, sample, extras or system name
+total	exclude	1	link is broken, absolute or leaves the library
+total	exclude	1	link to an excluded file
+total	exclude	2	not a video file
+total	exclude	1	smaller than 1 MiB
+```
 
 To run `scan` with no network at all:
 
 ```sh
 docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true --user 1000:1000 --mount type=bind,src=/srv/media/movies,dst=/media/movies,readonly --mount type=bind,src=/srv/media/tv,dst=/media/tv,readonly ghcr.io/nks/kino-donor:3 scan
 ```
+
+### The image
 
 Releases are built by the workflow `.github/workflows/release.yml` and signed there with cosign. The notes of each release hold the digest of the image. Check that this workflow built it from the tag you expect:
 
@@ -273,12 +385,12 @@ You then have to change it by hand for every update. The signature says where th
 
 ## Troubleshooting
 
-- **The library is empty or films are missing.** Run `check-config` and `scan`. Most often the user in `user:` cannot read the files or enter a folder. When a mounted folder disappears, the last list is kept for six hours (`ROOT_MISSING_GRACE_SEC`).
+- **The library is empty or films are missing.** Run `check-config` and `scan`. Most often the user in `user:` cannot read the files or enter a folder, or the disk was mounted after the container had started; then restart the container. When a mounted folder disappears, the last list is kept for six hours (`ROOT_MISSING_GRACE_SEC`).
 - **The container restarts again and again and the log says that the application state could not be opened.** `STATE_DIR` must be writable for the user in `user:`. This happens when the state volume was used by another user before. Change its owner or use a new volume; a new volume means a new scan and counters at zero.
 - **The state becomes unwritable later**, for example on a full disk. With a quota set the agent goes offline until it can write again; `stats` names the reason.
 - **401 or 403.** The hub refuses the token. Check that `donor_token.txt` holds the current token and nothing else, and that `user:` can read it. After a change run `docker compose up -d --force-recreate`. The agent tries again by itself after about five minutes.
 - **An old NAS kernel without Landlock.** With `LANDLOCK=auto` the agent runs, and `check-config` and the `landlock:` line in the log show what is missing. The container's limits and seccomp stay. `LANDLOCK=require` does not start on such a kernel.
-- **Exit code 2 at the start.** A setting has a value that cannot be read; the message names the variable.
+- **Exit code 2 at the start.** A setting has a value that cannot be read; the message names the variable and the reason.
 
 ## Build it yourself
 
@@ -286,7 +398,7 @@ You then have to change it by hand for every update. The signature says where th
 docker build --tag kino-donor:local .
 ```
 
-The build uses Rust 1.100, compiles FFmpeg 9.1 from source. The base images and the FFmpeg source are pinned by checksum, the Rust packages by `Cargo.lock`. Put `kino-donor:local` into `compose.yaml` as `image:` to use the result.
+The build uses Rust 1.100 and compiles FFmpeg 9.1 from source. The base images and the FFmpeg source are pinned by checksum, the Rust packages by `Cargo.lock`. Put `kino-donor:local` into `compose.yaml` as `image:` to use the result.
 
 The checks that the project uses, in Docker:
 
@@ -298,7 +410,7 @@ Without Docker, `cargo build --release --locked` works on Linux with Rust 1.100.
 
 ## Licence and FFmpeg
 
-`kino-donor` is under the MIT licence, see `LICENSE`. The image lists the Rust packages in it, with their licences, in `/licenses/third-party.txt`.
+`kino-donor` is under the MIT licence, see `LICENSE`. The licence texts of everything in the image are in its folder `/licenses`: `third-party.txt` lists the Rust packages, `crates/` has their texts, and `rust/`, `musl/` and `ffmpeg/` those of the Rust library, musl and FFmpeg.
 
 The image contains `ffmpeg` and `ffprobe` from FFmpeg 9.1, under the GNU Lesser General Public License, version 2.1 or later. They are separate programs, built without the GPL and non-free parts from the unchanged source at `https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz` (SHA-256 `1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433`). The licence text, the source address, the version and the build options are in `/licenses/ffmpeg/`. This project is not connected with FFmpeg or with the hub.
 
