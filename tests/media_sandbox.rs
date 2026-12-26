@@ -22,7 +22,12 @@ use kino_donor::media::sandbox::{
 use kino_donor::shutdown::Stop;
 
 fn run_caged(spec: ChildSpec, landlock: LandlockMode) -> Result<ChildOutput, ChildError> {
-    run(&media_slot(&Stop::new(), None).unwrap(), spec, landlock)
+    run(
+        &media_slot(&|| false, None).unwrap(),
+        spec,
+        landlock,
+        &|| false,
+    )
 }
 
 static SANDBOX_EXE_INIT: Once = Once::new();
@@ -84,7 +89,7 @@ fn run_child(
     max_stdout: usize,
     limits: Limits,
 ) -> Result<ChildOutput, ChildError> {
-    let slot = media_slot(&Stop::new(), None).unwrap();
+    let slot = media_slot(&|| false, None).unwrap();
     run_child_in(&slot, program, args, input, timeout, max_stdout, limits)
 }
 
@@ -110,6 +115,7 @@ fn run_child_in(
             limits,
         },
         LandlockMode::Auto,
+        &|| false,
     )
 }
 
@@ -374,7 +380,7 @@ fn environment_is_empty() {
 fn deadline_kills_long_running_child() {
     let marker = format!("kd-cage-deadline-{}", std::process::id());
     let (_dir, input) = write_input(b"");
-    let slot = media_slot(&Stop::new(), None).unwrap();
+    let slot = media_slot(&|| false, None).unwrap();
     let started = Instant::now();
     let result = run_child_in(
         &slot,
@@ -521,18 +527,51 @@ os._exit(0)
 }
 
 #[test]
+fn a_running_child_ends_when_the_agent_is_stopped_or_blocked() {
+    ensure_sandbox_exe();
+    let marker = format!("kd-cage-stopped-{}", std::process::id());
+    let is_running = || {
+        proc_cmdlines()
+            .iter()
+            .any(|args| args.iter().any(|arg| arg == &marker))
+    };
+    let (_dir, input) = write_input(b"");
+    let slot = media_slot(&|| false, None).unwrap();
+    let started = Instant::now();
+    let result = run(
+        &slot,
+        ChildSpec {
+            program: Path::new("/usr/bin/python3"),
+            args: ["-c", "import time; time.sleep(601)", marker.as_str()]
+                .map(OsString::from)
+                .to_vec(),
+            input,
+            out_dir: None,
+            timeout: Duration::from_secs(10),
+            max_stdout: 1024,
+            limits: Limits::default(),
+        },
+        LandlockMode::Auto,
+        &|| started.elapsed() > Duration::from_millis(500),
+    );
+    assert_eq!(result, Err(ChildError::Stopped));
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(!is_running());
+}
+
+#[test]
 fn waiting_for_the_slot_ends_with_the_limit_or_the_stop_signal() {
-    let held = media_slot(&Stop::new(), None).unwrap();
+    let held = media_slot(&|| false, None).unwrap();
     let started = Instant::now();
     let limit = Duration::from_millis(300);
-    let busy = media_slot(&Stop::new(), Some(limit)).unwrap_err();
+    let busy = media_slot(&|| false, Some(limit)).unwrap_err();
     assert_eq!(busy, SlotError::Busy);
     assert!(started.elapsed() >= limit);
 
     let stop = Stop::new();
     let waiter = std::thread::spawn({
         let stop = stop.clone();
-        move || media_slot(&stop, None).map(|_| ())
+        move || media_slot(&|| stop.is_set(), None).map(|_| ())
     });
     std::thread::sleep(Duration::from_millis(300));
     assert!(!waiter.is_finished());
@@ -544,7 +583,7 @@ fn waiting_for_the_slot_ends_with_the_limit_or_the_stop_signal() {
     }
     assert_eq!(waiter.join().unwrap(), Err(SlotError::Stopped));
     drop(held);
-    assert!(media_slot(&Stop::new(), None).is_ok());
+    assert!(media_slot(&|| false, None).is_ok());
 }
 
 #[test]
@@ -621,7 +660,7 @@ fn proc_cmdlines_splits_arguments_on_nul() {
 #[test]
 fn endless_stdout_exceeds_cap() {
     let (_dir, input) = write_input(b"");
-    let slot = media_slot(&Stop::new(), None).unwrap();
+    let slot = media_slot(&|| false, None).unwrap();
     let started = Instant::now();
     let result = run_child_in(
         &slot,

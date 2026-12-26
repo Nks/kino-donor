@@ -13,11 +13,13 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use kino_donor::config::LandlockMode;
+use kino_donor::config::{Config, LandlockMode};
+use kino_donor::media::probe::probe;
 use kino_donor::media::sandbox::{
-    ChildError, ChildSpec, Limits, media_slot, run, set_test_sandbox_exe,
+    ChildError, ChildSpec, Limits, SlotError, media_slot, run, set_test_sandbox_exe,
 };
 use kino_donor::shutdown::Stop;
+use kino_donor::types::ProbeOutcome;
 
 static WARNINGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -36,7 +38,7 @@ impl log::Log for Warnings {
 }
 
 #[test]
-fn a_child_that_outlives_the_kill_frees_the_slot_and_is_reaped_later() {
+fn a_child_that_outlives_the_kill_bars_new_children_until_it_is_reaped() {
     log::set_logger(&Warnings).unwrap();
     log::set_max_level(log::LevelFilter::Warn);
     let dir = tempfile::tempdir().unwrap();
@@ -50,10 +52,9 @@ fn a_child_that_outlives_the_kill_frees_the_slot_and_is_reaped_later() {
     std::fs::set_permissions(&exe, Permissions::from_mode(0o700)).unwrap();
     set_test_sandbox_exe(exe);
 
-    let stop = Stop::new();
     let started = Instant::now();
     let result = run(
-        &media_slot(&stop, None).unwrap(),
+        &media_slot(&|| false, None).unwrap(),
         ChildSpec {
             program: Path::new("/bin/true"),
             args: Vec::new(),
@@ -64,10 +65,10 @@ fn a_child_that_outlives_the_kill_frees_the_slot_and_is_reaped_later() {
             limits: Limits::default(),
         },
         LandlockMode::Off,
+        &|| false,
     );
     assert_eq!(result, Err(ChildError::Timeout));
     assert!(started.elapsed() < Duration::from_secs(8));
-    assert!(media_slot(&stop, Some(Duration::ZERO)).is_ok());
 
     let pid = std::fs::read_to_string(pid_file).unwrap();
     let process = Path::new("/proc").join(&pid);
@@ -75,8 +76,20 @@ fn a_child_that_outlives_the_kill_frees_the_slot_and_is_reaped_later() {
     let warnings = WARNINGS.lock().unwrap();
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     assert!(warnings[0].contains(&pid), "{warnings:?}");
-    while process.exists() {
-        assert!(started.elapsed() < Duration::from_secs(20), "never reaped");
+    let refused = Instant::now();
+    assert_eq!(
+        media_slot(&|| false, None).unwrap_err(),
+        SlotError::Busy,
+        "a second child may get stuck like the first"
+    );
+    let (config, _) =
+        Config::from_lookup(&|name| (name == "DONOR_TOKEN").then(|| "test-token".into())).unwrap();
+    let outcome = probe(&config, &Stop::new(), File::open("/dev/null").unwrap());
+    assert!(matches!(outcome, ProbeOutcome::Failed { at_unix } if at_unix > 0));
+    assert!(refused.elapsed() < Duration::from_secs(1));
+    while media_slot(&|| false, None).is_err() {
+        assert!(started.elapsed() < Duration::from_secs(20), "never freed");
         std::thread::sleep(Duration::from_millis(50));
     }
+    assert!(!process.exists(), "never reaped");
 }

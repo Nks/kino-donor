@@ -262,7 +262,7 @@ fn garbage_input_fails() {
 
 #[test]
 fn a_probe_that_waits_for_the_slot_sees_the_stop_signal() {
-    let _held = media_slot(&Stop::new(), None).unwrap();
+    let _held = media_slot(&|| false, None).unwrap();
     let stop = Stop::new();
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::spawn({

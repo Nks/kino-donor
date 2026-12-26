@@ -144,8 +144,8 @@ if ! media_output=$(docker_cmd run --rm --name "$media_container" \
         -show_entries stream=codec_name -of json < /helper/film.mkv
       $busybox mkdir /tmp/out
       $cage --out-dir /tmp/out -- /usr/local/bin/ffmpeg -y -nostdin -hide_banner -v error \
-        -protocol_whitelist fd,file -fd 0 -i fd: \
-        -map 0:1 -c:s srt -fs 6291456 /tmp/out/s0.srt < /helper/film.mkv
+        -protocol_whitelist fd -fd 0 -i fd: \
+        -map 0:1 -c:s srt -fs 6291456 -protocol_whitelist file /tmp/out/s0.srt < /helper/film.mkv
       $busybox cat /tmp/out/s0.srt
     ' sh "/helper/lib/$helper_loader" 2>&1); then
   printf '%s\n' "$media_output" >&2
