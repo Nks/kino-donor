@@ -358,6 +358,36 @@ fn start_closing_tunnel_server() -> (u16, CapturedList) {
     (port, captured)
 }
 
+fn start_invalid_command_server(input: Vec<u8>) -> (u16, Arc<Mutex<Vec<u8>>>) {
+    let listener = TcpListener::bind(("127.0.0.1", 0u16)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let reply = Arc::new(Mutex::new(Vec::new()));
+    let reply_inner = Arc::clone(&reply);
+    std::thread::spawn(move || {
+        let Ok((mut stream, _)) = listener.accept() else {
+            return;
+        };
+        if read_head(&mut stream).is_empty() {
+            return;
+        }
+        let _ = stream.write_all(
+            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: vas3k-donor\r\nConnection: Upgrade\r\n\r\n",
+        );
+        let _ = stream.write_all(&input);
+        let _ = stream.flush();
+        let mut received = Vec::new();
+        let mut byte = [0u8; 1];
+        while !received.ends_with(b"\n") {
+            match stream.read(&mut byte) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => received.push(byte[0]),
+            }
+        }
+        *reply_inner.lock().unwrap() = received;
+    });
+    (port, reply)
+}
+
 enum HttpResponse {
     Json {
         paused: bool,
@@ -660,6 +690,40 @@ fn hub_tunnel_oversized_command_line_is_error() {
     let tls = tls_for(&cfg);
     let mut tunnel = connect(&cfg, &tls).unwrap();
     assert!(tunnel.read_command(Duration::from_secs(5)).is_err());
+}
+
+#[test]
+fn hub_tunnel_invalid_command_lines_get_invalid_command_reply() {
+    let oversized = {
+        let mut line = vec![b'a'; 9_000];
+        line.push(b'\n');
+        line
+    };
+    for (input, empty) in [(b"\n".to_vec(), true), (oversized, false)] {
+        let (port, replies) = start_invalid_command_server(input);
+        let cfg = make_http_config("127.0.0.1", port, None);
+        let tls = tls_for(&cfg);
+        let mut tunnel = connect(&cfg, &tls).unwrap();
+        let result = tunnel.read_command(Duration::from_secs(5));
+        if empty {
+            assert_eq!(result.unwrap(), Vec::<u8>::new());
+        } else {
+            assert!(result.is_err());
+        }
+        drop(tunnel);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let reply = loop {
+            let current = replies.lock().unwrap().clone();
+            if !current.is_empty() || Instant::now() >= deadline {
+                break current;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(
+            reply,
+            b"{\"ok\": false, \"error\": \"invalid_command\"}\n".to_vec()
+        );
+    }
 }
 
 #[test]

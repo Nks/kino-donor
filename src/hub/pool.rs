@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
+use std::io;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -15,6 +16,9 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(8);
 const CONTROL_WAIT: Duration = Duration::from_secs(1);
 const SHORT_TUNNEL_LIFETIME: Duration = Duration::from_secs(5);
 const CONNECT_LOG_INTERVAL: Duration = Duration::from_secs(60);
+const LOSS_WAIT_MAX: Duration = Duration::from_secs(3);
+const RECOVERY_GAP_MIN: Duration = Duration::from_millis(100);
+const RECOVERY_GAP_MAX: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PoolPhase {
@@ -58,6 +62,7 @@ pub struct PoolState {
     backoff_base: Duration,
     backoff_max: Duration,
     auth_retry: Duration,
+    auth_pause: Duration,
     phase: PoolPhase,
     failures: u32,
     backoff_set_at: Option<Instant>,
@@ -67,6 +72,9 @@ pub struct PoolState {
     probe_in_flight: bool,
     probe_attempt: Option<u64>,
     pending_probe: Option<PendingProbe>,
+    loss_wait_until: Option<Instant>,
+    loss_attempt: Option<u64>,
+    recovery_refill: bool,
     recovery: u64,
     next_attempt: u64,
     attempts: HashMap<u64, ConnectAttempt>,
@@ -87,6 +95,7 @@ impl PoolState {
             backoff_base,
             backoff_max,
             auth_retry,
+            auth_pause: Duration::ZERO,
             phase: PoolPhase::Healthy,
             failures: 0,
             backoff_set_at: None,
@@ -96,6 +105,9 @@ impl PoolState {
             probe_in_flight: false,
             probe_attempt: None,
             pending_probe: None,
+            loss_wait_until: None,
+            loss_attempt: None,
+            recovery_refill: false,
             recovery: 0,
             next_attempt: 0,
             attempts: HashMap::new(),
@@ -122,9 +134,14 @@ impl PoolState {
     pub fn wanted(&mut self, now: Instant) -> usize {
         self.refresh(now);
         match self.phase {
-            PoolPhase::Healthy => self
-                .pool_size
-                .saturating_sub(self.idle.saturating_add(self.attempts.len())),
+            PoolPhase::Healthy => {
+                if self.loss_wait_until.is_some() || self.loss_attempt.is_some() {
+                    self.loss_wanted(now)
+                } else {
+                    self.pool_size
+                        .saturating_sub(self.idle.saturating_add(self.attempts.len()))
+                }
+            }
             PoolPhase::Probing => {
                 if self.probe_in_flight || self.pending_probe.is_some() {
                     0
@@ -134,6 +151,22 @@ impl PoolState {
             }
             PoolPhase::Backoff | PoolPhase::AuthPaused => 0,
         }
+    }
+
+    fn loss_wanted(&mut self, now: Instant) -> usize {
+        if self.loss_attempt.is_some() || !self.attempts.is_empty() {
+            return 0;
+        }
+        if self.loss_wait_until.is_some_and(|until| now < until) {
+            return 0;
+        }
+        let missing = self.pool_size.saturating_sub(self.idle);
+        if missing == 0 {
+            self.clear_loss();
+            self.recovery_refill = false;
+            return 0;
+        }
+        1
     }
 
     pub fn next_wake(&mut self, now: Instant) -> Option<Instant> {
@@ -150,7 +183,12 @@ impl PoolState {
                 }
             }
             PoolPhase::Healthy => {
-                if self.wanted(now) > 0 {
+                let waiting = self.loss_wait_until.is_some_and(|until| now < until);
+                if waiting {
+                    self.loss_wait_until
+                } else if self.loss_attempt.is_some() {
+                    None
+                } else if self.wanted(now) > 0 {
                     Some(now)
                 } else {
                     None
@@ -171,6 +209,10 @@ impl PoolState {
         let probe = self.phase == PoolPhase::Probing
             && !self.probe_in_flight
             && self.pending_probe.is_none();
+        let loss_replacement = self.phase == PoolPhase::Healthy
+            && self.loss_attempt.is_none()
+            && self.attempts.is_empty()
+            && self.loss_wait_until.is_some_and(|until| now >= until);
         let id = self.next_attempt;
         self.next_attempt = self.next_attempt.wrapping_add(1);
         let attempt = ConnectAttempt {
@@ -183,6 +225,9 @@ impl PoolState {
             self.probe_in_flight = true;
             self.probe_attempt = Some(id);
         }
+        if loss_replacement {
+            self.loss_attempt = Some(id);
+        }
         self.attempts.insert(id, attempt);
         attempt
     }
@@ -191,6 +236,10 @@ impl PoolState {
         self.refresh(now);
         if !self.remove_attempt(attempt) {
             return false;
+        }
+        let loss_replacement = self.loss_attempt == Some(attempt.id());
+        if loss_replacement {
+            self.clear_loss();
         }
         self.idle = self.idle.saturating_add(1);
         let awaiting_proof = attempt.recovery == self.recovery
@@ -203,11 +252,20 @@ impl PoolState {
                 started: now,
             });
         }
+        if loss_replacement && self.failures == 0 && self.phase == PoolPhase::Healthy {
+            self.recovery_refill = self
+                .pool_size
+                .saturating_sub(self.idle.saturating_add(self.attempts.len()))
+                > 0;
+        }
         true
     }
 
     pub fn connect_cancelled(&mut self, now: Instant, attempt: ConnectAttempt) {
         self.refresh(now);
+        if self.loss_attempt == Some(attempt.id()) {
+            self.clear_loss();
+        }
         self.remove_attempt(attempt);
     }
 
@@ -218,6 +276,9 @@ impl PoolState {
         factor: f64,
     ) -> Duration {
         self.refresh(now);
+        if self.loss_attempt == Some(attempt.id()) {
+            self.clear_loss();
+        }
         if !self.remove_attempt(attempt) || attempt.recovery != self.recovery {
             return Duration::ZERO;
         }
@@ -242,6 +303,7 @@ impl PoolState {
     }
 
     fn fail(&mut self, now: Instant, started: Instant, factor: f64) -> Duration {
+        self.clear_loss();
         if self.phase == PoolPhase::AuthPaused || self.auth_until.is_some_and(|until| now < until) {
             return Duration::ZERO;
         }
@@ -255,6 +317,7 @@ impl PoolState {
                 return Duration::ZERO;
             }
         }
+        self.recovery_refill = true;
         self.failures = self.failures.saturating_add(1);
         let delay = self.delay(self.failures, factor);
         let until = match now.checked_add(delay) {
@@ -289,14 +352,31 @@ impl PoolState {
         self.auth_rejected(now, code)
     }
 
+    pub fn connect_auth_rejected_with_jitter(
+        &mut self,
+        now: Instant,
+        attempt: ConnectAttempt,
+        code: u16,
+        random: f64,
+    ) -> bool {
+        self.remove_attempt(attempt);
+        self.auth_rejected_with_jitter(now, code, random)
+    }
+
     pub fn auth_rejected(&mut self, now: Instant, code: u16) -> bool {
+        self.auth_rejected_with_jitter(now, code, 0.0)
+    }
+
+    pub fn auth_rejected_with_jitter(&mut self, now: Instant, code: u16, random: f64) -> bool {
         self.refresh(now);
         let was_paused =
             self.phase == PoolPhase::AuthPaused || self.auth_until.is_some_and(|until| now < until);
         if !was_paused {
             self.failures = self.failures.saturating_add(1);
         }
-        let until = match now.checked_add(self.auth_retry) {
+        let pause = auth_pause_duration(self.auth_retry, random);
+        self.auth_pause = pause;
+        let until = match now.checked_add(pause) {
             Some(until) => until,
             None => now,
         };
@@ -308,6 +388,8 @@ impl PoolState {
         self.phase = PoolPhase::AuthPaused;
         self.probe_in_flight = false;
         self.probe_attempt = None;
+        self.recovery_refill = true;
+        self.clear_loss();
         self.recovery = self.recovery.wrapping_add(1);
         self.last_auth_code = Some(code);
         !was_paused
@@ -336,6 +418,39 @@ impl PoolState {
         } else {
             self.idle = self.idle.saturating_sub(1);
         }
+    }
+
+    pub fn idle_lost(&mut self, now: Instant, random: f64) -> bool {
+        self.refresh(now);
+        let proven = self.finish_idle(now, None, true);
+        self.begin_loss(now, random);
+        proven
+    }
+
+    fn idle_lost_for(&mut self, now: Instant, attempt_id: u64, random: f64) -> bool {
+        self.refresh(now);
+        let proven = self.finish_idle(now, Some(attempt_id), true);
+        self.begin_loss(now, random);
+        proven
+    }
+
+    fn begin_loss(&mut self, now: Instant, random: f64) {
+        if self.loss_wait_until.is_some() || self.loss_attempt.is_some() {
+            return;
+        }
+        if self.phase != PoolPhase::Healthy || self.failures > 0 {
+            return;
+        }
+        let delay = random_duration(Duration::ZERO, LOSS_WAIT_MAX, random);
+        self.loss_wait_until = Some(match now.checked_add(delay) {
+            Some(until) => until,
+            None => now,
+        });
+    }
+
+    fn clear_loss(&mut self) {
+        self.loss_wait_until = None;
+        self.loss_attempt = None;
     }
 
     fn finish_idle(&mut self, now: Instant, attempt_id: Option<u64>, allow_proof: bool) -> bool {
@@ -405,6 +520,10 @@ impl PoolState {
         self.last_auth_code
     }
 
+    pub fn auth_pause(&self) -> Duration {
+        self.auth_pause
+    }
+
     fn due_probe(&self, now: Instant) -> Option<ConnectAttempt> {
         self.pending_probe.and_then(|pending| {
             if now.saturating_duration_since(pending.started) >= SHORT_TUNNEL_LIFETIME {
@@ -430,6 +549,7 @@ impl PoolState {
         self.auth_probe_needed = false;
         self.probe_in_flight = false;
         self.probe_attempt = None;
+        self.recovery_refill = true;
         self.phase = PoolPhase::Healthy;
         self.recovery = self.recovery.wrapping_add(1);
         true
@@ -483,6 +603,24 @@ impl PoolState {
         scaled.mul_f64(factor)
     }
 
+    fn begin_refill(&mut self, now: Instant) -> bool {
+        self.refresh(now);
+        if self.phase == PoolPhase::Healthy
+            && self.loss_wait_until.is_none()
+            && self.loss_attempt.is_none()
+            && self.recovery_refill
+        {
+            self.recovery_refill = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn connect_gap(&self, random: f64) -> Duration {
+        random_duration(RECOVERY_GAP_MIN, RECOVERY_GAP_MAX, random)
+    }
+
     fn remove_attempt(&mut self, attempt: ConnectAttempt) -> bool {
         let removed = self.attempts.remove(&attempt.id).is_some();
         if removed && self.probe_attempt == Some(attempt.id) {
@@ -496,6 +634,22 @@ impl PoolState {
         self.refresh(now);
         self.phase != PoolPhase::AuthPaused
     }
+}
+
+fn random_fraction(random: f64) -> f64 {
+    if random.is_finite() {
+        random.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+fn random_duration(min: Duration, max: Duration, random: f64) -> Duration {
+    min.saturating_add((max - min).mul_f64(random_fraction(random)))
+}
+
+fn auth_pause_duration(base: Duration, random: f64) -> Duration {
+    base.mul_f64(1.0 + random_fraction(random) * 0.2)
 }
 
 pub type BoolCallback = Arc<dyn Fn() -> bool + Send + Sync>;
@@ -604,9 +758,11 @@ impl PoolHandle {
     pub fn auth_rejected(&self, code: u16) {
         let (new_pause, pause) = {
             let mut inner = lock(&self.shared.inner);
-            let new_pause = inner.pool.auth_rejected(Instant::now(), code);
+            let new_pause = inner
+                .pool
+                .auth_rejected_with_jitter(Instant::now(), code, random_unit());
             inner.recovery_log_pending = true;
-            let pause = inner.pool.auth_retry;
+            let pause = inner.pool.auth_pause();
             self.shared.notify_change(&mut inner);
             (new_pause, pause)
         };
@@ -855,6 +1011,7 @@ fn workers_full(inner: &SharedInner, cap: usize) -> bool {
 }
 
 fn refill(runtime: &Runtime, shared: &Arc<Shared>, mut remaining: usize) {
+    let mut jitter = None;
     while remaining > 0 {
         if runtime.stop.is_set() {
             return;
@@ -875,6 +1032,9 @@ fn refill(runtime: &Runtime, shared: &Arc<Shared>, mut remaining: usize) {
             }
             if inner.pool.wanted(now) == 0 {
                 return;
+            }
+            if jitter.is_none() {
+                jitter = Some(inner.pool.begin_refill(now));
             }
             inner.workers = inner.workers.saturating_add(1);
             let attempt = inner.pool.start_connect(now);
@@ -918,7 +1078,15 @@ fn refill(runtime: &Runtime, shared: &Arc<Shared>, mut remaining: usize) {
         }
         remaining = remaining.saturating_sub(1);
         if remaining > 0 {
-            let _ = runtime.stop.wait(CONNECT_GAP);
+            let gap = {
+                let inner = lock(&shared.inner);
+                if jitter == Some(true) {
+                    inner.pool.connect_gap(random_unit())
+                } else {
+                    CONNECT_GAP
+                }
+            };
+            let _ = runtime.stop.wait(gap);
         }
     }
 }
@@ -1006,6 +1174,13 @@ fn fail_connect(shared: &Shared, config: &Config, attempt: ConnectAttempt, error
     }
 }
 
+enum IdleCommand {
+    Command(Vec<u8>),
+    Invalid,
+    Timeout,
+    Lost,
+}
+
 fn worker_main(worker: WorkerCtx) {
     let WorkerCtx {
         config,
@@ -1022,11 +1197,14 @@ fn worker_main(worker: WorkerCtx) {
         Err(ConnectError::Auth(code)) => {
             let (new_pause, pause) = {
                 let mut inner = lock(&shared.inner);
-                let new_pause = inner
-                    .pool
-                    .connect_auth_rejected(Instant::now(), attempt, code);
+                let new_pause = inner.pool.connect_auth_rejected_with_jitter(
+                    Instant::now(),
+                    attempt,
+                    code,
+                    random_unit(),
+                );
                 inner.recovery_log_pending = true;
-                let pause = inner.pool.auth_retry;
+                let pause = inner.pool.auth_pause();
                 shared.notify_change(&mut inner);
                 (new_pause, pause)
             };
@@ -1072,7 +1250,20 @@ fn worker_main(worker: WorkerCtx) {
         shared.notify_change(&mut inner);
     }
 
-    let command = tunnel.read_command(IDLE_COMMAND_TIMEOUT);
+    let command = match tunnel.read_command(IDLE_COMMAND_TIMEOUT) {
+        Ok(bytes) if bytes.is_empty() => IdleCommand::Invalid,
+        Ok(bytes) => IdleCommand::Command(bytes),
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => IdleCommand::Invalid,
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            ) =>
+        {
+            IdleCommand::Timeout
+        }
+        Err(_) => IdleCommand::Lost,
+    };
     let blocked_now = (blocked)();
     let now = Instant::now();
     let mut inner = lock(&shared.inner);
@@ -1083,8 +1274,9 @@ fn worker_main(worker: WorkerCtx) {
     let auth_paused = inner.pool.phase == PoolPhase::AuthPaused
         || inner.pool.auth_until.is_some_and(|until| now < until);
     let short_lived = now.saturating_duration_since(idle.started) < SHORT_TUNNEL_LIFETIME;
+    let is_loss = matches!(&command, IdleCommand::Lost);
     let command = match command {
-        Ok(bytes) if !bytes.is_empty() && !own_close => Some(bytes),
+        IdleCommand::Command(bytes) if !own_close => Some(bytes),
         _ => None,
     };
     if let Some(bytes) = command {
@@ -1098,7 +1290,11 @@ fn worker_main(worker: WorkerCtx) {
         let _active_guard = ActiveGuard::new(&shared);
         (handle)(&mut tunnel, &bytes);
     } else {
-        let proven = inner.pool.finish_idle(now, Some(attempt.id()), true);
+        let proven = if is_loss && !own_close && !auth_paused && !short_lived {
+            inner.pool.idle_lost_for(now, attempt.id(), random_unit())
+        } else {
+            inner.pool.finish_idle(now, Some(attempt.id()), true)
+        };
         let recovered = note_good_tunnel(&mut inner, proven);
         let failure = if !own_close && !auth_paused && short_lived {
             let delay = inner
@@ -1124,10 +1320,13 @@ fn worker_main(worker: WorkerCtx) {
     }
 }
 
-fn random_factor() -> f64 {
+fn random_unit() -> f64 {
     let value = RandomState::new().build_hasher().finish();
-    let fraction = (value >> 11) as f64 / 9_007_199_254_740_992.0;
-    0.5 + fraction * 0.5
+    (value >> 11) as f64 / 9_007_199_254_740_992.0
+}
+
+fn random_factor() -> f64 {
+    0.5 + random_unit() * 0.5
 }
 
 fn close_idle(shared: &Shared) {
