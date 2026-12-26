@@ -15,7 +15,7 @@ use super::is_refusal;
 use super::sandbox::{self, ChildError, ChildSpec, Limits, MediaSlot, SlotError};
 use crate::config::Config;
 use crate::fsroot::{FileId, FsError, MediaRoot, OpenFile, normalize_rel};
-use crate::types::{Kind, SubTrack};
+use crate::types::{Kind, SubTrack, VIDEO_EXTENSIONS};
 
 pub const MAX_SUB_TRACK_BYTES: usize = 5 * 1024 * 1024;
 pub const MAX_SUB_TOTAL_BYTES: usize = 15 * 1024 * 1024;
@@ -30,7 +30,6 @@ const STDERR_TAIL_BYTES: usize = 300;
 const FAILURE_CACHE_MAX: usize = 2_048;
 const FAILURE_COST_FACTOR: u32 = 10;
 const TEMP_PREFIX: &str = "vkd_sub_";
-const VIDEO_EXTENSIONS: [&str; 7] = ["mkv", "mp4", "m4v", "avi", "ts", "webm", "mov"];
 const SUBTITLE_EXTENSIONS: [&str; 4] = ["srt", "ass", "ssa", "vtt"];
 const TEXT_SUBTITLE_CODECS: [&str; 9] = [
     "subrip", "srt", "ass", "ssa", "webvtt", "vtt", "mov_text", "text", "utf8",
@@ -313,7 +312,7 @@ fn collect(
                 entries
             }
         };
-        entries.sort_by(|left, right| left.name.to_lowercase().cmp(&right.name.to_lowercase()));
+        entries.sort_by_key(|entry| entry.name.to_lowercase());
         for entry in entries {
             if entry.excluded {
                 continue;
@@ -1010,10 +1009,11 @@ fn read_capped(
 }
 
 fn split_name(name: &str) -> (&str, &str) {
-    if let Some((stem, extension)) = name.rsplit_once('.') {
-        if !stem.is_empty() && !extension.is_empty() {
-            return (stem, extension);
-        }
+    if let Some((stem, extension)) = name.rsplit_once('.')
+        && !stem.is_empty()
+        && !extension.is_empty()
+    {
+        return (stem, extension);
     }
     (name, "")
 }

@@ -120,27 +120,26 @@ pub fn parse(raw: &[u8]) -> Result<ProbeMeta, ProbeError> {
         meta.dur = round_places(as_number(&fmt.duration)?, 1);
     }
     let mut tag_parts: Vec<String> = Vec::new();
-    if let Some(fmt) = raw_probe.format.as_ref() {
-        if let Some(tags) = &fmt.tags {
-            collect_tags(tags, &mut tag_parts);
-        }
+    if let Some(fmt) = raw_probe.format.as_ref()
+        && let Some(tags) = &fmt.tags
+    {
+        collect_tags(tags, &mut tag_parts);
     }
     let streams: &[RawStream] = raw_probe.streams.as_deref().unwrap_or(&[]);
     for stream in streams {
         if let Some(tags) = &stream.tags {
             collect_tags(tags, &mut tag_parts);
         }
-        if matches!(&stream.codec_type, Some(Value::String(kind)) if kind == "video") && meta.h == 0
+        if matches!(&stream.codec_type, Some(Value::String(kind)) if kind == "video")
+            && meta.h == 0
+            && let Some(height) = &stream.height
+            && is_truthy(Some(height))
         {
-            if let Some(height) = &stream.height {
-                if is_truthy(Some(height)) {
-                    let h = to_int(height)?;
-                    let w = width_int(&stream.width)?;
-                    meta.w = u32::try_from(w).map_err(|_| ProbeError)?;
-                    meta.h = u32::try_from(h).map_err(|_| ProbeError)?;
-                    meta.res = res_for(meta.w, meta.h);
-                }
-            }
+            let h = to_int(height)?;
+            let w = width_int(&stream.width)?;
+            meta.w = u32::try_from(w).map_err(|_| ProbeError)?;
+            meta.h = u32::try_from(h).map_err(|_| ProbeError)?;
+            meta.res = res_for(meta.w, meta.h);
         }
     }
     meta.tags = truncate_chars(&tag_parts.join(" | "), 1000);

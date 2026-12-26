@@ -328,10 +328,10 @@ fn die_with_parent(parent_pid: Option<i32>) -> Result<(), String> {
 }
 
 fn sandbox_exe() -> PathBuf {
-    if let Ok(guard) = TEST_SANDBOX_EXE.lock() {
-        if let Some(path) = guard.as_ref() {
-            return path.clone();
-        }
+    if let Ok(guard) = TEST_SANDBOX_EXE.lock()
+        && let Some(path) = guard.as_ref()
+    {
+        return path.clone();
     }
     PathBuf::from("/proc/self/exe")
 }
