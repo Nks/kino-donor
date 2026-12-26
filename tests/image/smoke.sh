@@ -55,7 +55,7 @@ docker_cmd volume create "$helper_volume" >/dev/null || fail "could not create h
 # The helper has a shell; the image under test does not. The token never
 # needs a host path, which also works when the Docker daemon is remote.
 printf '%s\n' '0123456789abcdef0123456789abcdef' |
-  docker_cmd run --rm --name "$secret_container" --network none \
+  docker_cmd run --rm -i --name "$secret_container" --network none \
     --mount "type=volume,source=$secret_volume,target=/secrets" \
     --entrypoint /bin/sh \
     alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf \
