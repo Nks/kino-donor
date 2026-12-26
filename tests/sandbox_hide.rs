@@ -18,10 +18,14 @@ use kino_donor::media::sandbox::{
     ChildError, ChildOutput, ChildSpec, Limits, hide_from_children, media_slot, run,
     set_test_sandbox_exe,
 };
-use kino_donor::shutdown::Stop;
 
 fn run_caged(spec: ChildSpec, landlock: LandlockMode) -> Result<ChildOutput, ChildError> {
-    run(&media_slot(&Stop::new(), None).unwrap(), spec, landlock)
+    run(
+        &media_slot(&|| false, None).unwrap(),
+        spec,
+        landlock,
+        &|| false,
+    )
 }
 
 static SANDBOX_EXE_INIT: Once = Once::new();

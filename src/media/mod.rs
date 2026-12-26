@@ -44,10 +44,7 @@ impl SubsReply {
 }
 
 pub(crate) fn is_refusal(error: Option<&str>) -> bool {
-    matches!(
-        error,
-        Some("not_allowed") | Some("not_found") | Some("busy")
-    )
+    matches!(error, Some("not_allowed") | Some("not_found"))
 }
 
 fn write_track_json(out: &mut impl Write, track: &SubTrack) -> io::Result<()> {

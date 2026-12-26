@@ -302,7 +302,7 @@ fn handle_subs(
     };
     let ctx = SubsCtx {
         config: &app.cfg,
-        stop: &app.stop,
+        is_stopped: &|| inactive(app),
         failures: &app.failures,
         is_excluded: &is_excluded,
     };

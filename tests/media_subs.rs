@@ -473,7 +473,7 @@ fn embedded_mkv_and_mp4_tracks_are_extracted() {
     let is_excluded = |_: &str, _: bool| false;
     let ctx = SubsCtx {
         config: &config,
-        stop: &stop,
+        is_stopped: &|| stop.is_set(),
         failures: &failures,
         is_excluded: &is_excluded,
     };
@@ -521,7 +521,7 @@ fn twelve_embedded_tracks_keep_a_track_larger_than_one_mib() {
     let is_excluded = |_: &str, _: bool| false;
     let ctx = SubsCtx {
         config: &config,
-        stop: &stop,
+        is_stopped: &|| stop.is_set(),
         failures: &failures,
         is_excluded: &is_excluded,
     };
@@ -553,7 +553,7 @@ fn only_the_track_reaching_the_output_limit_is_dropped() {
     let is_excluded = |_: &str, _: bool| false;
     let ctx = SubsCtx {
         config: &config,
-        stop: &stop,
+        is_stopped: &|| stop.is_set(),
         failures: &failures,
         is_excluded: &is_excluded,
     };
@@ -629,7 +629,7 @@ fn sidecar_rules_and_ffprobe_failure() {
     let is_excluded = |rel: &str, _: bool| rel == "movie.excluded.srt";
     let ctx = SubsCtx {
         config: &config,
-        stop: &stop,
+        is_stopped: &|| stop.is_set(),
         failures: &failures,
         is_excluded: &is_excluded,
     };
@@ -697,7 +697,7 @@ fn empty_sidecar_does_not_make_reply_partial() {
     let is_excluded = |_: &str, _: bool| false;
     let ctx = SubsCtx {
         config: &config,
-        stop: &stop,
+        is_stopped: &|| stop.is_set(),
         failures: &failures,
         is_excluded: &is_excluded,
     };
@@ -716,7 +716,7 @@ fn empty_sidecar_does_not_make_reply_partial() {
 
 #[test]
 fn refusals_omit_partial_and_tracks() {
-    for error in ["not_allowed", "not_found", "busy"] {
+    for error in ["not_allowed", "not_found"] {
         let reply = SubsReply {
             ok: false,
             error: Some(error),
@@ -794,7 +794,7 @@ fn all_small_sidecars_are_returned() {
     let is_excluded = |_: &str, _: bool| false;
     let ctx = SubsCtx {
         config: &config,
-        stop: &stop,
+        is_stopped: &|| stop.is_set(),
         failures: &failures,
         is_excluded: &is_excluded,
     };
@@ -836,7 +836,7 @@ fn directory_listing_has_no_entry_limit() {
     };
     let ctx = SubsCtx {
         config: &config,
-        stop: &stop,
+        is_stopped: &|| stop.is_set(),
         failures: &failures,
         is_excluded: &is_excluded,
     };
@@ -878,7 +878,7 @@ fn a_huge_folder_is_cut_with_one_warning() {
     };
     let ctx = SubsCtx {
         config: &config,
-        stop: &stop,
+        is_stopped: &|| stop.is_set(),
         failures: &failures,
         is_excluded: &is_excluded,
     };
@@ -908,7 +908,7 @@ fn a_reply_holds_at_most_256_tracks_and_stays_a_plain_success() {
     let is_excluded = |_: &str, _: bool| false;
     let ctx = SubsCtx {
         config: &config,
-        stop: &stop,
+        is_stopped: &|| stop.is_set(),
         failures: &failures,
         is_excluded: &is_excluded,
     };
@@ -952,7 +952,7 @@ fn a_second_extraction_waits_until_the_temp_folder_is_gone() {
                 let is_excluded = |_: &str, _: bool| false;
                 let ctx = SubsCtx {
                     config: &config,
-                    stop: &stop,
+                    is_stopped: &|| stop.is_set(),
                     failures: &failures,
                     is_excluded: &is_excluded,
                 };
@@ -985,19 +985,28 @@ fn a_request_that_waits_too_long_for_the_slot_is_busy_and_not_cached() {
     let stop = Stop::new();
     let failures = FailureMemory::new();
     let is_excluded = |_: &str, _: bool| false;
+    let is_stopped = || stop.is_set();
     let ctx = |config| SubsCtx {
         config,
-        stop: &stop,
+        is_stopped: &is_stopped,
         failures: &failures,
         is_excluded: &is_excluded,
     };
-    let held = media_slot(&stop, None).unwrap();
+    let held = media_slot(&|| stop.is_set(), None).unwrap();
     let started = Instant::now();
     let reply = extract(&ctx(&config), &root, "movie.mp4", MAX_SUB_TRACK_BYTES).unwrap();
     assert!(started.elapsed() >= config.transfer_semaphore_timeout);
     assert!(started.elapsed() < Duration::from_secs(5));
     assert_eq!((reply.ok, reply.error), (false, Some("busy")));
-    assert!(reply.tracks.is_empty());
+    assert!(reply.partial);
+    assert_eq!(reply.tracks.len(), 1);
+    assert_eq!(reply.tracks[0].source, "external");
+    let mut json = Vec::new();
+    reply.write_json(&mut json).unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&json).unwrap();
+    assert_eq!(json["error"], "busy");
+    assert_eq!(json["partial"], true);
+    assert_eq!(json["tracks"][0]["lang"], "en");
     drop(held);
     let reply = extract(&ctx(&patient), &root, "movie.mp4", MAX_SUB_TRACK_BYTES).unwrap();
     assert!(reply.ok, "{:?}", reply.error);
@@ -1027,7 +1036,7 @@ fn a_film_that_timed_out_rests_for_ten_times_its_cost_unless_it_changed() {
     let is_excluded = |_: &str, _: bool| false;
     let ctx = SubsCtx {
         config: &config,
-        stop: &stop,
+        is_stopped: &|| stop.is_set(),
         failures: &failures,
         is_excluded: &is_excluded,
     };
@@ -1047,6 +1056,115 @@ fn a_film_that_timed_out_rests_for_ten_times_its_cost_unless_it_changed() {
         .set_modified(changed)
         .unwrap();
     assert_eq!(error(), Some("ffmpeg_timeout"));
+}
+
+fn write_program(path: &Path, script: &str) {
+    std::fs::write(path, script).unwrap();
+    std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+}
+
+#[test]
+fn a_blocked_agent_ends_the_extraction_without_blaming_the_film() {
+    let library = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    make_mp4(&library.path().join("movie.mp4"));
+    let root = MediaRoot::open(Kind::Movies, library.path()).unwrap();
+    let resumed = test_config(scratch.path());
+    let mut config = test_config(scratch.path());
+    config.landlock = LandlockMode::Off;
+    config.ffmpeg_path = library.path().join("slow-ffmpeg");
+    write_program(&config.ffmpeg_path, "#!/bin/sh\nexec sleep 20\n");
+    let failures = FailureMemory::new();
+    let is_excluded = |_: &str, _: bool| false;
+    let blocked_since = Mutex::new(None);
+    let is_blocked = || {
+        let mut since = blocked_since.lock().unwrap();
+        if since.is_none() && !temp_folders(scratch.path()).is_empty() {
+            *since = Some(Instant::now());
+        }
+        since.is_some_and(|since| since.elapsed() > Duration::from_millis(300))
+    };
+    let ctx = SubsCtx {
+        config: &config,
+        is_stopped: &is_blocked,
+        failures: &failures,
+        is_excluded: &is_excluded,
+    };
+    let result = extract(&ctx, &root, "movie.mp4", MAX_SUB_TRACK_BYTES);
+    assert!(matches!(result, Err(SubsError::Stopped)), "{result:?}");
+    let since = blocked_since.lock().unwrap().unwrap();
+    assert!(since.elapsed() < Duration::from_secs(5));
+    assert_temp_empty(scratch.path());
+    let ctx = SubsCtx {
+        config: &resumed,
+        is_stopped: &|| false,
+        failures: &failures,
+        is_excluded: &is_excluded,
+    };
+    let reply = extract(&ctx, &root, "movie.mp4", MAX_SUB_TRACK_BYTES).unwrap();
+    assert!(reply.ok, "{:?}", reply.error);
+}
+
+#[test]
+fn a_sandbox_that_cannot_be_set_up_is_not_the_fault_of_the_film() {
+    let library = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    make_mp4(&library.path().join("movie.mp4"));
+    let root = MediaRoot::open(Kind::Movies, library.path()).unwrap();
+    let mut config = test_config(scratch.path());
+    config.ffmpeg_path = PathBuf::from("/nonexistent-kd-ffmpeg");
+    let failures = FailureMemory::new();
+    let is_excluded = |_: &str, _: bool| false;
+    let ctx = SubsCtx {
+        config: &config,
+        is_stopped: &|| false,
+        failures: &failures,
+        is_excluded: &is_excluded,
+    };
+    for _ in 0..2 {
+        let reply = extract(&ctx, &root, "movie.mp4", MAX_SUB_TRACK_BYTES).unwrap();
+        assert_eq!(reply.error, Some("ffmpeg_error"));
+    }
+}
+
+#[test]
+fn ffmpeg_may_open_files_for_its_outputs_only() {
+    let library = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    make_mkv(&library.path().join("movie.mkv"));
+    let root = MediaRoot::open(Kind::Movies, library.path()).unwrap();
+    let mut config = test_config(scratch.path());
+    config.landlock = LandlockMode::Off;
+    config.ffmpeg_path = library.path().join("listing-ffmpeg");
+    let list = library.path().join("args");
+    let script = format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n", list.display());
+    write_program(&config.ffmpeg_path, &script);
+    let failures = FailureMemory::new();
+    let is_excluded = |_: &str, _: bool| false;
+    let ctx = SubsCtx {
+        config: &config,
+        is_stopped: &|| false,
+        failures: &failures,
+        is_excluded: &is_excluded,
+    };
+    extract(&ctx, &root, "movie.mkv", MAX_SUB_TRACK_BYTES).unwrap();
+    let args = std::fs::read_to_string(list).unwrap();
+    let args = args.lines().collect::<Vec<_>>();
+    let input = args.iter().position(|arg| *arg == "-i").unwrap();
+    let allowed = |part: &[&str]| {
+        part.windows(2)
+            .filter(|pair| pair[0] == "-protocol_whitelist")
+            .map(|pair| pair[1].to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(allowed(&args[..input]), ["fd"]);
+    let outputs = args[input + 2..]
+        .split_inclusive(|arg| arg.starts_with('/'))
+        .collect::<Vec<_>>();
+    assert_eq!(outputs.len(), 2, "{args:?}");
+    for output in outputs {
+        assert_eq!(allowed(output), ["file"], "{args:?}");
+    }
 }
 
 fn swap_for_link(folder: &Path, name: &str, target: &str) {
@@ -1079,7 +1197,7 @@ fn files_swapped_after_the_owner_check_are_refused() {
         };
         let ctx = SubsCtx {
             config: &config,
-            stop: &stop,
+            is_stopped: &|| stop.is_set(),
             failures: &failures,
             is_excluded: &is_excluded,
         };
@@ -1135,7 +1253,7 @@ fn a_film_swapped_between_the_two_tools_is_refused() {
                 let is_excluded = |_: &str, _: bool| false;
                 let ctx = SubsCtx {
                     config: &config,
-                    stop: &stop,
+                    is_stopped: &|| stop.is_set(),
                     failures: &failures,
                     is_excluded: &is_excluded,
                 };
@@ -1188,7 +1306,7 @@ fn parent_folder_is_listed_once() {
     };
     let ctx = SubsCtx {
         config: &config,
-        stop: &stop,
+        is_stopped: &|| stop.is_set(),
         failures: &failures,
         is_excluded: &is_excluded,
     };
@@ -1214,7 +1332,7 @@ fn broken_video_link_is_not_a_sibling() {
     let is_excluded = |_: &str, _: bool| false;
     let ctx = SubsCtx {
         config: &config,
-        stop: &stop,
+        is_stopped: &|| stop.is_set(),
         failures: &failures,
         is_excluded: &is_excluded,
     };
@@ -1249,7 +1367,7 @@ fn relative_symlinks_outside_root_are_refused_and_count_as_siblings() {
     let is_excluded = |_: &str, _: bool| false;
     let ctx = SubsCtx {
         config: &config,
-        stop: &stop,
+        is_stopped: &|| stop.is_set(),
         failures: &failures,
         is_excluded: &is_excluded,
     };
@@ -1281,7 +1399,7 @@ fn disk_names_with_backslashes_are_skipped() {
     let is_excluded = |_: &str, _: bool| false;
     let ctx = SubsCtx {
         config: &config,
-        stop: &stop,
+        is_stopped: &|| stop.is_set(),
         failures: &failures,
         is_excluded: &is_excluded,
     };
@@ -1305,7 +1423,7 @@ fn leftovers_are_swept_only_at_startup() {
     let is_excluded = |_: &str, _: bool| false;
     let ctx = SubsCtx {
         config: &config,
-        stop: &stop,
+        is_stopped: &|| stop.is_set(),
         failures: &failures,
         is_excluded: &is_excluded,
     };
@@ -1339,7 +1457,7 @@ fn ffmpeg_failure_after_output_removes_temp_folder() {
     let is_excluded = |_: &str, _: bool| false;
     let ctx = SubsCtx {
         config: &config,
-        stop: &stop,
+        is_stopped: &|| stop.is_set(),
         failures: &failures,
         is_excluded: &is_excluded,
     };
@@ -1366,7 +1484,7 @@ fn failed_ffmpeg_removes_temp_folder_and_is_cached() {
     let is_excluded = |_: &str, _: bool| false;
     let ctx = SubsCtx {
         config: &config,
-        stop: &stop,
+        is_stopped: &|| stop.is_set(),
         failures: &failures,
         is_excluded: &is_excluded,
     };
@@ -1395,7 +1513,7 @@ fn temp_creation_errors_are_not_cached() {
     let is_excluded = |_: &str, _: bool| false;
     let ctx = SubsCtx {
         config: &config,
-        stop: &stop,
+        is_stopped: &|| stop.is_set(),
         failures: &failures,
         is_excluded: &is_excluded,
     };
@@ -1423,7 +1541,7 @@ fn stopped_is_an_error_not_a_reply() {
     let is_excluded = |_: &str, _: bool| false;
     let ctx = SubsCtx {
         config: &config,
-        stop: &stop,
+        is_stopped: &|| stop.is_set(),
         failures: &failures,
         is_excluded: &is_excluded,
     };
@@ -1453,7 +1571,7 @@ fn extraction_leaves_foreign_tmpdir_folder_untouched() {
     let is_excluded = |_: &str, _: bool| false;
     let ctx = SubsCtx {
         config: &config,
-        stop: &stop,
+        is_stopped: &|| stop.is_set(),
         failures: &failures,
         is_excluded: &is_excluded,
     };
@@ -1491,7 +1609,7 @@ fn single_video_sidecar_and_timeout_cleanup() {
     let is_excluded = |_: &str, _: bool| false;
     let ctx = SubsCtx {
         config: &config,
-        stop: &stop,
+        is_stopped: &|| stop.is_set(),
         failures: &failures,
         is_excluded: &is_excluded,
     };
