@@ -392,13 +392,20 @@ fn publish_loop_never_goes_backwards_during_finishes() {
         let mut last: Option<usize> = None;
         while !reader_stop.load(Ordering::Acquire) {
             reader_observations.fetch_add(1, Ordering::Relaxed);
-            if let Some(publish) = reader_state.publish() {
-                if let Some(previous) = last {
-                    if publish.items < previous {
+            match reader_state.publish() {
+                Some(publish) => {
+                    if let Some(previous) = last {
+                        if publish.items < previous {
+                            reader_violations.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    last = Some(publish.items);
+                }
+                None => {
+                    if last.is_some() {
                         reader_violations.fetch_add(1, Ordering::Relaxed);
                     }
                 }
-                last = Some(publish.items);
             }
         }
     });
@@ -439,6 +446,50 @@ fn old_offset_after_swap_does_not_return_other_record() {
         state.read_record(current_offset).unwrap(),
         short_record("c.mkv")
     );
+}
+
+#[test]
+fn unfinished_writer_offsets_are_refused() {
+    let (_temp, state) = open_state();
+    let first = short_record("a.mkv");
+    let second = short_record("b.mkv");
+    assert_eq!(
+        serde_json::to_vec(&first).unwrap().len(),
+        serde_json::to_vec(&second).unwrap().len()
+    );
+    let mut writer_a = CatalogWriter::new(&state).unwrap();
+    let mut writer_b = CatalogWriter::new(&state).unwrap();
+    writer_a.push(&first).unwrap();
+    writer_a.finish().unwrap();
+    let second_offset = writer_b.push(&second).unwrap();
+    assert_eq!(
+        state.read_record(second_offset).unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
+}
+
+#[test]
+fn failed_finish_keeps_previous_generation_readable() {
+    let (_temp, state) = open_state();
+    let previous = short_record("old.mkv");
+    let failed = short_record("new.mkv");
+    assert_eq!(
+        serde_json::to_vec(&previous).unwrap().len(),
+        serde_json::to_vec(&failed).unwrap().len()
+    );
+    let mut previous_writer = CatalogWriter::new(&state).unwrap();
+    let previous_offset = previous_writer.push(&previous).unwrap();
+    previous_writer.finish().unwrap();
+    let mut failed_writer = CatalogWriter::new(&state).unwrap();
+    let failed_offset = failed_writer.push(&failed).unwrap();
+    fs::remove_file(state.path.join(CATALOG_FILE)).unwrap();
+    fs::create_dir(state.path.join(CATALOG_FILE)).unwrap();
+    assert!(failed_writer.finish().is_err());
+    assert_eq!(
+        state.read_record(failed_offset).unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
+    assert_eq!(state.read_record(previous_offset).unwrap(), previous);
 }
 
 #[test]
