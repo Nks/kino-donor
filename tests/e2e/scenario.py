@@ -194,7 +194,8 @@ def wait_for(client: HubClient, predicate, timeout: float, interval: float = 0.5
     raise RuntimeError(f"condition not reached; last state: {safe_detail(last_state)}")
 
 
-def wait_catalog(client: HubClient, manifest: dict, timeout: float = 150.0) -> dict:
+def wait_catalog(client: HubClient, manifest: dict, timeout: float = 150.0,
+                 extra: int = 0) -> dict:
     expected = set(expected_items(manifest))
 
     def ready(state: dict) -> bool:
@@ -205,7 +206,7 @@ def wait_catalog(client: HubClient, manifest: dict, timeout: float = 150.0) -> d
             (str(item.get("kind")), str(item.get("rel_path")))
             for item in items if isinstance(item, dict)
         }
-        return expected.issubset(paths)
+        return expected.issubset(paths) and len(paths) >= len(expected) + extra
 
     return wait_for(client, ready, timeout)
 
@@ -659,7 +660,7 @@ def ready(args) -> int:
     manifest = load_manifest(args.manifest)
     client = HubClient(args.hub, args.ca)
     try:
-        wait_catalog(client, manifest)
+        wait_catalog(client, manifest, 150.0 + args.library * 0.2, args.library)
         if args.live:
             marker = Path(args.fixtures) / "sigterm-transfer-started"
             if not marker.is_file():
@@ -758,6 +759,7 @@ def main() -> int:
     parser.add_argument("--fixtures", default="/fixtures")
     parser.add_argument("--duration", type=float, default=300.0)
     parser.add_argument("--streams", type=int, default=8)
+    parser.add_argument("--library", type=int, default=0)
     parser.add_argument("--live", action="store_true")
     parser.add_argument("--stats-json", default="")
     parser.add_argument("--expect", choices=("running", "owner", "daily_quota"), default="running")
