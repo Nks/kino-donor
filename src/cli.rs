@@ -4,7 +4,8 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::Path;
 use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
@@ -12,7 +13,7 @@ use crate::catalog::ignore::parse_env;
 use crate::catalog::scan::walk_explained;
 use crate::config::{Config, ConfigError, LandlockMode};
 use crate::fsroot::MediaRoot;
-use crate::health::{self, Status};
+use crate::health::{self, Connection, Status};
 use crate::hub::tunnel::TlsSetup;
 use crate::landlock::{self, Policy};
 use crate::logging::escape_text;
@@ -22,6 +23,8 @@ use crate::usage::{BYTES_PER_GB, PAUSE_FILE, PauseReason, Usage};
 
 const USAGE: &str =
     "usage: kino-donor [run|check-config|healthcheck|scan|pause|resume|stats [--json]|version]";
+const RESUME_WAIT: Duration = Duration::from_secs(5);
+const RESUME_POLL: Duration = Duration::from_millis(100);
 
 pub fn usage_error() -> ExitCode {
     eprintln!("{USAGE}");
@@ -96,8 +99,8 @@ pub fn check_config() -> ExitCode {
             .iter()
             .map(|blocker| format!("run would not start: {blocker}")),
     );
-    print(&lines);
-    ExitCode::from(u8::from(!blockers.is_empty()))
+    let written = print(&lines);
+    ExitCode::from(u8::from(!blockers.is_empty() || !written))
 }
 
 pub fn scan() -> ExitCode {
@@ -106,15 +109,17 @@ pub fn scan() -> ExitCode {
         Err(code) => return code,
     };
     let rules = parse_env(&config.exclude_dirs);
-    let mut published = Vec::new();
-    let mut excluded = Vec::new();
+    let mut output = Output::new();
+    let mut published = 0usize;
+    let mut bytes = 0u64;
+    let mut reasons = BTreeMap::new();
     let mut errors = 0usize;
     for (kind, path) in [
         (Kind::Movies, &config.movies_dir),
         (Kind::Tv, &config.tv_dir),
     ] {
         let mut exclude = |rel: &Path, reason: &'static str| {
-            excluded.push((kind.as_str(), shown(rel), reason));
+            print_excluded(&mut output, &mut reasons, kind, rel, reason);
         };
         let root = match MediaRoot::open(kind, path) {
             Ok(root) => root,
@@ -129,39 +134,46 @@ pub fn scan() -> ExitCode {
         errors = errors.saturating_add(walked.counts.scan_errors);
         for file in walked.files {
             match root.open_file(&file.rel) {
-                Ok(opened) => published.push((kind.as_str(), file.rel, opened.size)),
+                Ok(opened) => {
+                    published = published.saturating_add(1);
+                    bytes = bytes.saturating_add(opened.size);
+                    output.line(&format!(
+                        "publish\t{}\t{}\t{}",
+                        kind.as_str(),
+                        opened.size,
+                        escape_text(&file.rel)
+                    ));
+                }
                 Err(_) => {
                     errors = errors.saturating_add(1);
-                    exclude(Path::new(&file.rel), "cannot be opened");
+                    let rel = Path::new(&file.rel);
+                    print_excluded(&mut output, &mut reasons, kind, rel, "cannot be opened");
                 }
             }
         }
     }
-    published.sort();
-    excluded.sort();
-    let mut lines = Vec::new();
-    let mut bytes = 0u64;
-    for (kind, rel, size) in &published {
-        bytes = bytes.saturating_add(*size);
-        lines.push(format!("publish\t{kind}\t{size}\t{}", escape_text(rel)));
+    output.line(&format!("total\tpublish\t{published}\t{bytes} bytes"));
+    for (reason, count) in &reasons {
+        output.line(&format!("total\texclude\t{count}\t{reason}"));
     }
-    let mut reasons = BTreeMap::new();
-    for (kind, rel, reason) in &excluded {
-        let count = reasons.entry(*reason).or_insert(0usize);
-        *count = count.saturating_add(1);
-        lines.push(format!("exclude\t{kind}\t{reason}\t{rel}"));
-    }
-    lines.push(format!(
-        "total\tpublish\t{}\t{bytes} bytes",
-        published.len()
+    let written = output.finish();
+    ExitCode::from(u8::from(errors > 0 || !written))
+}
+
+fn print_excluded(
+    output: &mut Output,
+    reasons: &mut BTreeMap<&'static str, usize>,
+    kind: Kind,
+    rel: &Path,
+    reason: &'static str,
+) {
+    let count = reasons.entry(reason).or_insert(0);
+    *count = count.saturating_add(1);
+    output.line(&format!(
+        "exclude\t{}\t{reason}\t{}",
+        kind.as_str(),
+        shown(rel)
     ));
-    lines.extend(
-        reasons
-            .iter()
-            .map(|(reason, count)| format!("total\texclude\t{count}\t{reason}")),
-    );
-    print(&lines);
-    ExitCode::from(u8::from(errors > 0))
 }
 
 pub fn pause() -> ExitCode {
@@ -179,14 +191,27 @@ pub fn pause() -> ExitCode {
 pub fn resume() -> ExitCode {
     with_state("resume", |config| {
         let path = config.state_dir.join(PAUSE_FILE);
+        let mut resumed_at = unix_now();
         if let Err(error) = fs::remove_file(&path) {
             let gone = fs::symlink_metadata(&path)
                 .is_err_and(|error| error.kind() == io::ErrorKind::NotFound);
             if !gone {
                 return Err(error);
             }
+            resumed_at = 0;
         }
-        Ok(vec![Stats::read(config)?.state_line()])
+        let confirmed = agent_confirms_resume(config, resumed_at);
+        let mut stats = Stats::read(config)?;
+        if confirmed {
+            return Ok(vec![stats.state_line()]);
+        }
+        stats.state = "not_confirmed";
+        stats.lost_for = None;
+        stats.reasons.retain(|reason| *reason != PauseReason::Owner);
+        Ok(vec![
+            stats.state_line(),
+            "the agent has not confirmed yet that it goes on; ask stats in a moment".to_owned(),
+        ])
     })
 }
 
@@ -207,10 +232,7 @@ fn with_state(name: &str, action: impl FnOnce(&Config) -> io::Result<Vec<String>
         Err(code) => return code,
     };
     match action(&config) {
-        Ok(lines) => {
-            print(&lines);
-            ExitCode::SUCCESS
-        }
+        Ok(lines) => ExitCode::from(u8::from(!print(&lines))),
         Err(error) => {
             eprintln!("{name}: {}: {error}", shown(&config.state_dir));
             ExitCode::from(1)
@@ -218,10 +240,33 @@ fn with_state(name: &str, action: impl FnOnce(&Config) -> io::Result<Vec<String>
     }
 }
 
+fn running_status(config: &Config) -> Option<Status> {
+    let now = unix_now();
+    health::read(&config.tmpdir)
+        .ok()
+        .filter(|status| status.written_at.abs_diff(now) <= health::STALE_AFTER_SEC)
+}
+
+fn agent_confirms_resume(config: &Config, resumed_at: u64) -> bool {
+    let deadline = Instant::now() + RESUME_WAIT;
+    loop {
+        let confirmed = running_status(config).is_none_or(|status| {
+            status.written_at >= resumed_at && !status.blocked.contains(&PauseReason::Owner)
+        });
+        if confirmed || Instant::now() >= deadline {
+            return confirmed;
+        }
+        thread::sleep(RESUME_POLL);
+    }
+}
+
 #[derive(Serialize)]
 struct Stats {
     state: &'static str,
+    #[serde(skip)]
+    lost_for: Option<u64>,
     reason: Option<PauseReason>,
+    reasons: Vec<PauseReason>,
     usage: Traffic,
     #[serde(flatten)]
     status: Option<Status>,
@@ -241,26 +286,29 @@ impl Stats {
         if let Some(problem) = problem {
             eprintln!("usage counters: {problem}");
         }
-        let now = unix_now();
-        let mut status = health::read(&config.tmpdir)
-            .ok()
-            .filter(|status| status.written_at.abs_diff(now) <= health::STALE_AFTER_SEC);
-        let agent_reason = status
-            .as_ref()
-            .and_then(|status| status.blocked)
-            .filter(|reason| *reason != PauseReason::Owner);
-        let reason = usage.blocked().or(agent_reason);
+        let mut status = running_status(config);
+        let mut reasons = usage.reasons();
         if let Some(status) = status.as_mut() {
-            status.blocked = reason;
+            reasons.append(&mut status.blocked);
+            reasons.sort();
+            reasons.dedup();
+            status.blocked.clone_from(&reasons);
         }
+        let (state, lost_for) = match &status {
+            None => ("not_running", None),
+            Some(_) if !reasons.is_empty() => ("offline", None),
+            Some(status) => match status.connection(unix_now()) {
+                Connection::Connected => ("serving", None),
+                Connection::Starting => ("starting", None),
+                Connection::Lost { seconds } => ("not_connected", Some(seconds)),
+            },
+        };
         let snapshot = usage.snapshot();
         Ok(Self {
-            state: match (&status, reason) {
-                (None, _) => "not_running",
-                (Some(_), None) => "serving",
-                (Some(_), Some(_)) => "offline",
-            },
-            reason,
+            state,
+            lost_for,
+            reason: reasons.first().copied(),
+            reasons,
             usage: Traffic {
                 day_bytes: snapshot.day_bytes,
                 day_limit_bytes: (config.daily_limit_gb * BYTES_PER_GB) as u64,
@@ -272,10 +320,22 @@ impl Stats {
     }
 
     fn state_line(&self) -> String {
-        match self.reason {
-            Some(reason) => format!("state: {}, reason: {}", self.state, reason.as_str()),
-            None => format!("state: {}", self.state),
+        let reasons = self
+            .reasons
+            .iter()
+            .map(|reason| reason.as_str())
+            .collect::<Vec<_>>();
+        let mut line = format!("state: {}", self.state);
+        if let Some(seconds) = self.lost_for {
+            line.push_str(&format!(", for {seconds} s"));
         }
+        match reasons.len() {
+            0 => {}
+            1 => line.push_str(", reason: "),
+            _ => line.push_str(", reasons: "),
+        }
+        line.push_str(&reasons.join(", "));
+        line
     }
 
     fn lines(&self, config: &Config) -> Vec<String> {
@@ -366,14 +426,42 @@ fn shown(path: &Path) -> String {
     }
 }
 
-fn print(lines: &[String]) {
-    let mut output = io::BufWriter::new(io::stdout().lock());
-    for line in lines {
-        if writeln!(output, "{line}").is_err() {
-            return;
+struct Output {
+    writer: io::BufWriter<io::StdoutLock<'static>>,
+    result: io::Result<()>,
+}
+
+impl Output {
+    fn new() -> Self {
+        Self {
+            writer: io::BufWriter::new(io::stdout().lock()),
+            result: Ok(()),
         }
     }
-    let _ = output.flush();
+
+    fn line(&mut self, line: &str) {
+        if self.result.is_ok() {
+            self.result = writeln!(self.writer, "{line}");
+        }
+    }
+
+    fn finish(mut self) -> bool {
+        match self.result.and_then(|()| self.writer.flush()) {
+            Err(error) if error.kind() != io::ErrorKind::BrokenPipe => {
+                eprintln!("cannot write the output: {error}");
+                false
+            }
+            _ => true,
+        }
+    }
+}
+
+fn print(lines: &[String]) -> bool {
+    let mut output = Output::new();
+    for line in lines {
+        output.line(line);
+    }
+    output.finish()
 }
 
 fn unix_now() -> u64 {

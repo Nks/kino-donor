@@ -4,8 +4,10 @@ use std::path::{Component, Path};
 use std::sync::Arc;
 use std::time::Instant;
 
+use cap_std::fs::Metadata;
+
 use crate::app::App;
-use crate::catalog::ignore::is_excluded as excluded_by_rules;
+use crate::catalog::ignore::PathCheck;
 use crate::catalog::scan::read_ignore;
 use crate::fsroot::{FileId, FsError, MediaRoot, OpenFile, normalize_rel};
 use crate::media::subs::{self, SubsCtx, SubsError, SubsReply};
@@ -78,7 +80,9 @@ struct Prepared {
 fn prepare(app: &App, kind: Kind, path: &str) -> Result<Prepared, WireError> {
     let root = app.roots.get(kind).ok_or(WireError::NotFound)?;
     let checked = authorize_path(app, root.as_ref(), kind, path, PathMode::Video, false, true)?;
-    let opened = open_checked(root.as_ref(), &checked)?;
+    let opened = root
+        .open_checked(&checked.path, checked.id)
+        .map_err(fs_error)?;
     Ok(Prepared {
         root,
         path: checked.path,
@@ -89,14 +93,7 @@ fn prepare(app: &App, kind: Kind, path: &str) -> Result<Prepared, WireError> {
 struct Checked {
     path: String,
     id: FileId,
-}
-
-fn open_checked(root: &MediaRoot, checked: &Checked) -> Result<OpenFile, WireError> {
-    let opened = root.open_file(&checked.path).map_err(fs_error)?;
-    if opened.id != checked.id {
-        return Err(WireError::NotAllowed);
-    }
-    Ok(opened)
+    size: u64,
 }
 
 fn fs_error(error: FsError) -> WireError {
@@ -582,29 +579,37 @@ fn authorize_path(
         .dir()
         .metadata(path_or_root(&normalized))
         .map_err(resolve_error)?;
-    let resolved_metadata = root
-        .dir()
-        .metadata(path_or_root(&resolved))
-        .map_err(resolve_error)?;
-    let requested_type = requested_metadata.file_type();
-    let resolved_type = resolved_metadata.file_type();
-    if is_dir {
-        if !requested_type.is_dir() || !resolved_type.is_dir() {
-            return Err(WireError::NotFound);
-        }
-    } else if !requested_type.is_file() || !resolved_type.is_file() {
-        return Err(WireError::NotFound);
-    }
-    let size = resolved_metadata.len();
-    if path_excluded(app, root, &normalized, is_dir, size)
-        || path_excluded(app, root, &resolved, is_dir, size)
+    require_type(&requested_metadata, is_dir)?;
+    let checked = check_resolved(root, resolved, is_dir)?;
+    if path_excluded(app, root, &checked.path, is_dir, checked.size)
+        || (checked.path != normalized
+            && path_excluded(app, root, &normalized, is_dir, checked.size))
     {
         return Err(WireError::NotAllowed);
     }
+    Ok(checked)
+}
+
+fn check_resolved(root: &MediaRoot, path: String, is_dir: bool) -> Result<Checked, WireError> {
+    let metadata = root
+        .dir()
+        .symlink_metadata(path_or_root(&path))
+        .map_err(resolve_error)?;
+    require_type(&metadata, is_dir)?;
     Ok(Checked {
-        id: FileId::of(&resolved_metadata),
-        path: resolved,
+        path,
+        id: FileId::of(&metadata),
+        size: metadata.len(),
     })
+}
+
+fn require_type(metadata: &Metadata, is_dir: bool) -> Result<(), WireError> {
+    let file_type = metadata.file_type();
+    if (is_dir && file_type.is_dir()) || (!is_dir && file_type.is_file()) {
+        Ok(())
+    } else {
+        Err(WireError::NotFound)
+    }
 }
 
 fn canonical_relative(root: &MediaRoot, rel: &str) -> Result<String, WireError> {
@@ -685,14 +690,15 @@ fn path_excluded(app: &App, root: &MediaRoot, path: &str, is_dir: bool, size: u6
     let Some(parts) = path_parts(path) else {
         return true;
     };
-    if excluded_by_rules(&parts, &app.rules, is_dir, Some(size)) {
+    let mut check = PathCheck::default();
+    if check.excludes(&parts, &app.rules, is_dir, Some(size)) {
         return true;
     }
     ignore_folders(path, is_dir).iter().any(|folder| {
         let (loaded, _) = read_ignore(root, Path::new(folder));
         loaded.unreadable
             || (!folder.is_empty() && loaded.ignore.skip_all)
-            || excluded_by_rules(&parts, &loaded.ignore.rules, is_dir, Some(size))
+            || check.excludes(&parts, &loaded.ignore.rules, is_dir, Some(size))
     })
 }
 
@@ -776,21 +782,26 @@ mod tests {
     }
 
     #[test]
-    fn a_file_swapped_after_the_check_is_refused() {
+    fn a_file_swapped_for_a_link_is_refused_before_and_after_the_check() {
         let temp = tempfile::tempdir().unwrap();
         std::fs::write(temp.path().join("film.mkv"), b"film").unwrap();
         std::fs::write(temp.path().join("hidden.mkv"), b"hidden").unwrap();
         let root = MediaRoot::open(Kind::Movies, temp.path()).unwrap();
-        let checked = Checked {
-            path: "film.mkv".to_owned(),
-            id: FileId::of(&root.dir().metadata("film.mkv").unwrap()),
-        };
-        assert_eq!(open_checked(&root, &checked).unwrap().size, 4);
+        let resolved = canonical_relative(&root, "film.mkv").unwrap();
+        let checked = check_resolved(&root, resolved.clone(), false).unwrap();
+        assert_eq!(
+            root.open_checked(&checked.path, checked.id).unwrap().size,
+            4
+        );
         std::fs::remove_file(temp.path().join("film.mkv")).unwrap();
         std::os::unix::fs::symlink("hidden.mkv", temp.path().join("film.mkv")).unwrap();
         assert_eq!(
-            open_checked(&root, &checked).err(),
-            Some(WireError::NotAllowed)
+            root.open_checked(&checked.path, checked.id).err(),
+            Some(FsError::NotAllowed)
+        );
+        assert_eq!(
+            check_resolved(&root, resolved, false).err(),
+            Some(WireError::NotFound)
         );
     }
 }

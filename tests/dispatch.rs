@@ -470,6 +470,42 @@ fn dispatch_parallel_requests_share_the_ignore_memory_limit() {
 }
 
 #[test]
+fn dispatch_ignore_files_of_one_path_share_the_step_limit() {
+    let temp = tempfile::tempdir().unwrap();
+    let name = "a".repeat(200);
+    let film = format!("{}film.mkv", format!("{name}/").repeat(8));
+    let app = single_file_app(&temp, &film, b"abcdef".to_vec(), false, None);
+    let rules = format!("/*{}\u{2603}\n", "?".repeat(100)).repeat(10);
+    let folders: Vec<_> = (0..4)
+        .map(|depth| {
+            let folder = temp
+                .path()
+                .join("movies")
+                .join(format!("{name}/").repeat(depth));
+            folder.join(".kinoignore")
+        })
+        .collect();
+    let served = || {
+        let mut output = Vec::new();
+        handle_line(&app, &mut output, &range_command(&film, 0, 5)).unwrap();
+        if output.ends_with(b"abcdef") {
+            return true;
+        }
+        assert_eq!(output, b"{\"ok\": false, \"error\": \"not_allowed\"}\n");
+        false
+    };
+    for file in &folders {
+        fs::write(file, &rules).unwrap();
+        assert!(served(), "{}", file.display());
+        fs::remove_file(file).unwrap();
+    }
+    for file in &folders {
+        fs::write(file, &rules).unwrap();
+    }
+    assert!(!served());
+}
+
+#[test]
 fn dispatch_oversized_rule_list_refuses_the_film() {
     let temp = tempfile::tempdir().unwrap();
     let app = single_file_app(&temp, "movie.mkv", b"abcdef".to_vec(), false, None);

@@ -11,9 +11,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::app::App;
 use crate::catalog::ids::{self, merge};
-use crate::catalog::scan::{ScanCtx, ScanSummary, Scanner};
+use crate::catalog::scan::{ScanCtx, Scanner};
 use crate::catalog::state::StateDir;
-use crate::config::{Config, LandlockMode, parse_bool};
+use crate::config::{Config, is_file_system_root, parse_bool};
 use crate::fsroot::{MediaRoot, Roots};
 use crate::health;
 use crate::heartbeat::{
@@ -33,8 +33,6 @@ use crate::types::{Kind, ProbeOutcome, ProviderIds};
 
 pub(crate) const ROOT_REFUSED: &str = "refusing to run as root; set ALLOW_ROOT=1";
 const POOL_STOP_TIMEOUT: Duration = Duration::from_secs(8);
-const FIRST_SCAN_RETRY: Duration = Duration::from_secs(60);
-const IDS_IDLE_LIMIT: Duration = Duration::from_secs(60);
 
 pub fn run() -> ExitCode {
     if refuses_root() {
@@ -76,7 +74,11 @@ pub fn run() -> ExitCode {
         }
     };
     let client = Arc::new(HubClient::new(app.cfg.as_ref(), &tls));
-    let _status_file = StatusFile(&app.cfg.tmpdir);
+    let started_at = unix_now();
+    let _status_file = StatusFile {
+        dir: &app.cfg.tmpdir,
+        started_at,
+    };
     subs::sweep_leftovers(&app.cfg.tmpdir);
     if install_signal_handlers(&app.stop).is_err() {
         app.stop.request();
@@ -94,16 +96,11 @@ pub fn run() -> ExitCode {
     let scanned = scanned_callback(&shared_heartbeat, &wake_signal, &pool_slot);
     let ids_config = Arc::clone(&app.cfg);
     let media_ids = Arc::new(PassCache::new(move || MediaServerIds::load(&ids_config)));
-    let scanner = make_scanner(&app, &scanned, &media_ids);
-    let scanner_app = Arc::clone(&app);
-    let scanner_shared = Arc::clone(&shared_heartbeat);
+    let scanner = make_scanner(&app, &shared_heartbeat, &scanned, &media_ids);
     let _scanner_thread = match thread::Builder::new()
         .name("catalog-scanner".to_owned())
-        .spawn(move || {
-            if first_scan_done(&scanner, &scanner_app, &scanner_shared, scanned.as_ref()) {
-                scanner.run();
-            }
-        }) {
+        .spawn(move || scanner.run())
+    {
         Ok(handle) => handle,
         Err(error) => {
             log::warn!("cannot start catalog scanner: {error}");
@@ -153,10 +150,9 @@ pub fn run() -> ExitCode {
         throughput: app.throughput.clone(),
         shared: Arc::clone(&shared_heartbeat),
         wake: Arc::clone(&wake_signal),
-        media_ids,
         tmpdir: app.cfg.tmpdir.clone(),
         settings: heartbeat_settings(app.cfg.as_ref()),
-        started_at: unix_now(),
+        started_at,
     };
     let beat_shared = heartbeat_shared.clone();
     let beat_handlers = HeartbeatHandlers::new(&beat_shared);
@@ -248,46 +244,9 @@ fn scanned_callback(
     })
 }
 
-fn first_scan_done(
-    scanner: &Scanner,
-    app: &App,
-    shared: &SharedHeartbeat,
-    scanned: &TickHandler,
-) -> bool {
-    if !app.index.is_ready() {
-        return true;
-    }
-    loop {
-        let summary = scanner.scan_once();
-        if summary.aborted || app.stop.is_set() {
-            return false;
-        }
-        if !shared.scanning() {
-            return true;
-        }
-        if saved_catalog_confirmed(app, &summary) {
-            scanned();
-            return true;
-        }
-        if app
-            .stop
-            .wait(FIRST_SCAN_RETRY.min(app.cfg.mtime_check_interval))
-        {
-            return false;
-        }
-    }
-}
-
-fn saved_catalog_confirmed(app: &App, summary: &ScanSummary) -> bool {
-    let root_present = Kind::ALL
-        .into_iter()
-        .any(|kind| app.roots.get(kind).is_some());
-    let nothing_unsaved = summary.items > 0 || summary.found == 0;
-    root_present && nothing_unsaved && summary.items == app.index.load().len()
-}
-
 fn make_scanner(
     app: &Arc<App>,
+    shared_heartbeat: &Arc<SharedHeartbeat>,
     scanned: &Arc<TickHandler>,
     media_ids: &Arc<PassCache<MediaServerIds>>,
 ) -> Scanner {
@@ -296,9 +255,11 @@ fn make_scanner(
     let probe_stop = app.stop.clone();
     let ids = provider_ids(Arc::clone(media_ids));
     let begin_ids = Arc::clone(media_ids);
-    let published_ids = Arc::clone(media_ids);
+    let ended_ids = Arc::clone(media_ids);
     let roots = Roots::open(app.cfg.as_ref());
     let published = Arc::clone(scanned);
+    let shared = Arc::clone(shared_heartbeat);
+    let scanned = Arc::clone(scanned);
     let transfers = app.transfers.clone();
     Scanner::new(ScanCtx {
         config,
@@ -312,9 +273,12 @@ fn make_scanner(
         begin_pass: Box::new(move || begin_ids.clear()),
         provider_ids: Box::new(ids),
         transfers_in_use: Box::new(move || transfers.in_use()),
-        on_published: Box::new(move || {
-            published_ids.clear();
-            published();
+        on_published: Box::new(move || published()),
+        end_pass: Box::new(move |completed| {
+            ended_ids.clear();
+            if completed && shared.scanning() {
+                scanned();
+            }
         }),
     })
 }
@@ -339,7 +303,7 @@ impl MediaServerIds {
 
 struct PassCache<T> {
     load: Box<dyn Fn() -> T + Send + Sync>,
-    loaded: Mutex<Option<(Arc<T>, Instant)>>,
+    loaded: Mutex<Option<Arc<T>>>,
 }
 
 impl<T> PassCache<T> {
@@ -352,26 +316,11 @@ impl<T> PassCache<T> {
 
     fn get(&self) -> Arc<T> {
         let mut loaded = lock(&self.loaded);
-        let value = match loaded.take() {
-            Some((value, _)) => value,
-            None => Arc::new((self.load)()),
-        };
-        *loaded = Some((Arc::clone(&value), Instant::now()));
-        value
+        Arc::clone(loaded.get_or_insert_with(|| Arc::new((self.load)())))
     }
 
     fn clear(&self) {
         *lock(&self.loaded) = None;
-    }
-
-    fn clear_idle(&self, limit: Duration) {
-        if let Ok(mut loaded) = self.loaded.try_lock()
-            && loaded
-                .as_ref()
-                .is_some_and(|(_, used)| used.elapsed() >= limit)
-        {
-            *loaded = None;
-        }
     }
 }
 
@@ -421,7 +370,6 @@ struct HeartbeatShared {
     throughput: crate::serve::ratelimit::Throughput,
     shared: Arc<SharedHeartbeat>,
     wake: Arc<WakeSignal>,
-    media_ids: Arc<PassCache<MediaServerIds>>,
     tmpdir: PathBuf,
     settings: HeartbeatSettings,
     started_at: u64,
@@ -454,14 +402,10 @@ impl HeartbeatHandlers {
         let app = Arc::clone(&shared.app);
         let usage_blocked: Arc<BlockedHandler> = Arc::new(move || {
             app.usage.tick();
-            app.usage.blocked()
+            app.usage.reasons()
         });
         let app = Arc::clone(&shared.app);
-        let media_ids = Arc::clone(&shared.media_ids);
-        let usage_tick: Arc<TickHandler> = Arc::new(move || {
-            app.usage.tick();
-            media_ids.clear_idle(IDS_IDLE_LIMIT);
-        });
+        let usage_tick: Arc<TickHandler> = Arc::new(move || app.usage.tick());
         let pool = shared.pool.clone();
         let active_streams: Arc<StreamsHandler> = Arc::new(move || pool.active());
         let index = shared.index.clone();
@@ -538,22 +482,35 @@ fn finish_shutdown(app: &App, pool: &PoolHandle) -> bool {
 }
 
 pub(crate) fn enforce(config: &Config) -> io::Result<Enforced> {
-    landlock::enforce(&policy(config), config.landlock)
+    let (policy, closed) = policy(config);
+    let enforced = landlock::enforce(&policy, config.landlock)?;
+    for warning in closed_warnings(&enforced, closed) {
+        log::warn!("{warning}");
+    }
+    Ok(enforced)
 }
 
-fn policy(config: &Config) -> Policy {
+fn closed_warnings(enforced: &Enforced, closed: Vec<String>) -> Vec<String> {
+    if enforced.files_enforced {
+        closed
+    } else {
+        Vec::new()
+    }
+}
+
+fn policy(config: &Config) -> (Policy, Vec<String>) {
     let mut read = Vec::new();
+    let mut closed = Vec::new();
     for (name, path) in [
         ("MOVIES_DIR", &config.movies_dir),
         ("TV_DIR", &config.tv_dir),
     ] {
         match media_path(path) {
             Some(path) => push_path(&mut read, path),
-            None if config.landlock == LandlockMode::Off => {}
-            None => log::warn!(
+            None => closed.push(format!(
                 "{name} {} must exist when the agent starts; it stays closed until a restart",
                 path.display()
-            ),
+            )),
         }
     }
     for path in config
@@ -584,7 +541,7 @@ fn policy(config: &Config) -> Policy {
     if config.hub_ca_file.is_none() && !connect_ports.contains(&443) {
         connect_ports.push(443);
     }
-    Policy {
+    let policy = Policy {
         read,
         execute: vec![
             config.ffmpeg_path.clone(),
@@ -594,20 +551,17 @@ fn policy(config: &Config) -> Policy {
         write,
         write_files: vec![PathBuf::from("/proc"), PathBuf::from("/dev/null")],
         connect_ports,
-    }
+    };
+    (policy, closed)
 }
 
 fn media_path(path: &Path) -> Option<PathBuf> {
-    if path.exists() {
-        return Some(path.to_path_buf());
-    }
-    let parent = parent_path(path);
-    (!is_file_system_root(&parent)).then_some(parent)
-}
-
-fn is_file_system_root(path: &Path) -> bool {
-    path.canonicalize()
-        .is_ok_and(|resolved| resolved.parent().is_none())
+    let folder = if path.exists() {
+        path.to_path_buf()
+    } else {
+        parent_path(path)
+    };
+    (!is_file_system_root(&folder)).then_some(folder)
 }
 
 fn parent_path(path: &Path) -> PathBuf {
@@ -657,11 +611,16 @@ impl ActiveTunnels {
     }
 }
 
-struct StatusFile<'a>(&'a Path);
+struct StatusFile<'a> {
+    dir: &'a Path,
+    started_at: u64,
+}
 
 impl Drop for StatusFile<'_> {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(self.0.join(health::STATUS_FILE));
+        if health::read(self.dir).is_ok_and(|status| status.started_at == self.started_at) {
+            let _ = std::fs::remove_file(self.dir.join(health::STATUS_FILE));
+        }
     }
 }
 
@@ -732,9 +691,10 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
     use super::*;
+    use crate::landlock::LandlockMode;
 
     fn connect_ports(hub_url: &str, ca_file: Option<&str>) -> Vec<u16> {
         let (config, _) = Config::from_lookup(&|name| match name {
@@ -744,7 +704,7 @@ mod tests {
             _ => None,
         })
         .unwrap();
-        policy(&config).connect_ports
+        policy(&config).0.connect_ports
     }
 
     #[test]
@@ -774,20 +734,32 @@ mod tests {
                 _ => None,
             })
             .unwrap();
-            policy(&config).read
+            let (policy, closed) = policy(&config);
+            (policy.read, closed)
         };
-        let closed = read(
+        let (allowed, closed) = read(
             "/kino-missing-movies",
             linked.to_str().unwrap(),
             "/kino-plex.db",
         );
         assert_eq!(
-            closed,
+            allowed,
             ["/kino-plex.db", "/etc/resolv.conf", "/etc/hosts"].map(PathBuf::from)
         );
-        let open = read(nested.to_str().unwrap(), temp.path().to_str().unwrap(), "");
+        assert_eq!(closed.len(), 2);
+        assert!(closed[0].starts_with("MOVIES_DIR /kino-missing-movies must exist when"));
+        assert!(closed[1].starts_with("TV_DIR "));
+        let mut enforced = landlock::enforce(&Policy::default(), LandlockMode::Off).unwrap();
+        assert!(closed_warnings(&enforced, closed.clone()).is_empty());
+        enforced.files_enforced = true;
+        assert_eq!(closed_warnings(&enforced, closed.clone()), closed);
+        assert_eq!(media_path(Path::new("/")), None);
+        assert_eq!(media_path(&link), None);
+
+        let (allowed, closed) = read(nested.to_str().unwrap(), temp.path().to_str().unwrap(), "");
+        assert!(closed.is_empty());
         assert_eq!(
-            open,
+            allowed,
             [
                 temp.path().to_path_buf(),
                 PathBuf::from("/etc/resolv.conf"),
@@ -805,9 +777,7 @@ mod tests {
         cache.clear();
         let second = Arc::downgrade(&cache.get());
         assert_eq!(second.upgrade().as_deref(), Some(&1));
-        cache.clear_idle(Duration::from_secs(60));
-        assert!(second.upgrade().is_some());
-        cache.clear_idle(Duration::ZERO);
+        cache.clear();
         assert!(second.upgrade().is_none());
         assert_eq!(*cache.get(), 2);
         assert_eq!(loads.load(Ordering::SeqCst), 3);

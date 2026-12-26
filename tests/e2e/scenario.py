@@ -14,6 +14,7 @@ from pathlib import Path
 import re
 import socket
 import ssl
+import sys
 import threading
 import time
 import urllib.parse
@@ -194,7 +195,8 @@ def wait_for(client: HubClient, predicate, timeout: float, interval: float = 0.5
     raise RuntimeError(f"condition not reached; last state: {safe_detail(last_state)}")
 
 
-def wait_catalog(client: HubClient, manifest: dict, timeout: float = 150.0) -> dict:
+def wait_catalog(client: HubClient, manifest: dict, timeout: float = 150.0,
+                 extra: int = 0) -> dict:
     expected = set(expected_items(manifest))
 
     def ready(state: dict) -> bool:
@@ -205,7 +207,7 @@ def wait_catalog(client: HubClient, manifest: dict, timeout: float = 150.0) -> d
             (str(item.get("kind")), str(item.get("rel_path")))
             for item in items if isinstance(item, dict)
         }
-        return expected.issubset(paths)
+        return expected.issubset(paths) and len(paths) >= len(expected) + extra
 
     return wait_for(client, ready, timeout)
 
@@ -583,12 +585,17 @@ def stats(args) -> int:
                 usage.get("reason", usage.get("pause_reason")),
             ),
         )
+        reasons = payload.get("reasons")
+        if not isinstance(reasons, list):
+            raise ValueError("stats reasons is not a list")
+        if reason != (reasons[0] if reasons else None):
+            raise ValueError(f"reason={reason!r} is not the first of reasons={reasons!r}")
         if args.expect == "running":
-            valid = state in ("serving", "running") and reason in (
-                None, "", "none", "serving", "running"
-            )
+            valid = state in ("starting", "serving", "running") and not reasons
             if payload.get("paused") is True:
                 valid = False
+        elif args.expect in ("serving", "not_connected"):
+            valid = state == args.expect and not reasons
         elif args.expect == "owner":
             valid = state == "owner" or (
                 state in ("paused", "offline") and reason == "owner"
@@ -613,6 +620,38 @@ def stats(args) -> int:
         checks.fail(args.name, exc)
     else:
         checks.ok(args.name)
+    return checks.status()
+
+
+def log(args) -> int:
+    checks = Checks()
+    manifest = load_manifest(args.manifest)
+    count = len(manifest["catalog"])
+    names = [Path(str(item["rel_path"])).name for item in manifest["catalog"]]
+    lines = sys.stdin.read().splitlines()
+    prefix = r"\S+ \[donor\] INFO "
+    events = (
+        ("scan", "Catalog scan finished", rf"{count} media files in [0-9]+\.[0-9]s", ": "),
+        ("publish", "Published catalog", rf"\({count} files, RTT [0-9]+\.[0-9] ms\)", " "),
+    )
+    for name, text, detail, separator in events:
+        def check(text=text, detail=detail, separator=separator):
+            found = [line for line in lines if text in line]
+            if len(found) != 1:
+                return f"expected one line, got {len(found)}: {found}"
+            if not re.fullmatch(prefix + re.escape(text + separator) + detail, found[0]):
+                return f"unexpected line: {found[0]}"
+            return None
+
+        run_check(checks, f"rust log {name} line", check)
+
+    def no_names():
+        for line in lines:
+            if "INFO access " not in line and any(name in line for name in names):
+                return f"file name outside the access log: {line}"
+        return None
+
+    run_check(checks, "rust log without file names", no_names)
     return checks.status()
 
 
@@ -659,7 +698,7 @@ def ready(args) -> int:
     manifest = load_manifest(args.manifest)
     client = HubClient(args.hub, args.ca)
     try:
-        wait_catalog(client, manifest)
+        wait_catalog(client, manifest, 150.0 + args.library * 0.2, args.library)
         if args.live:
             marker = Path(args.fixtures) / "sigterm-transfer-started"
             if not marker.is_file():
@@ -750,7 +789,7 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("command", choices=(
         "initial", "restart", "pause", "resume", "early", "readonly", "quota",
-        "ready", "soak", "stats", "token", "transfer",
+        "ready", "soak", "stats", "log", "token", "transfer",
     ))
     parser.add_argument("--hub", default="https://hub:8443")
     parser.add_argument("--ca", default="/certs/ca.crt")
@@ -758,9 +797,12 @@ def main() -> int:
     parser.add_argument("--fixtures", default="/fixtures")
     parser.add_argument("--duration", type=float, default=300.0)
     parser.add_argument("--streams", type=int, default=8)
+    parser.add_argument("--library", type=int, default=0)
     parser.add_argument("--live", action="store_true")
     parser.add_argument("--stats-json", default="")
-    parser.add_argument("--expect", choices=("running", "owner", "daily_quota"), default="running")
+    parser.add_argument("--expect", choices=(
+        "running", "serving", "not_connected", "owner", "daily_quota",
+    ), default="running")
     parser.add_argument("--name", default="rust stats")
     parser.add_argument("--output", default="")
     parser.add_argument("--quota-limit", type=int, default=100000000)
@@ -785,6 +827,8 @@ def main() -> int:
             return ready(args)
         if args.command == "stats":
             return stats(args)
+        if args.command == "log":
+            return log(args)
         if args.command == "token":
             return token(args)
         if args.command == "transfer":

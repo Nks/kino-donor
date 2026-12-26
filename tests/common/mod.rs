@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use kino_donor::config::{Config, HubUrl, LandlockMode, LogFormat, Secret};
 
@@ -25,6 +25,10 @@ pub const MODE_AUTH: u8 = 2;
 pub const MODE_COMMAND: u8 = 3;
 pub const MODE_CLOSE: u8 = 4;
 pub const MODE_STALL: u8 = 5;
+pub const MODE_EMPTY_LINE: u8 = 6;
+pub const MODE_CUT: u8 = 7;
+pub const CUT_AFTER: Duration = Duration::from_millis(600);
+const NO_MODE: u8 = u8::MAX;
 
 pub struct TestCert {
     pub ca_file: PathBuf,
@@ -129,7 +133,10 @@ pub fn server_config(cert: &TestCert) -> Arc<rustls::ServerConfig> {
 
 struct ServerShared {
     mode: AtomicU8,
+    next_mode: AtomicU8,
     connections: AtomicUsize,
+    connected_at: Mutex<Vec<Instant>>,
+    commands: AtomicUsize,
     next_id: AtomicU64,
     sockets: Mutex<HashMap<u64, Arc<TcpStream>>>,
     stop: AtomicBool,
@@ -148,7 +155,10 @@ impl MockHub {
         listener.set_nonblocking(true).unwrap();
         let shared = Arc::new(ServerShared {
             mode: AtomicU8::new(mode),
+            next_mode: AtomicU8::new(NO_MODE),
             connections: AtomicUsize::new(0),
+            connected_at: Mutex::new(Vec::new()),
+            commands: AtomicUsize::new(0),
             next_id: AtomicU64::new(0),
             sockets: Mutex::new(HashMap::new()),
             stop: AtomicBool::new(false),
@@ -182,6 +192,30 @@ impl MockHub {
 
     pub fn set_mode(&self, mode: u8) {
         self.shared.mode.store(mode, Ordering::Release);
+    }
+
+    pub fn set_next_mode(&self, mode: u8) {
+        self.shared.next_mode.store(mode, Ordering::Release);
+    }
+
+    pub fn send_commands(&self, count: usize) {
+        self.shared.commands.fetch_add(count, Ordering::AcqRel);
+    }
+
+    pub fn connected_at(&self) -> Vec<Instant> {
+        lock(&self.shared.connected_at).clone()
+    }
+
+    pub fn drop_one(&self) {
+        let socket = lock(&self.shared.sockets).values().next().cloned();
+        let _ = socket.unwrap().shutdown(std::net::Shutdown::Both);
+    }
+
+    pub fn break_all(&self) {
+        for socket in lock(&self.shared.sockets).values() {
+            let mut socket: &TcpStream = socket;
+            let _ = socket.write_all(b"not a tls record");
+        }
     }
 
     pub fn drop_all(&self) {
@@ -224,8 +258,12 @@ fn handle_connection(
         Err(_) => return,
     };
     lock(&shared.sockets).insert(id, Arc::clone(&raw));
+    lock(&shared.connected_at).push(Instant::now());
     shared.connections.fetch_add(1, Ordering::AcqRel);
-    let mode = shared.mode.load(Ordering::Acquire);
+    let mode = match shared.next_mode.swap(NO_MODE, Ordering::AcqRel) {
+        NO_MODE => shared.mode.load(Ordering::Acquire),
+        mode => mode,
+    };
     if mode == MODE_DROP {
         let _ = raw.shutdown(std::net::Shutdown::Both);
         lock(&shared.sockets).remove(&id);
@@ -259,13 +297,23 @@ fn handle_connection(
         if mode == MODE_COMMAND {
             let _ = tls.write_all(b"{\"op\":\"ping\"}\n");
         }
+        if mode == MODE_EMPTY_LINE {
+            let _ = tls.write_all(b"\n");
+        }
         let _ = tls.flush();
-        if mode == MODE_CLOSE {
+        if mode == MODE_CUT {
+            std::thread::sleep(CUT_AFTER);
+        }
+        if mode == MODE_CLOSE || mode == MODE_CUT {
             let _ = raw.shutdown(std::net::Shutdown::Both);
             lock(&shared.sockets).remove(&id);
             return;
         }
-        drain(&mut tls);
+        if mode == MODE_HOLD {
+            hold(&mut tls, &raw, &shared.commands);
+        } else {
+            drain(&mut tls);
+        }
     }
     lock(&shared.sockets).remove(&id);
 }
@@ -280,6 +328,35 @@ fn read_head(stream: &mut impl Read) -> Vec<u8> {
         }
     }
     head
+}
+
+fn hold(stream: &mut (impl Read + Write), raw: &TcpStream, commands: &AtomicUsize) {
+    let _ = raw.set_read_timeout(Some(Duration::from_millis(20)));
+    let mut buffer = [0u8; 1024];
+    loop {
+        match stream.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                let taken = commands.try_update(Ordering::AcqRel, Ordering::Acquire, |left| {
+                    left.checked_sub(1)
+                });
+                if taken.is_ok() {
+                    let _ = stream.write_all(b"{\"op\":\"ping\"}\n");
+                    let _ = stream.flush();
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let _ = raw.set_read_timeout(None);
+    drain(stream);
 }
 
 fn drain(stream: &mut impl Read) {

@@ -95,15 +95,13 @@ pub fn is_junk(parts: &[&str], is_dir: bool, size: Option<u64>) -> bool {
             return true;
         }
     }
-    if !is_dir {
-        if let Some(name) = parts.last() {
-            let stem = lowercase_stem(name);
-            if has_sample_suffix(&stem) {
-                return true;
-            }
-            if size.is_some_and(|value| value < SMALL_FILE_SIZE) && has_bounded_sample(&stem) {
-                return true;
-            }
+    if !is_dir && let Some(name) = parts.last() {
+        let stem = lowercase_stem(name);
+        if has_sample_suffix(&stem) {
+            return true;
+        }
+        if size.is_some_and(|value| value < SMALL_FILE_SIZE) && has_bounded_sample(&stem) {
+            return true;
         }
     }
     false

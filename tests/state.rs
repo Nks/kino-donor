@@ -23,12 +23,12 @@ use kino_donor::types::{Kind, ProbeMeta, ProbeOutcome, ProviderIds};
 use serde_json::Value;
 
 fn record(index: usize) -> Record {
-    let kind = if index % 2 == 0 {
+    let kind = if index.is_multiple_of(2) {
         Kind::Movies
     } else {
         Kind::Tv
     };
-    let probe = if index % 3 == 0 {
+    let probe = if index.is_multiple_of(3) {
         ProbeOutcome::Ok(ProbeMeta {
             br: 12.0,
             res: "1080p".to_owned(),
@@ -395,10 +395,10 @@ fn publish_loop_never_goes_backwards_during_finishes() {
             reader_observations.fetch_add(1, Ordering::Relaxed);
             match reader_state.publish() {
                 Some(publish) => {
-                    if let Some(previous) = last {
-                        if publish.items < previous {
-                            reader_violations.fetch_add(1, Ordering::Relaxed);
-                        }
+                    if let Some(previous) = last
+                        && publish.items < previous
+                    {
+                        reader_violations.fetch_add(1, Ordering::Relaxed);
                     }
                     last = Some(publish.items);
                 }

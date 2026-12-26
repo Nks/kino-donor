@@ -47,13 +47,14 @@ impl Pattern {
         }
     }
 
-    pub fn matches(&self, name: &str) -> bool {
-        let name: Vec<char> = name.chars().collect();
+    pub fn matches_within(&self, name: &[char], steps: &mut u64) -> Option<bool> {
         let mut token = 0_usize;
         let mut position = 0_usize;
         let mut retry = None;
         while let Some(value) = name.get(position) {
-            match self.tokens.get(token) {
+            let current = self.tokens.get(token);
+            *steps = steps.checked_sub(token_steps(current))?;
+            match current {
                 Some(Token::Star) => {
                     token = token.saturating_add(1);
                     retry = Some((token, position));
@@ -64,7 +65,7 @@ impl Pattern {
                 }
                 _ => {
                     let Some((after_star, start)) = retry else {
-                        return false;
+                        return Some(false);
                     };
                     token = after_star;
                     position = start.saturating_add(1);
@@ -72,10 +73,19 @@ impl Pattern {
                 }
             }
         }
-        self.tokens
+        let matched = self
+            .tokens
             .iter()
             .skip(token)
-            .all(|token| matches!(token, Token::Star))
+            .all(|token| matches!(token, Token::Star));
+        Some(matched)
+    }
+}
+
+fn token_steps(token: Option<&Token>) -> u64 {
+    match token {
+        Some(Token::Class(class)) => (class.items.len() as u64).saturating_add(1),
+        _ => 1,
     }
 }
 
@@ -306,5 +316,9 @@ fn token_matches(token: &Token, value: char) -> bool {
 }
 
 pub fn fnmatchcase(name: &str, pat: &str) -> bool {
-    Pattern::new(pat).matches(name)
+    let name: Vec<char> = name.chars().collect();
+    let mut steps = u64::MAX;
+    Pattern::new(pat)
+        .matches_within(&name, &mut steps)
+        .unwrap_or(false)
 }

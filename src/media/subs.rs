@@ -193,11 +193,7 @@ struct ResolvedNode {
 
 impl ResolvedNode {
     fn open(&self, root: &MediaRoot) -> Result<OpenFile, FsError> {
-        let opened = root.open_file(&self.rel)?;
-        if opened.id != self.id {
-            return Err(FsError::NotAllowed);
-        }
-        Ok(opened)
+        root.open_checked(&self.rel, self.id)
     }
 }
 
