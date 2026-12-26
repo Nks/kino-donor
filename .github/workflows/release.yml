@@ -237,9 +237,15 @@ jobs:
           set -euo pipefail
           identity="https://github.com/$GH_REPO/.github/workflows/release.yml@refs/tags/$TAG"
           notes="$RUNNER_TEMP/release-notes.md"
+          cosign_version="$(cosign version | awk 'NR == 1 { print $NF }')"
+          cosign_version="${cosign_version#v}"
+          if [[ ! "$cosign_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            printf 'Could not determine the installed cosign version\n' >&2
+            exit 1
+          fi
           {
             printf "Image digest: \`%s@%s\`\n\n" "$IMAGE_NAME" "$DIGEST"
-            printf "Verify the signature with cosign v4.1.4:\n\n\`\`\`sh\n"
+            printf "Verify the signature with cosign v%s:\n\n\`\`\`sh\n" "$cosign_version"
             printf "cosign verify --certificate-identity '%s' --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' '%s@%s'\n" "$identity" "$IMAGE_NAME" "$DIGEST"
             printf "\`\`\`\n"
           } > "$notes"

@@ -91,10 +91,6 @@ fn pair_sizes(case: &Value) -> Vec<Option<i64>> {
 fn size_rule_case_name(case: &Value) -> Option<&'static str> {
     let pair_sizes = pair_sizes(case);
     let lookup_size = case.pointer("/in/lookup/file_size").and_then(Value::as_i64);
-    if pair_sizes.iter().flatten().any(|size| *size < 0) || lookup_size.is_some_and(|size| size < 0)
-    {
-        return Some("negative_pair_sizes");
-    }
     if pair_sizes.iter().any(|size| size.is_none()) && lookup_size.is_none() {
         return Some("unknown_pair_sizes");
     }
@@ -211,7 +207,7 @@ fn lookup_vectors() {
         let actual_lookup = provider_index.lookup(path, size);
         let mut expected = case.get("out").cloned().unwrap();
         let case_name = size_rule_case_name(case).unwrap_or("lookup_vector");
-        if matches!(case_name, "unknown_pair_sizes" | "negative_pair_sizes")
+        if matches!(case_name, "unknown_pair_sizes")
             && !expected.get("lookup").unwrap().is_null()
         {
             expected
