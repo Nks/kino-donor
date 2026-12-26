@@ -7,7 +7,7 @@ use std::time::Instant;
 use cap_std::fs::Metadata;
 
 use crate::app::App;
-use crate::catalog::ignore::is_excluded as excluded_by_rules;
+use crate::catalog::ignore::PathCheck;
 use crate::catalog::scan::read_ignore;
 use crate::fsroot::{FileId, FsError, MediaRoot, OpenFile, normalize_rel};
 use crate::media::subs::{self, SubsCtx, SubsError, SubsReply};
@@ -690,14 +690,15 @@ fn path_excluded(app: &App, root: &MediaRoot, path: &str, is_dir: bool, size: u6
     let Some(parts) = path_parts(path) else {
         return true;
     };
-    if excluded_by_rules(&parts, &app.rules, is_dir, Some(size)) {
+    let mut check = PathCheck::default();
+    if check.excludes(&parts, &app.rules, is_dir, Some(size)) {
         return true;
     }
     ignore_folders(path, is_dir).iter().any(|folder| {
         let (loaded, _) = read_ignore(root, Path::new(folder));
         loaded.unreadable
             || (!folder.is_empty() && loaded.ignore.skip_all)
-            || excluded_by_rules(&parts, &loaded.ignore.rules, is_dir, Some(size))
+            || check.excludes(&parts, &loaded.ignore.rules, is_dir, Some(size))
     })
 }
 
