@@ -253,10 +253,10 @@ impl Usage {
     }
 
     pub fn tick(&self) {
-        let now = self.clock.now();
         let instant = self.clock.instant();
         let should_write = {
             let state = lock(&self.state);
+            let now = self.clock.now();
             self.refresh(&state, now);
             self.due(&state, instant)
         };
@@ -313,6 +313,9 @@ impl Usage {
     }
 
     fn due(&self, state: &State, now: Instant) -> bool {
+        if self.memory_only {
+            return false;
+        }
         let elapsed = now.saturating_duration_since(state.last_attempt);
         if state.flush_failed {
             return elapsed >= FLUSH_RETRY;

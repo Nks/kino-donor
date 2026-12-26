@@ -10,15 +10,38 @@ use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs as unix_fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Barrier};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 use std::time::Duration;
 
 use jiff::Timestamp;
 use kino_donor::config::Config;
 use kino_donor::usage::{ManualClock, PauseReason, Usage, Window, parse_active_hours};
+use log::{Log, Metadata, Record};
 use serde_json::Value;
 use tempfile::tempdir;
+
+static LOG_RECORDS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+struct TestLogger;
+
+impl Log for TestLogger {
+    fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
+        true
+    }
+
+    fn log(&self, record: &Record<'_>) {
+        LOG_RECORDS
+            .lock()
+            .expect("log records")
+            .push(record.args().to_string());
+    }
+
+    fn flush(&self) {}
+}
+
+static TEST_LOGGER: TestLogger = TestLogger;
 
 fn ts(value: &str) -> Timestamp {
     value.parse().expect("valid timestamp")
@@ -223,39 +246,43 @@ fn eight_threads_across_midnight_lose_nothing() {
     let config = config(directory.path(), &[]);
     let clock = ManualClock::new(ts("2026-01-01T12:00:00Z"));
     let usage = Arc::new(open_at(&config, &clock));
-    let expected = 8_u64 * 100_u64 * 262_144_u64;
-    let first_bytes = 8_u64 * 262_144_u64;
-    let second_bytes = expected - first_bytes;
     let started = Arc::new(Barrier::new(9));
-    let first_done = Arc::new(Barrier::new(9));
-    let resume = Arc::new(Barrier::new(9));
+    let ready = Arc::new(AtomicUsize::new(0));
+    let rollover = Arc::new(AtomicBool::new(false));
     let mut handles = Vec::new();
     for _ in 0..8 {
         let usage = Arc::clone(&usage);
         let started = Arc::clone(&started);
-        let first_done = Arc::clone(&first_done);
-        let resume = Arc::clone(&resume);
+        let ready = Arc::clone(&ready);
+        let rollover = Arc::clone(&rollover);
         handles.push(thread::spawn(move || {
             started.wait();
-            usage.add(262_144);
-            first_done.wait();
-            resume.wait();
-            for _ in 1..100 {
+            let mut bytes = 0_u64;
+            while !rollover.load(Ordering::Acquire) {
                 usage.add(262_144);
+                bytes += 262_144;
+                if bytes == 262_144 {
+                    ready.fetch_add(1, Ordering::Release);
+                }
             }
+            usage.add(262_144);
+            bytes += 262_144;
+            bytes
         }));
     }
     started.wait();
-    first_done.wait();
+    while ready.load(Ordering::Acquire) < 8 {
+        thread::yield_now();
+    }
     clock.set(ts("2026-01-02T12:00:00Z"));
-    resume.wait();
+    rollover.store(true, Ordering::Release);
+    let mut expected = 0_u64;
     for handle in handles {
-        handle.join().expect("worker thread");
+        expected += handle.join().expect("worker thread");
     }
     usage.flush().expect("flush counters");
     let snapshot = usage.snapshot();
     assert_eq!(snapshot.day, "2026-01-02");
-    assert_eq!(snapshot.day_bytes, second_bytes);
     assert_eq!(snapshot.month_bytes, expected);
     let stored: Value = serde_json::from_str(
         &fs::read_to_string(usage_path(directory.path())).expect("usage file"),
@@ -265,14 +292,15 @@ fn eight_threads_across_midnight_lose_nothing() {
     let first = object
         .get("2026-01-01")
         .and_then(Value::as_u64)
-        .expect("first day");
+        .unwrap_or(0);
     let second = object
         .get("2026-01-02")
         .and_then(Value::as_u64)
-        .expect("second day");
+        .unwrap_or(0);
     assert_eq!(first + second, expected);
-    assert_eq!(first, first_bytes);
-    assert_eq!(second, second_bytes);
+    assert!(first > 0);
+    assert!(second > 0);
+    assert_eq!(snapshot.day_bytes, second);
 }
 
 #[test]
@@ -405,6 +433,39 @@ fn unreadable_usage_file_is_not_replaced() {
     assert!(usage_path(directory.path()).is_dir());
     assert!(!directory.path().join("usage.json.tmp").exists());
     assert!(!directory.path().join("usage.json.bad").exists());
+}
+
+#[test]
+fn unreadable_memory_only_state_does_not_retry_flushes() {
+    log::set_logger(&TEST_LOGGER).expect("logger installs");
+    log::set_max_level(log::LevelFilter::Warn);
+    LOG_RECORDS.lock().expect("log records").clear();
+    let directory = tempdir().expect("temporary directory");
+    fs::create_dir(usage_path(directory.path())).expect("usage path as directory");
+    let clock = ManualClock::new(ts("2026-01-01T12:00:00Z"));
+    let config = config(directory.path(), &[]);
+    let usage = open_at(&config, &clock);
+    for _ in 0..3 {
+        clock.advance(Duration::from_secs(11));
+        usage.tick();
+    }
+    let directory_name = directory.path().to_string_lossy().into_owned();
+    let records = LOG_RECORDS.lock().expect("log records").clone();
+    let open_warnings = records
+        .iter()
+        .filter(|message| {
+            message.contains("could not read usage state in")
+                && message.contains(directory_name.as_str())
+        })
+        .count();
+    let flush_warnings = records
+        .iter()
+        .filter(|message| {
+            message.contains("could not flush usage counters: usage state is unreadable")
+        })
+        .count();
+    assert_eq!(open_warnings, 1);
+    assert_eq!(flush_warnings, 0);
 }
 
 #[test]
