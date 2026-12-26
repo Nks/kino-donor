@@ -20,7 +20,7 @@ use kino_donor::app::App;
 use kino_donor::catalog::index::{Entry, Index};
 use kino_donor::config::Config;
 use kino_donor::serve::handle_line;
-use kino_donor::types::Kind;
+use kino_donor::types::{Kind, Verdict};
 use serde_json::Value;
 use tempfile::TempDir;
 
@@ -265,7 +265,7 @@ fn reply_vectors_match_handle_line() {
             .and_then(Value::as_str)
             .unwrap();
         let mut output = Vec::new();
-        handle_line(&fixture.app, &mut output, &command, &|| {}).unwrap();
+        handle_line(&fixture.app, &mut output, &command, &|_| {}).unwrap();
         let newline = output.iter().position(|byte| *byte == b'\n').unwrap();
         let expected_line = format!("{expected}\n");
         assert_eq!(
@@ -290,14 +290,14 @@ fn dispatch_usage_counts_range_and_subtitle_bytes() {
         &app,
         &mut range_output,
         &range_command("movie.mkv", 1, 3),
-        &|| {},
+        &|_| {},
     )
     .unwrap();
     let expected = u64::try_from(range_output.len()).unwrap();
     assert_eq!(app.usage.snapshot().day_bytes - before, expected);
     let before = app.usage.snapshot().day_bytes;
     let mut subs_output = Vec::new();
-    handle_line(&app, &mut subs_output, &subs_command("movie.mkv"), &|| {}).unwrap();
+    handle_line(&app, &mut subs_output, &subs_command("movie.mkv"), &|_| {}).unwrap();
     assert!(!subs_output.is_empty());
     let expected = u64::try_from(subs_output.len()).unwrap();
     assert_eq!(app.usage.snapshot().day_bytes - before, expected);
@@ -315,7 +315,7 @@ fn dispatch_blocked_usage_stops_at_the_next_range_chunk() {
         &app,
         &mut output,
         &range_command("movie.mkv", 0, u64::try_from(data.len()).unwrap() - 1),
-        &|| {},
+        &|_| {},
     )
     .unwrap();
     let newline = output.iter().position(|byte| *byte == b'\n').unwrap();
@@ -329,7 +329,7 @@ fn dispatch_blocked_usage_stops_at_the_next_range_chunk() {
         &app,
         &mut blocked_output,
         &range_command("movie.mkv", 0, 2),
-        &|| {},
+        &|_| {},
     )
     .unwrap();
     assert!(blocked_output.is_empty());
@@ -343,7 +343,13 @@ fn dispatch_busy_is_counted_and_stop_does_not_write_payload() {
     let permit = app.transfers.acquire(Duration::ZERO).unwrap();
     let before = app.usage.snapshot().day_bytes;
     let mut output = Vec::new();
-    handle_line(&app, &mut output, &range_command("movie.mkv", 0, 2), &|| {}).unwrap();
+    handle_line(
+        &app,
+        &mut output,
+        &range_command("movie.mkv", 0, 2),
+        &|_| {},
+    )
+    .unwrap();
     assert_eq!(output, b"{\"ok\": false, \"error\": \"busy\"}\n");
     let busy_bytes = u64::try_from(output.len()).unwrap();
     assert_eq!(app.usage.snapshot().day_bytes - before, busy_bytes);
@@ -355,7 +361,7 @@ fn dispatch_busy_is_counted_and_stop_does_not_write_payload() {
         &app,
         &mut stopped,
         &range_command("movie.mkv", 0, 2),
-        &|| {},
+        &|_| {},
     )
     .unwrap();
     assert!(stopped.is_empty());
@@ -394,7 +400,7 @@ fn a_pause_ends_a_running_subtitle_extraction_without_an_answer() {
     let mut output = Vec::new();
     std::thread::scope(|scope| {
         let extraction = scope.spawn(|| {
-            handle_line(&app, &mut output, &subs_command("movie.mkv"), &|| {}).unwrap();
+            handle_line(&app, &mut output, &subs_command("movie.mkv"), &|_| {}).unwrap();
         });
         while fs::read_dir(&app.cfg.tmpdir).unwrap().next().is_none() {
             assert!(!extraction.is_finished(), "ffmpeg did not start");
@@ -419,7 +425,7 @@ fn dispatch_published_link_must_resolve_to_indexed_video() {
     std::os::unix::fs::symlink("private.mkv", movies.join("movie.mkv")).unwrap();
     for command in [range_command("movie.mkv", 0, 2), subs_command("movie.mkv")] {
         let mut output = Vec::new();
-        handle_line(&app, &mut output, &command, &|| {}).unwrap();
+        handle_line(&app, &mut output, &command, &|_| {}).unwrap();
         assert_eq!(output, b"{\"ok\": false, \"error\": \"not_allowed\"}\n");
     }
 }
@@ -455,7 +461,13 @@ fn dispatch_published_link_cannot_change_video_extension() {
     );
     app.index.store(index);
     let mut output = Vec::new();
-    handle_line(&app, &mut output, &range_command("movie.mkv", 0, 2), &|| {}).unwrap();
+    handle_line(
+        &app,
+        &mut output,
+        &range_command("movie.mkv", 0, 2),
+        &|_| {},
+    )
+    .unwrap();
     assert_eq!(output, b"{\"ok\": false, \"error\": \"not_allowed\"}\n");
 }
 
@@ -466,7 +478,7 @@ fn dispatch_kinoignore_is_rechecked_for_range_and_subs() {
     fs::write(temp.path().join("movies/.kinoignore"), b"movie.mkv\n").unwrap();
     for command in [range_command("movie.mkv", 0, 2), subs_command("movie.mkv")] {
         let mut output = Vec::new();
-        handle_line(&app, &mut output, &command, &|| {}).unwrap();
+        handle_line(&app, &mut output, &command, &|_| {}).unwrap();
         assert_eq!(output, b"{\"ok\": false, \"error\": \"not_allowed\"}\n");
     }
 }
@@ -502,7 +514,7 @@ fn dispatch_ignore_memory_child() {
         for _ in 0..REQUESTS {
             scope.spawn(|| {
                 let mut output = Vec::new();
-                handle_line(&app, &mut output, &range_command(&film, 9, 10), &|| {}).unwrap();
+                handle_line(&app, &mut output, &range_command(&film, 9, 10), &|_| {}).unwrap();
                 assert_eq!(
                     output,
                     b"{\"ok\": false, \"error\": \"range_out_of_bounds\"}\n"
@@ -553,7 +565,7 @@ fn dispatch_ignore_files_of_one_path_share_the_step_limit() {
         .collect();
     let served = || {
         let mut output = Vec::new();
-        handle_line(&app, &mut output, &range_command(&film, 0, 5), &|| {}).unwrap();
+        handle_line(&app, &mut output, &range_command(&film, 0, 5), &|_| {}).unwrap();
         if output.ends_with(b"abcdef") {
             return true;
         }
@@ -578,12 +590,18 @@ fn dispatch_oversized_rule_list_refuses_the_film() {
     let rules = temp.path().join("movies/.kinoignore");
     fs::write(&rules, "a\n".repeat(1_000)).unwrap();
     let mut output = Vec::new();
-    handle_line(&app, &mut output, &range_command("movie.mkv", 0, 5), &|| {}).unwrap();
+    handle_line(
+        &app,
+        &mut output,
+        &range_command("movie.mkv", 0, 5),
+        &|_| {},
+    )
+    .unwrap();
     assert!(output.ends_with(b"abcdef"));
     fs::write(&rules, "a\n".repeat(1_001)).unwrap();
     for command in [range_command("movie.mkv", 0, 5), subs_command("movie.mkv")] {
         let mut output = Vec::new();
-        handle_line(&app, &mut output, &command, &|| {}).unwrap();
+        handle_line(&app, &mut output, &command, &|_| {}).unwrap();
         assert_eq!(output, b"{\"ok\": false, \"error\": \"not_allowed\"}\n");
     }
 }
@@ -599,11 +617,11 @@ fn dispatch_kinoignore_filters_sidecars_after_index_load() {
     )
     .unwrap();
     let mut before = Vec::new();
-    handle_line(&app, &mut before, &subs_command("movie.mkv"), &|| {}).unwrap();
+    handle_line(&app, &mut before, &subs_command("movie.mkv"), &|_| {}).unwrap();
     assert!(String::from_utf8_lossy(&before).contains("\"source\": \"external\""));
     fs::write(movies.join(".kinoignore"), b"movie.en.srt\n").unwrap();
     let mut after = Vec::new();
-    handle_line(&app, &mut after, &subs_command("movie.mkv"), &|| {}).unwrap();
+    handle_line(&app, &mut after, &subs_command("movie.mkv"), &|_| {}).unwrap();
     assert!(!String::from_utf8_lossy(&after).contains("\"source\": \"external\""));
 }
 
@@ -621,12 +639,12 @@ fn dispatch_linked_subtitle_folder_checks_the_linked_path() {
     std::os::unix::fs::symlink("../pool", movies.join("Movie/Subs")).unwrap();
 
     let mut before = Vec::new();
-    handle_line(&app, &mut before, &subs_command("Movie/movie.mkv"), &|| {}).unwrap();
+    handle_line(&app, &mut before, &subs_command("Movie/movie.mkv"), &|_| {}).unwrap();
     assert!(String::from_utf8_lossy(&before).contains("\"source\": \"external\""));
 
     fs::write(movies.join("Movie/.kinoignore"), b"secret.srt\n").unwrap();
     let mut after = Vec::new();
-    handle_line(&app, &mut after, &subs_command("Movie/movie.mkv"), &|| {}).unwrap();
+    handle_line(&app, &mut after, &subs_command("Movie/movie.mkv"), &|_| {}).unwrap();
     assert!(!String::from_utf8_lossy(&after).contains("\"source\": \"external\""));
 }
 
@@ -640,7 +658,7 @@ fn dispatch_failed_subtitle_send_counts_only_accepted_bytes() {
         accepted: 0,
         fail_after: 8 * 1024,
     };
-    let result = handle_line(&app, &mut writer, &subs_command("movie.mkv"), &|| {});
+    let result = handle_line(&app, &mut writer, &subs_command("movie.mkv"), &|_| {});
     assert!(result.is_err());
     let expected = u64::try_from(writer.accepted).unwrap();
     assert_eq!(app.usage.snapshot().day_bytes - before, expected);
@@ -653,7 +671,13 @@ fn dispatch_empty_file_is_planned_before_permits() {
     let _transfer_permit = app.transfers.acquire(Duration::ZERO).unwrap();
     let _sub_permit = app.subs.acquire(Duration::ZERO).unwrap();
     let mut output = Vec::new();
-    handle_line(&app, &mut output, &range_command("empty.mkv", 0, 0), &|| {}).unwrap();
+    handle_line(
+        &app,
+        &mut output,
+        &range_command("empty.mkv", 0, 0),
+        &|_| {},
+    )
+    .unwrap();
     assert_eq!(output, b"{\"ok\": false, \"error\": \"empty_file\"}\n");
 }
 
@@ -718,7 +742,7 @@ fn dispatch_access_log_escapes_newlines_and_honors_the_switch() {
         &app,
         &mut output,
         &range_command("bad\nname.mkv", 0, 2),
-        &|| {},
+        &|_| {},
     )
     .unwrap();
     let records = take_access_records();
@@ -732,7 +756,7 @@ fn dispatch_access_log_escapes_newlines_and_honors_the_switch() {
         &app,
         &mut output,
         &range_command("bad\nname.mkv", 0, 2),
-        &|| {},
+        &|_| {},
     )
     .unwrap();
     assert!(take_access_records().is_empty());
@@ -757,7 +781,7 @@ fn dispatch_access_log_quotes_paths_with_spaces() {
         &app,
         &mut output,
         &range_command("x bytes=0 result=busy.mkv", 0, 2),
-        &|| {},
+        &|_| {},
     )
     .unwrap();
     assert_eq!(output, b"{\"ok\": false, \"error\": \"busy\"}\n");
@@ -768,38 +792,81 @@ fn dispatch_access_log_quotes_paths_with_spaces() {
 }
 
 #[test]
-fn dispatch_reports_only_valid_requests_as_accepted() {
+fn dispatch_judges_every_command_once() {
     let temp = tempfile::tempdir().unwrap();
     let app = single_file_app(&temp, "movie.mkv", b"abcdef".to_vec(), false, None);
-    let accepted = |line: &[u8]| {
-        let calls = std::cell::Cell::new(0);
+    let judge = |line: &[u8]| {
+        let verdicts = std::cell::RefCell::new(Vec::new());
         let mut output = Vec::new();
-        handle_line(&app, &mut output, line, &|| calls.set(calls.get() + 1)).unwrap();
-        (calls.get(), String::from_utf8_lossy(&output).into_owned())
+        handle_line(&app, &mut output, line, &|verdict| {
+            verdicts.borrow_mut().push(verdict);
+        })
+        .unwrap();
+        (
+            verdicts.into_inner(),
+            String::from_utf8_lossy(&output).into_owned(),
+        )
     };
-    for line in [
-        b"{\"op\":\"ping\"}\n".to_vec(),
-        range_command("movie.mkv", 0, 2),
-        subs_command("movie.mkv"),
-    ] {
-        let (calls, output) = accepted(&line);
-        assert_eq!(calls, 1, "{output}");
-    }
+    let raw = |text: &str| format!("{text}\n").into_bytes();
     let permit = app.transfers.acquire(Duration::ZERO).unwrap();
-    let (calls, output) = accepted(&range_command("movie.mkv", 0, 2));
+    let (verdicts, output) = judge(&range_command("movie.mkv", 0, 2));
     drop(permit);
     assert!(output.contains("busy"), "{output}");
-    assert_eq!(calls, 1);
-    for line in [
-        b"not json\n".to_vec(),
-        b"{\"op\":\"dance\"}\n".to_vec(),
-        range_command("removed.mkv", 0, 2),
-        subs_command("removed.mkv"),
-        range_command("movie.mkv", 2, 1),
-        range_command("movie.mkv", 6, 7),
+    assert_eq!(verdicts, [Verdict::Accepted]);
+    for (line, verdict, answer) in [
+        (raw(r#"{"op":"ping"}"#), Verdict::Accepted, "pong"),
+        (
+            range_command("movie.mkv", 0, 2),
+            Verdict::Accepted,
+            "length",
+        ),
+        (subs_command("movie.mkv"), Verdict::Accepted, ""),
+        (
+            range_command("removed.mkv", 0, 2),
+            Verdict::Unavailable,
+            "not_allowed",
+        ),
+        (
+            subs_command("removed.mkv"),
+            Verdict::Unavailable,
+            "not_allowed",
+        ),
+        (
+            range_command("movie.mkv", 6, 7),
+            Verdict::Unavailable,
+            "range_out_of_bounds",
+        ),
+        (raw("not json"), Verdict::Malformed, "invalid_command"),
+        (raw(r#"{"op":"dance"}"#), Verdict::Malformed, "unknown_op"),
+        (
+            raw(r#"{"op":"range","kind":"music","path":"movie.mkv","start":0,"end":1}"#),
+            Verdict::Malformed,
+            "invalid_kind",
+        ),
+        (
+            raw(r#"{"op":"range","kind":"movies","start":0,"end":1}"#),
+            Verdict::Malformed,
+            "invalid_path",
+        ),
+        (
+            range_command("movie.mkv", 2, 1),
+            Verdict::Malformed,
+            "invalid_range",
+        ),
+        (
+            raw(r#"{"op":"extract_subs","kind":"movies","path":"movie.mkv","max_bytes":0}"#),
+            Verdict::Malformed,
+            "invalid_max_bytes",
+        ),
     ] {
-        let (calls, output) = accepted(&line);
-        assert!(output.contains("\"ok\": false"), "{output}");
-        assert_eq!(calls, 0, "{output}");
+        let (verdicts, output) = judge(&line);
+        assert!(output.contains(answer), "{output}");
+        assert_eq!(verdicts, [verdict], "{output}");
+    }
+    fs::remove_file(temp.path().join("movies/movie.mkv")).unwrap();
+    for line in [range_command("movie.mkv", 0, 2), subs_command("movie.mkv")] {
+        let (verdicts, output) = judge(&line);
+        assert!(output.contains("not_found"), "{output}");
+        assert_eq!(verdicts, [Verdict::Unavailable]);
     }
 }

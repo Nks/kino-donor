@@ -126,9 +126,9 @@ pub fn run() -> ExitCode {
     });
     let handler_app = Arc::clone(&app);
     let handler_active = Arc::clone(&active_tunnels);
-    let handle: TunnelHandler = Arc::new(move |tunnel, line, accepted| {
+    let handle: TunnelHandler = Arc::new(move |tunnel, line, judge| {
         let id = handler_active.register(tunnel.closer());
-        let result = serve::handle_line(handler_app.as_ref(), tunnel, line, accepted);
+        let result = serve::handle_line(handler_app.as_ref(), tunnel, line, judge);
         handler_active.unregister(id);
         let _ = result;
     });

@@ -30,6 +30,13 @@ impl Kind {
 
 pub const ALL: [Kind; 2] = Kind::ALL;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    Accepted,
+    Unavailable,
+    Malformed,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderIds {
     #[serde(skip_serializing_if = "Option::is_none")]

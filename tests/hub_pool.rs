@@ -24,6 +24,7 @@ use kino_donor::hub::pool::{
 };
 use kino_donor::hub::tunnel::{RefusedCommand, TlsSetup};
 use kino_donor::shutdown::Stop;
+use kino_donor::types::Verdict;
 
 #[test]
 fn pool_state_counts_a_batch_as_one_failure_and_probes_once() {
@@ -611,7 +612,7 @@ fn start_pool_with_times(
 }
 
 fn no_handler() -> TunnelHandler {
-    Arc::new(|_, _, accepted| accepted())
+    Arc::new(|_, _, judge| judge(Verdict::Accepted))
 }
 
 fn never_blocked() -> BoolCallback {
@@ -763,32 +764,34 @@ fn connect_all(state: &mut PoolState, now: Instant) {
     }
 }
 
-fn refuse_command(state: &mut PoolState, now: Instant, lived: Duration) {
+fn judge_command(state: &mut PoolState, now: Instant, lived: Duration, verdict: Verdict) {
     state.command_received(now);
     let held = state.hold_for_answer(now);
-    state.command_refused(now, held, lived, 1.0);
+    state.command_judged(now, verdict, held, lived, 1.0);
     state.active_finished(now);
 }
 
 #[test]
 fn pool_state_replaces_the_tunnel_of_one_refused_command_at_once() {
     let now = Instant::now();
-    for size in [1, 8] {
-        let mut state = healthy_state(size, now);
-        refuse_command(&mut state, now, Duration::ZERO);
-        assert_eq!(state.wanted(now), 1);
-        assert_eq!(state.connect_gap(0.0), Duration::from_millis(30));
+    for verdict in [Verdict::Unavailable, Verdict::Malformed] {
+        for size in [1, 8] {
+            let mut state = healthy_state(size, now);
+            judge_command(&mut state, now, Duration::ZERO, verdict);
+            assert_eq!(state.wanted(now), 1);
+            assert_eq!(state.connect_gap(0.0), Duration::from_millis(30));
+        }
     }
 }
 
 #[test]
-fn pool_state_waits_longer_with_every_refused_command_in_a_row() {
+fn pool_state_waits_longer_with_every_malformed_command_in_a_row() {
     let mut now = Instant::now();
     let mut state = healthy_state(1, now);
-    refuse_command(&mut state, now, Duration::ZERO);
+    judge_command(&mut state, now, Duration::ZERO, Verdict::Malformed);
     connect_all(&mut state, now);
     for seconds in [3, 6, 12, 20, 20] {
-        refuse_command(&mut state, now, Duration::ZERO);
+        judge_command(&mut state, now, Duration::ZERO, Verdict::Malformed);
         assert_eq!(state.wanted(now), 0);
         let until = now + Duration::from_secs(seconds);
         assert_eq!(state.next_wake(now), Some(until));
@@ -799,41 +802,98 @@ fn pool_state_waits_longer_with_every_refused_command_in_a_row() {
 }
 
 #[test]
-fn pool_state_replaces_used_tunnels_at_once_after_refused_commands() {
+fn pool_state_requests_for_a_removed_film_leave_tunnels_for_others() {
     let now = Instant::now();
+    for (size, held) in [(1, 0), (2, 1), (3, 1), (8, 4)] {
+        let mut state = healthy_state(size, now);
+        for _ in 0..8 {
+            state.command_received(now);
+            let held = state.hold_for_answer(now);
+            assert!(state.idle() + state.wanted(now) > 0, "pool of {size}");
+            state.command_judged(now, Verdict::Unavailable, held, Duration::ZERO, 1.0);
+            state.active_finished(now);
+            assert!(state.idle() + state.wanted(now) > 0, "pool of {size}");
+            connect_all(&mut state, now);
+        }
+        assert_eq!(state.idle(), size - held, "pool of {size}");
+    }
     let mut state = healthy_state(8, now);
-    refuse_command(&mut state, now, Duration::ZERO);
+    for _ in 0..8 {
+        judge_command(&mut state, now, Duration::ZERO, Verdict::Unavailable);
+    }
+    assert_eq!((state.idle(), state.wanted(now)), (0, 4));
+}
+
+#[test]
+fn pool_state_requests_for_a_removed_film_never_wait_longer_than_three_seconds() {
+    let mut now = Instant::now();
+    let mut state = healthy_state(2, now);
+    judge_command(&mut state, now, Duration::ZERO, Verdict::Unavailable);
     connect_all(&mut state, now);
-    refuse_command(&mut state, now, Duration::ZERO);
-    assert_eq!(state.wanted(now), 0);
-    state.command_received(now);
-    let held = state.hold_for_answer(now);
-    assert!(held);
-    assert_eq!(state.wanted(now), 0);
-    state.command_accepted(now, held);
-    assert_eq!(state.wanted(now), 2);
-    assert_eq!(state.connect_gap(1.0), Duration::from_millis(30));
-    connect_all(&mut state, now);
-    assert_eq!(state.idle(), 8);
-    state.command_received(now);
-    assert!(!state.hold_for_answer(now));
-    assert_eq!(state.wanted(now), 1);
+    for _ in 0..6 {
+        judge_command(&mut state, now, Duration::ZERO, Verdict::Unavailable);
+        assert_eq!(state.wanted(now), 0);
+        assert_eq!(state.next_wake(now), Some(now + Duration::from_secs(3)));
+        now += Duration::from_secs(3);
+        connect_all(&mut state, now);
+        assert_eq!(state.idle(), 2);
+    }
+    assert_eq!(state.take_loss_warning(), None);
+}
+
+#[test]
+fn pool_state_well_formed_commands_end_the_wait_after_malformed_ones() {
+    let now = Instant::now();
+    for (verdict, wanted) in [(Verdict::Accepted, 2), (Verdict::Unavailable, 2)] {
+        let mut state = healthy_state(8, now);
+        judge_command(&mut state, now, Duration::ZERO, Verdict::Malformed);
+        connect_all(&mut state, now);
+        judge_command(&mut state, now, Duration::ZERO, Verdict::Malformed);
+        assert_eq!(state.wanted(now), 0);
+        state.command_received(now);
+        let held = state.hold_for_answer(now);
+        assert!(held);
+        assert_eq!(state.wanted(now), 0);
+        state.command_judged(now, verdict, held, Duration::ZERO, 1.0);
+        assert_eq!(state.wanted(now), wanted);
+        assert_eq!(state.connect_gap(1.0), Duration::from_millis(30));
+        connect_all(&mut state, now);
+        assert_eq!(state.idle(), 8);
+    }
+}
+
+#[test]
+fn pool_state_replaces_used_tunnels_at_once_after_an_accepted_command() {
+    let now = Instant::now();
+    for refused in [Verdict::Unavailable, Verdict::Malformed] {
+        let mut state = healthy_state(8, now);
+        judge_command(&mut state, now, Duration::ZERO, refused);
+        judge_command(&mut state, now, Duration::ZERO, refused);
+        judge_command(&mut state, now, Duration::ZERO, Verdict::Accepted);
+        connect_all(&mut state, now);
+        assert_eq!(state.idle(), 8);
+        state.command_received(now);
+        assert!(!state.hold_for_answer(now));
+        assert_eq!(state.wanted(now), 1);
+    }
 }
 
 #[test]
 fn pool_state_forgets_refused_commands_that_are_old_or_rare() {
     let now = Instant::now();
-    let mut state = healthy_state(4, now);
-    for _ in 0..3 {
-        refuse_command(&mut state, now, OLD);
-        assert_eq!(state.wanted(now), 1);
+    for verdict in [Verdict::Unavailable, Verdict::Malformed] {
+        let mut state = healthy_state(4, now);
+        for _ in 0..3 {
+            judge_command(&mut state, now, OLD, verdict);
+            assert_eq!(state.wanted(now), 1);
+            connect_all(&mut state, now);
+        }
+        judge_command(&mut state, now, YOUNG, verdict);
         connect_all(&mut state, now);
+        let later = now + Duration::from_secs(120);
+        judge_command(&mut state, later, YOUNG, verdict);
+        assert_eq!(state.wanted(later), 1);
     }
-    refuse_command(&mut state, now, YOUNG);
-    connect_all(&mut state, now);
-    let later = now + Duration::from_secs(120);
-    refuse_command(&mut state, later, YOUNG);
-    assert_eq!(state.wanted(later), 1);
 }
 
 fn connections_with_commands_on_every_tunnel(handler: TunnelHandler) -> usize {
@@ -848,10 +908,20 @@ fn connections_with_commands_on_every_tunnel(handler: TunnelHandler) -> usize {
 }
 
 #[test]
-fn hub_that_sends_only_refused_commands_is_not_flooded_with_connects() {
-    let refuse: TunnelHandler = Arc::new(|_, _, _| std::thread::sleep(Duration::from_millis(20)));
+fn hub_that_sends_only_malformed_commands_is_not_flooded_with_connects() {
+    let refuse: TunnelHandler = Arc::new(|_, _, judge| {
+        std::thread::sleep(Duration::from_millis(20));
+        judge(Verdict::Malformed);
+    });
     let connections = connections_with_commands_on_every_tunnel(refuse);
     assert!((2..=24).contains(&connections), "{connections} connects");
+}
+
+#[test]
+fn hub_that_asks_only_for_removed_films_keeps_getting_tunnels() {
+    let refuse: TunnelHandler = Arc::new(|_, _, judge| judge(Verdict::Unavailable));
+    let connections = connections_with_commands_on_every_tunnel(refuse);
+    assert!(connections >= 60, "{connections} connects");
 }
 
 #[test]
@@ -865,11 +935,12 @@ fn hub_used_tunnels_are_replaced_at_once_after_a_refused_command() {
     let refused = AtomicBool::new(false);
     let handler: TunnelHandler = {
         let gate = Arc::clone(&gate);
-        Arc::new(move |_, _, accepted| {
+        Arc::new(move |_, _, judge| {
             if !refused.swap(true, Ordering::AcqRel) {
+                judge(Verdict::Malformed);
                 return;
             }
-            accepted();
+            judge(Verdict::Accepted);
             let mut state = lock(&gate.state);
             while !state.release {
                 state = gate.changed.wait(state).unwrap();
@@ -943,8 +1014,8 @@ fn start_busy_pool(hub: &MockHub, mut config: Config) -> (RunningPool, Arc<Comma
     let gate = Arc::new(CommandGate::new());
     let handler: TunnelHandler = {
         let gate = Arc::clone(&gate);
-        Arc::new(move |_, _, accepted| {
-            accepted();
+        Arc::new(move |_, _, judge| {
+            judge(Verdict::Accepted);
             let mut state = lock(&gate.state);
             while !state.release {
                 state = gate.changed.wait(state).unwrap();
@@ -1111,8 +1182,8 @@ fn hub_wait_stopped_waits_for_supervisor_and_workers() {
     let gate = Arc::new(CommandGate::new());
     let handler: TunnelHandler = {
         let gate = Arc::clone(&gate);
-        Arc::new(move |_, _, accepted| {
-            accepted();
+        Arc::new(move |_, _, judge| {
+            judge(Verdict::Accepted);
             let mut state = lock(&gate.state);
             state.active += 1;
             state.maximum = state.maximum.max(state.active);
@@ -1253,8 +1324,8 @@ fn commands_on_every_tunnel_respect_worker_cap() {
     let gate = Arc::new(CommandGate::new());
     let handler: TunnelHandler = {
         let gate = Arc::clone(&gate);
-        Arc::new(move |_, _, accepted| {
-            accepted();
+        Arc::new(move |_, _, judge| {
+            judge(Verdict::Accepted);
             let mut state = lock(&gate.state);
             state.active += 1;
             state.maximum = state.maximum.max(state.active);
