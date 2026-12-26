@@ -618,11 +618,17 @@ fn active_hours_block_tunnels_and_heartbeats_but_healthcheck_stays_zero() {
     let cert = make_cert();
     let hub = AgentHub::start(&cert);
     let dirs = AgentDirs::new();
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let hour = seconds / 3_600 % 24;
+    let closed = format!("{:02}:00-{:02}:00", (hour + 11) % 24, (hour + 12) % 24);
     let mut child = spawn_agent(
         &dirs,
         &hub,
         &cert,
-        &[("ACTIVE_HOURS", "00:00-00:00"), ("TZ", "UTC")],
+        &[("ACTIVE_HOURS", closed.as_str()), ("TZ", "UTC")],
     );
     assert!(
         wait_until(

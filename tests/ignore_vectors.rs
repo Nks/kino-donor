@@ -512,3 +512,15 @@ fn a_root_file_over_a_limit_hides_the_root() {
     std::fs::write(temporary.path().join(".kinoignore"), one_letter_lines()).unwrap();
     assert!(walked(temporary.path()).is_empty());
 }
+
+#[test]
+fn slow_patterns_are_matched_quickly() {
+    let pattern = "*a".repeat(511) + "*b\n";
+    let text = pattern.repeat(IGNORE_FILE_BYTES / pattern.len());
+    let ignore = parse_kinoignore(text.as_bytes(), &[]);
+    let name = "a".repeat(255);
+    let started = Instant::now();
+    assert!(!is_excluded(&[&name, &name], &ignore.rules, false, None));
+    println!("matching took {:?}", started.elapsed());
+    assert!(started.elapsed() < Duration::from_secs(1));
+}
