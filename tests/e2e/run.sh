@@ -326,6 +326,30 @@ check_stats() {
     done
 }
 
+check_stats_connection() {
+    check_stats 'rust stats serving' serving
+    if ! docker_cmd stop -t 5 "$HUB" >/dev/null 2>&1; then
+        printf 'FAIL rust stats not connected: hub did not stop\n'
+        RESULT=1
+        return 0
+    fi
+    check_stats 'rust stats not connected' not_connected
+    if ! restart_hub; then
+        printf 'FAIL rust stats serving again: hub did not restart\n'
+        RESULT=1
+        return 0
+    fi
+    check_stats 'rust stats serving again' serving
+}
+
+check_log_events() {
+    if ! docker_cmd logs "$AGENT" 2>&1 | docker_cmd exec -i "$RUNNER" python3 /scenario.py log \
+        --manifest /fixtures/manifest.json; then
+        RESULT=1
+    fi
+    return 0
+}
+
 create_agent() {
     daily=$1
     rate=${2:-1000}
@@ -762,6 +786,7 @@ else
 
     if [ "$MODE" = rust ]; then
         check_stats 'rust stats running' running
+        check_stats_connection
         if docker_cmd exec "$AGENT" /kino-donor pause >/dev/null 2>&1; then
             scenario pause --hub https://hub:8443 --ca /certs/ca.crt --manifest /fixtures/manifest.json
         else
@@ -780,6 +805,7 @@ else
             RESULT=1
         fi
 
+        check_log_events
         stop_agent || die 'could not stop agent for restart check'
         make_delay_files || die 'could not add first-scan delay files'
         if ! restart_hub; then
