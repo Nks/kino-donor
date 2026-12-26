@@ -9,6 +9,7 @@ use crate::config::{Config, LogFormat};
 struct LoggerState {
     level: LevelFilter,
     format: LogFormat,
+    access_log: bool,
 }
 
 pub struct Logger {
@@ -23,6 +24,7 @@ impl Logger {
             state: Mutex::new(LoggerState {
                 level: config.log_level,
                 format: config.log_format,
+                access_log: config.access_log,
             }),
         }
     }
@@ -31,21 +33,26 @@ impl Logger {
         let mut state = lock_state(&self.state);
         state.level = config.log_level;
         state.format = config.log_format;
+        state.access_log = config.access_log;
     }
 }
 
 impl Log for Logger {
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
         let state = lock_state(&self.state);
-        allows(metadata.level(), metadata.target(), &state)
+        allows(metadata.level(), metadata.target(), &state) || access_allowed(metadata, &state)
     }
 
     fn log(&self, record: &Record<'_>) {
         let state = lock_state(&self.state);
-        if !allows(record.level(), record.target(), &state) {
+        let listed = allows(record.level(), record.target(), &state);
+        if !listed && !access_allowed(record.metadata(), &state) {
             return;
         }
         let message = record.args().to_string();
+        if !listed && !message.starts_with("access ") {
+            return;
+        }
         let timestamp = timestamp_now();
         let line = format_record(
             &message,
@@ -72,6 +79,10 @@ fn allows(level: Level, target: &str, state: &LoggerState) -> bool {
     own_target(target) || level <= Level::Warn
 }
 
+fn access_allowed(metadata: &Metadata<'_>, state: &LoggerState) -> bool {
+    state.access_log && metadata.level() == Level::Info && metadata.target() == "kino_donor::serve"
+}
+
 fn own_target(target: &str) -> bool {
     target == "kino_donor"
         || target.starts_with("kino_donor::")
@@ -83,7 +94,11 @@ pub fn init(config: &Config) {
     let logger = LOGGER.get_or_init(|| Logger::new(config));
     logger.update(config);
     let _ = log::set_logger(logger);
-    log::set_max_level(config.log_level);
+    log::set_max_level(if config.access_log {
+        config.log_level.max(LevelFilter::Info)
+    } else {
+        config.log_level
+    });
 }
 
 fn lock_state(state: &Mutex<LoggerState>) -> MutexGuard<'_, LoggerState> {
@@ -111,7 +126,7 @@ fn format_record(
     }
 }
 
-fn escape_text(value: &str) -> String {
+pub fn escape_text(value: &str) -> String {
     let mut output = String::with_capacity(value.len());
     for ch in value.chars() {
         match ch {
@@ -202,9 +217,9 @@ mod tests {
         clippy::unimplemented
     )]
 
-    use super::{LoggerState, allows, format_record, timestamp_from_unix};
+    use super::{LoggerState, access_allowed, allows, format_record, timestamp_from_unix};
     use crate::config::LogFormat;
-    use log::{Level, LevelFilter};
+    use log::{Level, LevelFilter, Metadata};
     use std::time::{Duration, UNIX_EPOCH};
 
     #[test]
@@ -249,6 +264,7 @@ mod tests {
         let state = LoggerState {
             level: LevelFilter::Trace,
             format: LogFormat::Text,
+            access_log: false,
         };
         assert!(allows(Level::Trace, "kino_donor::hub", &state));
         assert!(!allows(Level::Debug, "ureq", &state));
@@ -258,8 +274,36 @@ mod tests {
         let state = LoggerState {
             level: LevelFilter::Error,
             format: LogFormat::Text,
+            access_log: false,
         };
         assert!(!allows(Level::Warn, "ureq", &state));
+    }
+
+    #[test]
+    fn access_lines_pass_every_level_unless_switched_off() {
+        let mut state = LoggerState {
+            level: LevelFilter::Off,
+            format: LogFormat::Text,
+            access_log: true,
+        };
+        let record = |level, target| Metadata::builder().level(level).target(target).build();
+        assert!(access_allowed(
+            &record(Level::Info, "kino_donor::serve"),
+            &state
+        ));
+        assert!(!access_allowed(
+            &record(Level::Warn, "kino_donor::serve"),
+            &state
+        ));
+        assert!(!access_allowed(
+            &record(Level::Info, "kino_donor::hub"),
+            &state
+        ));
+        state.access_log = false;
+        assert!(!access_allowed(
+            &record(Level::Info, "kino_donor::serve"),
+            &state
+        ));
     }
 
     #[test]

@@ -7,6 +7,7 @@ use crate::catalog::state::Publish;
 use crate::health::Status;
 use crate::hub::http::{Heartbeat, HeartbeatReply, HubError};
 use crate::shutdown::Stop;
+use crate::usage::PauseReason;
 
 const DEFAULT_RTT_MS: f64 = 20.0;
 const FAILURE_SPREAD: f64 = 0.2;
@@ -44,7 +45,7 @@ pub type SendHandler =
     dyn Fn(&Heartbeat, Option<&Publish>) -> Result<HeartbeatReply, HubError> + Send + Sync;
 pub type RttHandler = dyn Fn() -> Result<f64, HubError> + Send + Sync;
 pub type PublishHandler = dyn Fn() -> Option<Publish> + Send + Sync;
-pub type BlockedHandler = dyn Fn() -> Option<String> + Send + Sync;
+pub type BlockedHandler = dyn Fn() -> Option<PauseReason> + Send + Sync;
 pub type TickHandler = dyn Fn() + Send + Sync;
 pub type StreamsHandler = dyn Fn() -> usize + Send + Sync;
 pub type CountsHandler = dyn Fn() -> (usize, usize) + Send + Sync;
@@ -188,7 +189,7 @@ impl CatalogSend {
 }
 
 struct HousekeepingState {
-    blocked: Option<String>,
+    blocked: Option<PauseReason>,
     active_since: u64,
     started_at: u64,
     next_usage_tick: Instant,
@@ -214,7 +215,7 @@ impl HousekeepingState {
             active_since: self.active_since,
             last_heartbeat_ok: ctx.shared.last_heartbeat_ok(),
             interval_sec: ctx.settings.heartbeat_interval.as_secs(),
-            blocked: self.blocked.clone(),
+            blocked: self.blocked,
             active_streams: count_u64((ctx.active_streams)()),
             observed_mbps: observed_mbps(ctx).unwrap_or(0.0),
             movies: count_u64(movies),
