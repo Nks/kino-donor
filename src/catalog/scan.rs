@@ -76,6 +76,8 @@ pub struct ScanSummary {
     pub probe_failures: usize,
     pub scan_errors: usize,
     pub dirs: usize,
+    pub excluded_dirs: usize,
+    pub ids_matched: usize,
     pub roots_failed: Vec<Kind>,
     pub published: bool,
     pub completed: bool,
@@ -275,6 +277,10 @@ fn is_unchanged(old: Option<&Record>, new: &Record) -> bool {
         && old.ids == new.ids
 }
 
+fn log_early_rescan() {
+    info!("Detected directory mtime change; scheduling early catalog rescan");
+}
+
 fn action_rank(action: ScanAction) -> u8 {
     match action {
         ScanAction::RetryFailed => 0,
@@ -358,6 +364,18 @@ impl Scanner {
         let started = Instant::now();
         let summary = self.run_pass(|pass| self.scan_library(pass));
         if summary.completed {
+            if summary.excluded_dirs > 0 {
+                info!(
+                    "Skipped {} excluded/hidden subfolder(s) locally",
+                    summary.excluded_dirs
+                );
+            }
+            if summary.ids_matched > 0 {
+                info!(
+                    "Matched canonical IMDb/TMDB/TVDB IDs for {}/{} files from local NFO/Jellyfin/Plex",
+                    summary.ids_matched, summary.items
+                );
+            }
             info!(
                 "Catalog scan finished: {} media files in {:.1}s",
                 summary.items,
@@ -397,6 +415,7 @@ impl Scanner {
                 walked = walk(root, &env_rules);
                 pass.summary.scan_errors += walked.counts.scan_errors;
                 pass.summary.dirs += walked.dirs.len();
+                pass.summary.excluded_dirs += walked.counts.excluded_dirs;
                 for dir in walked.dirs {
                     dirs.insert(encode_dir_key(kind, &dir.rel), dir.mtime_ns);
                 }
@@ -469,6 +488,9 @@ impl Scanner {
                         Checked::Record(record) => record,
                     },
                 };
+                if record.ids != ProviderIds::default() {
+                    pass.summary.ids_matched += 1;
+                }
                 match entry.filter(|_| is_unchanged(old.as_ref(), &record)) {
                     Some(entry) => plan.keep(entry.offset),
                     None => plan.put(&record),
@@ -751,6 +773,7 @@ impl Scanner {
                     let finished = Instant::now();
                     schedule.mtime_check = finished + self.ctx.config.mtime_check_interval;
                     if changed {
+                        log_early_rescan();
                         schedule.full_pass = finished;
                     }
                 }
@@ -768,6 +791,7 @@ impl Scanner {
     fn after_full(&self, schedule: &mut Schedule, summary: &ScanSummary, finished: Instant) {
         schedule.full_pass = finished
             + if summary.changed_meanwhile {
+                log_early_rescan();
                 Duration::ZERO
             } else if summary.roots_failed.is_empty() {
                 self.ctx.config.rescan_interval

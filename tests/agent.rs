@@ -1114,6 +1114,29 @@ fn restart_walks_the_library_once() {
 }
 
 #[test]
+fn log_shows_the_scan_and_the_published_list_without_names() {
+    let cert = make_cert();
+    let dirs = AgentDirs::new();
+    std::fs::create_dir(dirs.movies.join("Extras")).unwrap();
+    let hub = AgentHub::start(&cert);
+    let mut agent = spawn_agent(&dirs, &hub, &cert, &[("LOG_LEVEL", "info")]);
+    let seen = wait_until(|| hub.catalog_seen(), Duration::from_secs(25));
+    thread::sleep(Duration::from_millis(500));
+    let (status, stdout, stderr) = stop_agent(&mut agent);
+    assert!(status.success(), "agent exit status was {status}");
+    assert!(seen, "the catalog was not published");
+    let log = format!("{stdout}{stderr}");
+    for line in [
+        "Skipped 1 excluded/hidden subfolder(s) locally",
+        "Catalog scan finished: 1 media files in ",
+        "Published catalog (1 files, RTT ",
+    ] {
+        assert_eq!(log.matches(line).count(), 1, "{line}: {log}");
+    }
+    assert!(!log.contains("Extras") && !log.contains("movie.mkv"));
+}
+
+#[test]
 fn failing_hub_gets_one_early_heartbeat_per_scan() {
     let cert = make_cert();
     let dirs = AgentDirs::new();
