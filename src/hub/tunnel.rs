@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use rustls::client::ClientConnection;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName};
-use rustls::{ClientConfig, StreamOwned};
+use rustls::{ClientConfig, RootCertStore, StreamOwned};
 use socket2::{Domain, Protocol, Socket, TcpKeepalive, Type};
 
 use crate::config::{Config, HubUrl};
@@ -35,10 +35,10 @@ impl TlsSetup {
     #[allow(deprecated)]
     pub fn new(cfg: &Config) -> Result<Self, io::Error> {
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let mut root_store = rustls::RootCertStore::empty();
         let mut ca_certificates = None;
-        match cfg.hub_ca_file.as_ref() {
+        let root_store = match cfg.hub_ca_file.as_ref() {
             Some(path) => {
+                let mut root_store = RootCertStore::empty();
                 let certs = load_ca_certificates(path)?;
                 if certs.is_empty() {
                     return Err(io::Error::new(
@@ -52,11 +52,10 @@ impl TlsSetup {
                         .map_err(|error| io::Error::other(error.to_string()))?;
                 }
                 ca_certificates = Some(certs.iter().map(|cert| cert.as_ref().to_vec()).collect());
+                root_store
             }
-            None => {
-                root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            }
-        }
+            None => public_roots(),
+        };
         let mut config =
             ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
                 .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
@@ -77,6 +76,10 @@ impl TlsSetup {
     pub fn ca_certificates(&self) -> Option<&[Vec<u8>]> {
         self.ca_certificates.as_deref()
     }
+}
+
+pub fn public_roots() -> RootCertStore {
+    webpki_roots::TLS_SERVER_ROOTS.iter().cloned().collect()
 }
 
 pub fn load_ca_certificates(
