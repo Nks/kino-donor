@@ -24,7 +24,7 @@ media-dbs = ["dep:rusqlite"]
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "1.0.12"
 httparse = "1.10.1"
-ureq = { version = "3.6.0", default-features = false, features = ["rustls-no-provider"] }
+ureq = { version = "3.6.0", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 cap-std = "4.0.3"
 rustix = { version = "1.1.7", features = ["fs", "process", "param", "thread", "event", "net"] }
 socket2 = { version = "0.6.7", features = ["all"] }

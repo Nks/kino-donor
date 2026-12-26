@@ -75,6 +75,7 @@ enum Limit {
     Rules,
     PatternLength,
     Memory,
+    Encoding,
 }
 
 impl fmt::Display for Limit {
@@ -90,6 +91,7 @@ impl fmt::Display for Limit {
                 "all loaded rules need more than {} MiB",
                 MAX_LOADED_BYTES / (1024 * 1024)
             ),
+            Self::Encoding => write!(formatter, "it is not UTF-8 text"),
         }
     }
 }
@@ -98,6 +100,7 @@ impl fmt::Display for Limit {
 pub struct KinoIgnore {
     /// The caller applies the rule that an empty root `.kinoignore` does not hide the root.
     pub skip_all: bool,
+    pub unusable: bool,
     pub rules: Vec<Rule>,
 }
 
@@ -105,6 +108,7 @@ impl KinoIgnore {
     pub fn unreadable() -> Self {
         Self {
             skip_all: true,
+            unusable: true,
             rules: Vec::new(),
         }
     }
@@ -112,6 +116,7 @@ impl KinoIgnore {
     fn hidden(scope: &[String]) -> Self {
         Self {
             skip_all: true,
+            unusable: true,
             rules: vec![Rule {
                 scope: new_scope(scope, Source::File, &LOADED_BYTES),
                 pattern: Arc::from("*"),
@@ -166,10 +171,10 @@ fn decode_utf8_ignore(bytes: &[u8]) -> String {
             }
             Err(error) => {
                 let valid_up_to = error.valid_up_to();
-                if let Some(valid_bytes) = remaining.get(..valid_up_to) {
-                    if let Ok(valid) = std::str::from_utf8(valid_bytes) {
-                        output.push_str(valid);
-                    }
+                if let Some(valid_bytes) = remaining.get(..valid_up_to)
+                    && let Ok(valid) = std::str::from_utf8(valid_bytes)
+                {
+                    output.push_str(valid);
                 }
                 let skip = match error.error_len() {
                     Some(length) => length,
@@ -259,10 +264,14 @@ fn parse_within_limits(
     scope: &[String],
     total: &'static AtomicUsize,
 ) -> Result<KinoIgnore, Limit> {
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    if bytes.contains(&0) || bytes.starts_with(b"\xFF\xFE") || bytes.starts_with(b"\xFE\xFF") {
+        return Err(Limit::Encoding);
+    }
     if bytes.is_empty() {
         return Ok(KinoIgnore {
             skip_all: true,
-            rules: Vec::new(),
+            ..KinoIgnore::default()
         });
     }
     let text = decode_utf8_ignore(bytes);

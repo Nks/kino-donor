@@ -246,21 +246,17 @@ impl Config {
             Some(path) => path,
             None => match probe_cache.as_ref().and_then(|path| path.parent()) {
                 Some(parent) if parent.as_os_str().is_empty() => PathBuf::from("."),
+                Some(parent) if is_file_system_root(parent) => {
+                    return Err(config_error(
+                        "PROBE_CACHE",
+                        "must not lie directly in the root folder / unless STATE_DIR is set",
+                    ));
+                }
                 Some(parent) => parent.to_path_buf(),
                 None => PathBuf::from("/state"),
             },
         };
-        let tmpdir = parser.path_or("TMPDIR", "/tmp")?;
-        for (name, path) in [
-            ("MOVIES_DIR", &movies_dir),
-            ("TV_DIR", &tv_dir),
-            ("STATE_DIR", &state_dir),
-            ("TMPDIR", &tmpdir),
-        ] {
-            if is_file_system_root(path) {
-                return Err(config_error(name, "must not be the root folder /"));
-            }
-        }
+        let tmpdir = parser.tmpdir()?;
         let log_format = parser.log_format()?;
         let ffmpeg_path = parser.path_or("FFMPEG_PATH", "/usr/local/bin/ffmpeg")?;
         if !ffmpeg_path.is_absolute() {
@@ -276,6 +272,22 @@ impl Config {
         let scan_yield_to_streams = parser.bool("SCAN_YIELD_TO_STREAMS", true)?;
         let root_missing_grace = parser.duration("ROOT_MISSING_GRACE_SEC", 21_600.0, 0.0)?;
         let hub_ca_file = parser.optional_path("HUB_CA_FILE")?;
+        for (name, path) in [
+            ("MOVIES_DIR", Some(&movies_dir)),
+            ("TV_DIR", Some(&tv_dir)),
+            ("PLEX_DB", plex_db.as_ref()),
+            ("JELLYFIN_DB", jellyfin_db.as_ref()),
+            ("PROBE_CACHE", probe_cache.as_ref()),
+            ("STATE_DIR", Some(&state_dir)),
+            ("TMPDIR", Some(&tmpdir)),
+            ("FFMPEG_PATH", Some(&ffmpeg_path)),
+            ("FFPROBE_PATH", Some(&ffprobe_path)),
+            ("HUB_CA_FILE", hub_ca_file.as_ref()),
+        ] {
+            if path.is_some_and(|path| is_file_system_root(path)) {
+                return Err(config_error(name, "must not be the root folder /"));
+            }
+        }
         let landlock = parser.landlock_mode()?;
         let allow_root = parser.bool("ALLOW_ROOT", false)?;
         let child_memory_limit_mb = parser.u64("CHILD_MEMORY_LIMIT_MB", 512, 64, None)?;
@@ -522,6 +534,10 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn tmpdir(&self) -> Result<PathBuf, ConfigError> {
+        self.path_or("TMPDIR", "/tmp")
+    }
+
     fn bool(&self, name: &str, default: bool) -> Result<bool, ConfigError> {
         let raw = self.string(name)?;
         let Some(raw) = raw else {
@@ -734,6 +750,10 @@ impl<'a> Parser<'a> {
         }
         Ok(DEFAULT_MBPS)
     }
+}
+
+pub(crate) fn tmpdir_from_env() -> Result<PathBuf, ConfigError> {
+    Parser::new(&|name| std::env::var_os(name)).tmpdir()
 }
 
 pub(crate) fn is_file_system_root(path: &Path) -> bool {

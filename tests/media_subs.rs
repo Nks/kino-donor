@@ -11,12 +11,12 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, Once};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use kino_donor::config::{Config, LandlockMode};
 use kino_donor::fsroot::MediaRoot;
-use kino_donor::media::sandbox::set_test_sandbox_exe;
+use kino_donor::media::sandbox::{media_slot, set_test_sandbox_exe};
 use kino_donor::media::subs::{
     FailureMemory, MAX_SUB_TRACK_BYTES, SubsCtx, SubsError, SubsReply, cap_stderr, extract,
     guess_lang, subtitle_timeout, sweep_leftovers,
@@ -93,6 +93,7 @@ fn test_config(tmpdir: &Path) -> Config {
         "PROBE_TIMEOUT_SEC" => Some(OsString::from("10")),
         "SUB_MIN_READ_MBYTES_PER_SEC" => Some(OsString::from("30")),
         "SUB_TIMEOUT_MAX_SEC" => Some(OsString::from("300")),
+        "TRANSFER_SEMAPHORE_TIMEOUT_SEC" => Some(OsString::from("60")),
         "SCAN_YIELD_TO_STREAMS" => Some(OsString::from("false")),
         "ROOT_MISSING_GRACE_SEC" => Some(OsString::from("60")),
         _ => None,
@@ -971,6 +972,83 @@ fn a_second_extraction_waits_until_the_temp_folder_is_gone() {
     assert_temp_empty(scratch.path());
 }
 
+#[test]
+fn a_request_that_waits_too_long_for_the_slot_is_busy_and_not_cached() {
+    let library = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    make_mp4(&library.path().join("movie.mp4"));
+    write_srt(&library.path().join("movie.en.srt"));
+    let root = MediaRoot::open(Kind::Movies, library.path()).unwrap();
+    let mut config = test_config(scratch.path());
+    config.transfer_semaphore_timeout = Duration::from_millis(300);
+    let patient = test_config(scratch.path());
+    let stop = Stop::new();
+    let failures = FailureMemory::new();
+    let is_excluded = |_: &str, _: bool| false;
+    let ctx = |config| SubsCtx {
+        config,
+        stop: &stop,
+        failures: &failures,
+        is_excluded: &is_excluded,
+    };
+    let held = media_slot(&stop, None).unwrap();
+    let started = Instant::now();
+    let reply = extract(&ctx(&config), &root, "movie.mp4", MAX_SUB_TRACK_BYTES).unwrap();
+    assert!(started.elapsed() >= config.transfer_semaphore_timeout);
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!((reply.ok, reply.error), (false, Some("busy")));
+    assert!(reply.tracks.is_empty());
+    drop(held);
+    let reply = extract(&ctx(&patient), &root, "movie.mp4", MAX_SUB_TRACK_BYTES).unwrap();
+    assert!(reply.ok, "{:?}", reply.error);
+}
+
+#[test]
+fn a_film_that_timed_out_rests_for_ten_times_its_cost_unless_it_changed() {
+    let library = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let film = library.path().join("movie.mp4");
+    make_mp4(&film);
+    let slow_ffmpeg = scratch.path().join("slow-ffmpeg");
+    std::fs::write(&slow_ffmpeg, b"#!/bin/sh\nexec sleep 20\n").unwrap();
+    std::fs::set_permissions(
+        &slow_ffmpeg,
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
+    let root = MediaRoot::open(Kind::Movies, library.path()).unwrap();
+    let mut config = test_config(scratch.path());
+    config.ffmpeg_path = slow_ffmpeg;
+    config.landlock = LandlockMode::Off;
+    config.sub_timeout_max = Duration::from_secs(1);
+    config.sub_fail_retry = Duration::ZERO;
+    let stop = Stop::new();
+    let failures = FailureMemory::new();
+    let is_excluded = |_: &str, _: bool| false;
+    let ctx = SubsCtx {
+        config: &config,
+        stop: &stop,
+        failures: &failures,
+        is_excluded: &is_excluded,
+    };
+    let error = || {
+        extract(&ctx, &root, "movie.mp4", MAX_SUB_TRACK_BYTES)
+            .unwrap()
+            .error
+    };
+    assert_eq!(error(), Some("ffmpeg_timeout"));
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(error(), Some("cached_ffmpeg_timeout"));
+    let changed = std::time::SystemTime::now() + Duration::from_secs(60);
+    std::fs::File::options()
+        .write(true)
+        .open(&film)
+        .unwrap()
+        .set_modified(changed)
+        .unwrap();
+    assert_eq!(error(), Some("ffmpeg_timeout"));
+}
+
 fn swap_for_link(folder: &Path, name: &str, target: &str) {
     std::fs::remove_file(folder.join(name)).unwrap();
     std::os::unix::fs::symlink(target, folder.join(name)).unwrap();
@@ -1063,7 +1141,6 @@ fn a_film_swapped_between_the_two_tools_is_refused() {
                 };
                 extract(&ctx, &root, "movie.mp4", MAX_SUB_TRACK_BYTES).unwrap()
             });
-            let deadline = std::time::Instant::now() + Duration::from_secs(8);
             let mut opened = loop {
                 let opened = std::os::unix::fs::OpenOptionsExt::custom_flags(
                     std::fs::OpenOptions::new().write(true),
@@ -1073,10 +1150,7 @@ fn a_film_swapped_between_the_two_tools_is_refused() {
                 if let Ok(opened) = opened {
                     break opened;
                 }
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "ffprobe did not start"
-                );
+                assert!(!extraction.is_finished(), "ffprobe did not start");
                 std::thread::sleep(Duration::from_millis(5));
             };
             if swap {

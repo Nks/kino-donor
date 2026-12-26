@@ -13,7 +13,7 @@ use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -358,14 +358,19 @@ fn drain_counted(stream: &mut impl Read, shared: &AgentShared) {
         match stream.read(&mut buffer) {
             Ok(0) | Err(_) => break,
             Ok(count) => {
-                shared.transfer_bytes.fetch_add(count as u64, Ordering::AcqRel);
+                shared
+                    .transfer_bytes
+                    .fetch_add(count as u64, Ordering::AcqRel);
             }
         }
     }
 }
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-    !needle.is_empty() && haystack.windows(needle.len()).any(|window| window == needle)
+    !needle.is_empty()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -564,7 +569,10 @@ fn real_agent_serves_catalog_ranges_and_stops_cleanly() {
     let mut child = ChildGuard::new(command.spawn().unwrap());
 
     assert!(
-        wait_until(|| scratch.join("status.json").exists(), Duration::from_secs(10)),
+        wait_until(
+            || scratch.join("status.json").exists(),
+            Duration::from_secs(10)
+        ),
         "health status was not written"
     );
     let health = Command::new(binary)
@@ -599,8 +607,14 @@ fn real_agent_serves_catalog_ranges_and_stops_cleanly() {
     let response = hub.range_response().unwrap();
     let newline = response.iter().position(|byte| *byte == b'\n').unwrap();
     let header: serde_json::Value = serde_json::from_slice(&response[..newline]).unwrap();
-    assert_eq!(header.get("ok").and_then(serde_json::Value::as_bool), Some(true));
-    assert_eq!(header.get("length").and_then(serde_json::Value::as_u64), Some(4));
+    assert_eq!(
+        header.get("ok").and_then(serde_json::Value::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        header.get("length").and_then(serde_json::Value::as_u64),
+        Some(4)
+    );
     assert_eq!(
         header.get("total").and_then(serde_json::Value::as_u64),
         Some(FILE_SIZE as u64)
@@ -816,7 +830,7 @@ fn scan_command_lists_exactly_what_the_hub_receives() {
         ("movies", "smaller than 1 MiB", "small.mkv"),
         ("movies", "not a video file", "Film/poster.jpg"),
         ("movies", "cannot be opened", "locked.mkv"),
-        ("movies", "cannot be opened", "back\\slash.mkv"),
+        ("movies", "name contains a backslash", "back\\slash.mkv"),
         ("movies", "link to an excluded file", "link-private.mkv"),
         ("movies", "link to an excluded file", "link-secret.mkv"),
         ("movies", "link to a folder", "link-folder"),
@@ -852,7 +866,10 @@ fn unwritable_state_with_a_limit_exits_with_the_reason() {
         stderr.contains(dirs.state.to_string_lossy().as_ref()),
         "startup error did not name the state directory: {stderr}"
     );
-    assert!(stderr.contains("usage"), "startup error lacked the cause: {stderr}");
+    assert!(
+        stderr.contains("usage"),
+        "startup error lacked the cause: {stderr}"
+    );
 }
 
 #[test]
@@ -879,7 +896,10 @@ fn access_log_is_independent_and_controls_path_output() {
         .lines()
         .filter(|line| line.contains("access ") && line.contains("path="))
         .collect::<Vec<_>>();
-    assert!(!access.is_empty(), "access log was empty: {stdout} {stderr}");
+    assert!(
+        !access.is_empty(),
+        "access log was empty: {stdout} {stderr}"
+    );
     assert!(
         access.iter().any(|line| {
             line.contains("movie.mkv") && line.contains("bytes=") && line.contains("result=ok")
@@ -902,16 +922,21 @@ fn access_log_is_independent_and_controls_path_output() {
     );
     assert!(
         wait_until(
-            || quiet_hub.range_response().is_some()
-                && quiet_hub.error_responses().len() >= 2,
+            || quiet_hub.range_response().is_some() && quiet_hub.error_responses().len() >= 2,
             Duration::from_secs(20)
         ),
         "quiet range responses did not arrive"
     );
     let (status, stdout, stderr) = stop_agent(&mut quiet_child);
     assert!(status.success(), "quiet agent exit status was {status}");
-    assert!(!stdout.contains("path="), "path logged without access log: {stdout}");
-    assert!(!stderr.contains("path="), "path logged without access log: {stderr}");
+    assert!(
+        !stdout.contains("path="),
+        "path logged without access log: {stdout}"
+    );
+    assert!(
+        !stderr.contains("path="),
+        "path logged without access log: {stderr}"
+    );
 }
 
 #[test]
@@ -945,15 +970,17 @@ fn paused_file_closes_tunnels_and_removal_resumes() {
     let paused_heartbeats = hub.heartbeat_count();
     assert!(
         !wait_until(
-            || hub.tunnel_count() > paused_tunnels
-                || hub.heartbeat_count() > paused_heartbeats,
+            || hub.tunnel_count() > paused_tunnels || hub.heartbeat_count() > paused_heartbeats,
             Duration::from_secs(11)
         ),
         "paused agent contacted the hub"
     );
     std::fs::remove_file(dirs.state.join("paused")).unwrap();
     assert!(
-        wait_until(|| hub.tunnel_count() > paused_tunnels, Duration::from_secs(10)),
+        wait_until(
+            || hub.tunnel_count() > paused_tunnels,
+            Duration::from_secs(10)
+        ),
         "tunnel did not resume"
     );
     assert!(
@@ -1052,12 +1079,12 @@ fn saved_index_serves_while_the_first_rescan_is_blocked() {
         ],
     );
     assert!(probe.wait_started(1), "rescan did not invoke the probe");
-    let served = wait_until(|| second_hub.range_response().is_some(), Duration::from_secs(10));
-    assert!(served, "saved index was not served during the rescan");
-    assert!(
-        probe.is_blocked(1),
-        "rescan ended before the range arrived"
+    let served = wait_until(
+        || second_hub.range_response().is_some(),
+        Duration::from_secs(10),
     );
+    assert!(served, "saved index was not served during the rescan");
+    assert!(probe.is_blocked(1), "rescan ended before the range arrived");
     probe.release(1);
     let (status, _, _) = stop_agent(&mut second);
     assert!(status.success(), "restarted agent exit status was {status}");
@@ -1513,19 +1540,54 @@ fn configuration_errors_name_the_variable_and_the_reason() {
 }
 
 #[cfg(feature = "media-dbs")]
-#[test]
-fn every_scan_reads_the_media_server_ids_again() {
-    let cert = make_cert();
-    let dirs = AgentDirs::new();
-    save_first_catalog(&dirs, &cert);
-    let database = dirs.state.parent().unwrap().join("jellyfin.db");
-    let connection = rusqlite::Connection::open(&database).unwrap();
+fn jellyfin_database(path: &Path, dirs: &AgentDirs) -> rusqlite::Connection {
+    let connection = rusqlite::Connection::open(path).unwrap();
     connection
         .execute_batch(&format!(
             "CREATE TABLE BaseItemProviders (ItemId TEXT, ProviderId TEXT, ProviderValue TEXT); CREATE TABLE BaseItems (Id TEXT, Type TEXT, Path TEXT, SeriesId TEXT, Size INTEGER, IsVirtualItem INTEGER); INSERT INTO BaseItemProviders VALUES ('movie-id', 'imdb', 'tt1111111'); INSERT INTO BaseItems VALUES ('movie-id', 'MediaBrowser.Controller.Entities.Movies.Movie', '{}', NULL, {FILE_SIZE}, 0);",
             dirs.movies.join("movie.mkv").display()
         ))
         .unwrap();
+    connection
+}
+
+#[cfg(feature = "media-dbs")]
+#[test]
+fn database_in_the_root_folder_is_read_under_landlock() {
+    let cert = make_cert();
+    let dirs = AgentDirs::new();
+    let built = dirs.state.parent().unwrap().join("jellyfin.db");
+    drop(jellyfin_database(&built, &dirs));
+    let database = "/kino-root.db";
+    std::fs::copy(&built, database).expect("scripts/check.Dockerfile creates /kino-root.db");
+    let hub = AgentHub::start(&cert);
+    let mut agent = spawn_agent(
+        &dirs,
+        &hub,
+        &cert,
+        &[("JELLYFIN_DB", database), ("LANDLOCK", "require")],
+    );
+    let read = wait_until(
+        || {
+            hub.heartbeats()
+                .iter()
+                .any(|(_, body)| item_paths(body).is_some_and(|items| items.contains("tt1111111")))
+        },
+        Duration::from_secs(25),
+    );
+    let (status, stdout, stderr) = stop_agent(&mut agent);
+    assert!(status.success(), "agent exit status was {status}: {stderr}");
+    assert!(read, "the database in / was not read: {stdout} {stderr}");
+}
+
+#[cfg(feature = "media-dbs")]
+#[test]
+fn every_scan_reads_the_media_server_ids_again() {
+    let cert = make_cert();
+    let dirs = AgentDirs::new();
+    save_first_catalog(&dirs, &cert);
+    let database = dirs.state.parent().unwrap().join("jellyfin.db");
+    let connection = jellyfin_database(&database, &dirs);
 
     std::fs::write(dirs.movies.join("slow.mkv"), vec![b'y'; FILE_SIZE]).unwrap();
     let probe = GatedProbe::new(&dirs);

@@ -20,9 +20,11 @@ use kino_donor::hub::http::{Heartbeat, HubClient, HubError};
 use kino_donor::hub::pool::{PoolHandle, Supervisor, SupervisorCtx, TunnelHandler};
 use kino_donor::hub::tunnel::{
     ConnectError, RefusedCommand, TlsSetup, connect, connect_with_deadline, connect_with_timeouts,
-    load_ca_certificates,
+    load_ca_certificates, public_roots,
 };
 use kino_donor::shutdown::Stop;
+use rcgen::DnType;
+use rustls::pki_types::{CertificateDer, UnixTime};
 
 const TOKEN: &str = "tok-secret-abc123";
 
@@ -52,6 +54,36 @@ fn make_cert() -> TestCert {
         ca_file,
         cert_der: certified.cert.der().to_vec(),
         key_der: certified.signing_key.serialize_der(),
+        _temp: temp,
+    }
+}
+
+const PUBLIC_ROOT_NAME: [(DnType, &str); 3] = [
+    (DnType::CountryName, "US"),
+    (DnType::OrganizationName, "Amazon"),
+    (DnType::CommonName, "Amazon Root CA 3"),
+];
+
+fn make_cert_forged_in_the_name_of_a_public_root() -> TestCert {
+    let mut issuer = rcgen::CertificateParams::default();
+    issuer.distinguished_name = rcgen::DistinguishedName::new();
+    for (kind, value) in PUBLIC_ROOT_NAME {
+        issuer.distinguished_name.push(
+            kind,
+            rcgen::DnValue::PrintableString(value.try_into().unwrap()),
+        );
+    }
+    let issuer = rcgen::Issuer::new(issuer, rcgen::KeyPair::generate().unwrap());
+    let key = rcgen::KeyPair::generate().unwrap();
+    let cert = rcgen::CertificateParams::new(vec!["127.0.0.1".to_owned()])
+        .unwrap()
+        .signed_by(&key, &issuer)
+        .unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    TestCert {
+        ca_file: temp.path().join("unused.pem"),
+        cert_der: cert.der().to_vec(),
+        key_der: key.serialize_der(),
         _temp: temp,
     }
 }
@@ -822,6 +854,121 @@ fn hub_http_untrusted_certificate_is_refused() {
     let error = client.heartbeat(&Heartbeat::default(), None).unwrap_err();
     assert!(matches!(error, HubError::Transport(_)));
     assert!(!format!("{error}").contains(TOKEN));
+}
+
+fn certificates_refused_by_the_public_roots() -> [(TestCert, &'static str); 2] {
+    [
+        (make_cert(), "UnknownIssuer"),
+        (
+            make_cert_forged_in_the_name_of_a_public_root(),
+            "BadSignature",
+        ),
+    ]
+}
+
+fn assert_refused_without_ca_file(
+    request: impl Fn(&HubClient) -> HubError,
+    cert: &TestCert,
+    reason: &str,
+) {
+    let (port, captured) = start_http_server(
+        cert,
+        HttpResponse::Json {
+            paused: false,
+            hub_url: None,
+        },
+    );
+    let cfg = make_config("127.0.0.1", port, None);
+    let error = request(&HubClient::from_config(&cfg).unwrap());
+    let HubError::Transport(message) = error else {
+        panic!("not a transport error: {error:?}");
+    };
+    assert!(message.contains(reason), "{message}");
+    assert!(
+        captured
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|request| request.head.is_empty())
+    );
+}
+
+#[test]
+#[allow(deprecated)]
+fn public_roots_accept_a_real_chain() {
+    let leaf = CertificateDer::from(&include_bytes!("data/public-chain/leaf.der")[..]);
+    let intermediate =
+        CertificateDer::from(&include_bytes!("data/public-chain/intermediate.der")[..]);
+    let valid_at = UnixTime::since_unix_epoch(Duration::from_secs(1_493_668_479));
+    let algorithms = rustls::crypto::ring::default_provider().signature_verification_algorithms;
+    let verify = |roots: &rustls::RootCertStore| {
+        rustls::client::verify_server_cert_signed_by_trust_anchor(
+            &rustls::server::ParsedCertificate::try_from(&leaf).unwrap(),
+            roots,
+            std::slice::from_ref(&intermediate),
+            valid_at,
+            algorithms.all,
+        )
+    };
+    let roots = public_roots();
+    assert!(roots.len() > 100, "only {} public roots", roots.len());
+    verify(&roots).unwrap();
+    assert!(verify(&rustls::RootCertStore::empty()).is_err());
+}
+
+#[test]
+fn hub_health_without_ca_file_checks_against_the_public_roots() {
+    for (cert, reason) in certificates_refused_by_the_public_roots() {
+        assert_refused_without_ca_file(|client| client.rtt_ms().unwrap_err(), &cert, reason);
+    }
+}
+
+#[test]
+fn hub_heartbeat_without_ca_file_checks_against_the_public_roots() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("publish.v1.json");
+    std::fs::write(&path, b"[]").unwrap();
+    let publish = Publish {
+        path,
+        len: 2,
+        sha256: "abc".to_owned(),
+        items: 0,
+    };
+    for (cert, reason) in certificates_refused_by_the_public_roots() {
+        assert_refused_without_ca_file(
+            |client| {
+                client
+                    .heartbeat(&Heartbeat::default(), Some(&publish))
+                    .unwrap_err()
+            },
+            &cert,
+            reason,
+        );
+    }
+}
+
+#[test]
+fn hub_tunnel_without_ca_file_checks_against_the_public_roots() {
+    for (cert, reason) in certificates_refused_by_the_public_roots() {
+        let (port, captured) = start_tunnel_server(
+            &cert,
+            "127.0.0.1",
+            TunnelResponse::Upgrade { glued: Vec::new() },
+        );
+        let cfg = make_config("127.0.0.1", port, None);
+        let error = connect(&cfg, &tls_for(&cfg)).unwrap_err();
+        let ConnectError::Failed(message) = error else {
+            panic!("not a failed connect: {error:?}");
+        };
+        assert!(message.contains(reason), "{message}");
+        assert!(
+            captured
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|request| request.head.is_empty())
+        );
+    }
 }
 
 #[test]

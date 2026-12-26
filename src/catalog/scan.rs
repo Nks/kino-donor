@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
@@ -10,18 +10,19 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use cap_std::fs::{MetadataExt, OpenOptions, OpenOptionsExt};
 use log::{info, warn};
 
-use crate::catalog::ignore::{KinoIgnore, Rule, is_excluded, parse_env, parse_kinoignore};
+use crate::catalog::ignore::{
+    KinoIgnore, PathCheck, Rule, is_excluded, parse_env, parse_kinoignore,
+};
 use crate::catalog::index::{Entry, Index, SharedIndex};
 use crate::catalog::state::{CatalogWriter, Journal, JournalMap, Record, StateDir};
 use crate::config::Config;
-use crate::fsroot::{FsError, MediaRoot, Roots};
+use crate::fsroot::{MediaRoot, Roots};
 use crate::shutdown::Stop;
-use crate::types::{Kind, ProbeOutcome, ProviderIds};
+use crate::types::{Kind, ProbeOutcome, ProviderIds, VIDEO_EXTENSIONS};
 
 const MIN_FILE_SIZE: u64 = 1_048_576;
 const MAX_IGNORE_BYTES: u64 = 256 * 1024;
 const MAX_WALK_DEPTH: usize = 64;
-const VIDEO_EXTENSIONS: [&str; 7] = ["mkv", "mp4", "m4v", "avi", "ts", "webm", "mov"];
 const WRITE_RETRY_BASE_SEC: u64 = 60;
 const WRITE_RETRY_MAX_SEC: u64 = 120;
 const MIN_ACTION_WAIT: Duration = Duration::from_secs(1);
@@ -61,7 +62,7 @@ pub struct WalkCounts {
 pub struct Walk {
     pub files: Vec<WalkedFile>,
     pub dirs: Vec<ScannedDir>,
-    pub unreadable_dirs: Vec<String>,
+    pub unreadable_dirs: HashSet<String>,
     pub counts: WalkCounts,
 }
 
@@ -114,6 +115,7 @@ struct ScannerState {
     saved_dirs: HashMap<String, i64>,
     failed: FailedMap,
     first_missing: HashMap<Kind, Instant>,
+    read_kinds: HashSet<Kind>,
     completed: bool,
 }
 
@@ -136,7 +138,8 @@ struct WalkState<'a> {
     on_excluded: Option<&'a mut OnExcluded<'a>>,
     files: Vec<WalkedFile>,
     dirs: Vec<ScannedDir>,
-    unreadable_dirs: Vec<String>,
+    unreadable_dirs: HashSet<String>,
+    unreadable_parents: HashSet<String>,
     counts: WalkCounts,
     ignore_cache: HashMap<String, IgnoreLoad>,
     depth_warned: bool,
@@ -146,8 +149,19 @@ struct WalkState<'a> {
 struct Pass {
     journal_map: JournalMap,
     journal: Option<Journal>,
+    set_aside: JournalMap,
+    set_aside_grew: bool,
     failed: FailedMap,
     summary: ScanSummary,
+}
+
+impl Pass {
+    fn set_aside_journaled(&mut self, kind: Kind) {
+        self.set_aside
+            .extend(self.journal_map.extract_if(|(journaled, _, _, _), probe| {
+                *journaled == kind && matches!(probe, ProbeOutcome::Ok(_))
+            }));
+    }
 }
 
 enum Checked {
@@ -399,9 +413,13 @@ impl Scanner {
         let had_catalog = self.ctx.index.is_ready();
         let previous_index = self.ctx.index.load();
         let env_rules = parse_env(&self.ctx.config.exclude_dirs);
-        let (mut first_missing, completed) = {
+        let (mut first_missing, mut read_kinds, completed) = {
             let guard = lock(&self.state);
-            (guard.first_missing.clone(), guard.completed)
+            (
+                guard.first_missing.clone(),
+                guard.read_kinds.clone(),
+                guard.completed,
+            )
         };
         let mut dirs: HashMap<String, i64> = HashMap::new();
         let mut plan = CatalogPlan::new(&self.ctx.state);
@@ -425,6 +443,10 @@ impl Scanner {
             }
             let mut files = walked.files;
             let Some(root) = root.as_deref().filter(|_| !files.is_empty()) else {
+                if !read_kinds.contains(&kind) {
+                    self.set_aside(&mut pass, &previous_index, kind, &mut first_missing);
+                    continue;
+                }
                 let new_missing = !first_missing.contains_key(&kind);
                 let kept = self.missing_root_entries(
                     &previous_index,
@@ -452,6 +474,7 @@ impl Scanner {
                 continue;
             };
             first_missing.remove(&kind);
+            read_kinds.insert(kind);
             files.sort_unstable_by(|left, right| left.rel.cmp(&right.rel));
             for file in files {
                 if self.ctx.stop.is_set() {
@@ -468,8 +491,7 @@ impl Scanner {
                             && old.mtime_ns == file.mtime_ns
                             && !pass.journal_map.contains_key(&key) =>
                     {
-                        if let Err(FsError::NotFound | FsError::NotAllowed) = root.open_file(&key.1)
-                        {
+                        if read_refused(root, &key.1) {
                             Checked::Unopened(key.1)
                         } else {
                             pass.summary.reused += 1;
@@ -508,7 +530,7 @@ impl Scanner {
             pass.summary.aborted = true;
             return pass.summary;
         }
-        if !any_root && !completed && (plan.items > 0 || previous_index.is_empty()) {
+        if !any_root && !completed {
             warn!("no media root is mounted yet; publishing nothing and trying again shortly");
             lock(&self.state).first_missing = first_missing;
             pass.summary.roots_failed = Kind::ALL.to_vec();
@@ -525,6 +547,7 @@ impl Scanner {
         self.finish_pass(pass, plan, previous_index.len(), had_catalog, |state| {
             state.saved_dirs = dirs;
             state.first_missing = first_missing;
+            state.read_kinds = read_kinds;
             state.completed = true;
         })
     }
@@ -548,6 +571,11 @@ impl Scanner {
         let env_rules = parse_env(&self.ctx.config.exclude_dirs);
         let mut locked_dirs = Vec::new();
         let mut plan = CatalogPlan::new(&self.ctx.state);
+        for kind in Kind::ALL {
+            if !lock(&self.state).read_kinds.contains(&kind) {
+                pass.set_aside_journaled(kind);
+            }
+        }
         for (kind, rel, entry) in catalog_order(&previous_index) {
             if self.ctx.stop.is_set() {
                 pass.summary.aborted = true;
@@ -637,10 +665,11 @@ impl Scanner {
             guard.failed = std::mem::take(&mut pass.failed);
             update(&mut guard);
         }
-        if (pass.journal.is_some() || !pass.journal_map.is_empty())
+        if (pass.journal.is_some() || !pass.journal_map.is_empty() || pass.set_aside_grew)
             && let Some(journal) = self.open_journal(&mut pass)
         {
             let _ = journal.clear();
+            self.journal_set_aside(&pass.set_aside);
         }
         if pass.summary.published {
             (self.ctx.on_published)();
@@ -823,18 +852,78 @@ impl Scanner {
         }
     }
 
+    fn set_aside(
+        &self,
+        pass: &mut Pass,
+        previous_index: &Index,
+        kind: Kind,
+        first_missing: &mut HashMap<Kind, Instant>,
+    ) {
+        let since = *first_missing.entry(kind).or_insert_with(Instant::now);
+        let in_grace = since.elapsed() < self.ctx.config.root_missing_grace;
+        if in_grace {
+            pass.set_aside_journaled(kind);
+        }
+        let mut left_out = 0_usize;
+        for (_, _, entry) in catalog_order(previous_index)
+            .into_iter()
+            .filter(|(entry_kind, _, _)| *entry_kind == kind)
+        {
+            left_out += 1;
+            if in_grace
+                && !entry.probe_failed
+                && let Some(record) = self.previous_record(entry)
+            {
+                pass.set_aside_grew = true;
+                pass.set_aside.insert(
+                    (kind, record.path, record.size, record.mtime_ns),
+                    record.probe,
+                );
+            }
+        }
+        if left_out > 0 {
+            warn!(
+                "no video found in media root {} since the start; leaving out its {left_out} saved files",
+                kind.as_str()
+            );
+        }
+    }
+
+    fn journal_set_aside(&self, set_aside: &JournalMap) {
+        if set_aside.is_empty() {
+            return;
+        }
+        let saved = self.ctx.state.journal(usize::MAX).and_then(|journal| {
+            set_aside
+                .iter()
+                .try_for_each(|((kind, path, size, mtime_ns), probe)| {
+                    journal.append(&Record {
+                        kind: *kind,
+                        path: path.clone(),
+                        size: *size,
+                        mtime_ns: *mtime_ns,
+                        probe: probe.clone(),
+                        ids: ProviderIds::default(),
+                    })
+                })
+        });
+        if let Err(error) = saved {
+            warn!("cannot keep the probe results of a missing media root: {error}");
+        }
+    }
+
     fn missing_root_entries(
         &self,
         previous_index: &Index,
         kind: Kind,
         root: Option<&MediaRoot>,
-        unreadable_dirs: &[String],
+        unreadable_dirs: &HashSet<String>,
         first_missing: &mut HashMap<Kind, Instant>,
     ) -> Vec<Entry> {
         let grace = self.ctx.config.root_missing_grace;
         let env_rules = parse_env(&self.ctx.config.exclude_dirs);
         let mut state = new_walk_state(&env_rules);
-        let readable = root.filter(|_| !unreadable_dirs.iter().any(String::is_empty));
+        let readable = root.filter(|_| !unreadable_dirs.contains(""));
         let kept: Vec<Entry> = catalog_order(previous_index)
             .into_iter()
             .filter(|(entry_kind, rel, entry)| {
@@ -1025,6 +1114,10 @@ fn visit_dir(
                 continue;
             }
         };
+        if name.contains('\\') {
+            state.exclude(&path.join(name), "name contains a backslash");
+            continue;
+        }
         path.push(name.as_str());
         visit_entry(root, state, path, rules, &name, depth);
         path.pop();
@@ -1046,8 +1139,7 @@ fn visit_entry(
             state.counts.scan_errors += 1;
             state.exclude(path, "cannot be read");
             if error.kind() != std::io::ErrorKind::NotFound {
-                let rel = path.to_string_lossy().into_owned();
-                note_unreadable(state, &rel);
+                note_unreadable_entry(state, path);
             }
             return;
         }
@@ -1219,13 +1311,10 @@ fn target_is_excluded(
     resolved_parts: &[&str],
     size: u64,
 ) -> bool {
-    let mut rules: Vec<Rule> = state.env_rules.to_vec();
-    let mut root_load = load_ignore(root, state, Path::new(""));
-    if root_load.unreadable {
-        return true;
-    }
-    rules.append(&mut root_load.ignore.rules);
-    if is_excluded(resolved_parts, &rules, false, Some(size)) {
+    let mut check = PathCheck::default();
+    let mut excluded = |rules: &[Rule]| check.excludes(resolved_parts, rules, false, Some(size));
+    let root_load = load_ignore(root, state, Path::new(""));
+    if root_load.unreadable || excluded(state.env_rules) || excluded(&root_load.ignore.rules) {
         return true;
     }
     let Some(parent) = resolved.parent() else {
@@ -1238,12 +1327,8 @@ fn target_is_excluded(
             Component::CurDir => {}
             _ => return true,
         }
-        let mut loaded = load_ignore(root, state, &ancestor);
-        if loaded.unreadable || loaded.ignore.skip_all {
-            return true;
-        }
-        rules.append(&mut loaded.ignore.rules);
-        if is_excluded(resolved_parts, &rules, false, Some(size)) {
+        let loaded = load_ignore(root, state, &ancestor);
+        if loaded.unreadable || loaded.ignore.skip_all || excluded(&loaded.ignore.rules) {
             return true;
         }
     }
@@ -1281,7 +1366,10 @@ pub(crate) fn read_ignore(root: &MediaRoot, path: &Path) -> (IgnoreLoad, Option<
     });
     let (file, metadata) = match opened {
         Ok(opened) => opened,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                && root.dir().symlink_metadata(&ignore_path).is_err() =>
+        {
             let loaded = IgnoreLoad {
                 ignore: KinoIgnore::default(),
                 unreadable: false,
@@ -1313,9 +1401,10 @@ pub(crate) fn read_ignore(root: &MediaRoot, path: &Path) -> (IgnoreLoad, Option<
     let Some(scope) = path_scope(path) else {
         return (unreadable_ignore(&ignore_path), scanned);
     };
+    let ignore = parse_kinoignore(&bytes, &scope);
     let loaded = IgnoreLoad {
-        ignore: parse_kinoignore(&bytes, &scope),
-        unreadable: false,
+        unreadable: ignore.unusable,
+        ignore,
     };
     (loaded, scanned)
 }
@@ -1327,12 +1416,25 @@ fn open_nonblocking(root: &MediaRoot, path: &Path) -> std::io::Result<cap_std::f
     root.dir().open_with(path, &options)
 }
 
+fn read_refused(root: &MediaRoot, rel: &str) -> bool {
+    use rustix::fs::{Access, AtFlags, accessat};
+    use rustix::io::Errno;
+
+    matches!(
+        accessat(root.dir(), rel, Access::READ_OK, AtFlags::EACCESS),
+        Err(Errno::ACCESS | Errno::PERM | Errno::NOENT | Errno::NOTDIR)
+    )
+}
+
 fn path_changed(root: &MediaRoot, rel: &str, saved: i64) -> bool {
     let path = Path::new(if rel.is_empty() { "." } else { rel });
     if saved == UNREADABLE_MTIME {
         return match open_nonblocking(root, path) {
             Ok(_) => true,
-            Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+            Err(error) => {
+                error.kind() == std::io::ErrorKind::NotFound
+                    && root.dir().symlink_metadata(path).is_err()
+            }
         };
     }
     match root.dir().metadata(path) {
@@ -1423,14 +1525,19 @@ fn encode_dir_key(kind: Kind, rel: &str) -> String {
 }
 
 fn note_unreadable(state: &mut WalkState<'_>, rel: &str) {
-    if !state
-        .unreadable_dirs
-        .iter()
-        .any(|candidate| candidate == rel)
-    {
-        state.unreadable_dirs.push(rel.to_owned());
+    if state.unreadable_dirs.insert(rel.to_owned()) {
         warn!("unreadable media path {}; skipping it", rel);
     }
+}
+
+fn note_unreadable_entry(state: &mut WalkState<'_>, path: &Path) {
+    let folder = path.parent().unwrap_or(Path::new("")).to_string_lossy();
+    if state.unreadable_parents.insert(folder.clone().into_owned()) {
+        warn!("unreadable media paths in /{folder}; skipping them");
+    }
+    state
+        .unreadable_dirs
+        .insert(path.to_string_lossy().into_owned());
 }
 
 impl WalkState<'_> {
@@ -1470,7 +1577,8 @@ fn new_walk_state(env_rules: &[Rule]) -> WalkState<'_> {
         on_excluded: None,
         files: Vec::new(),
         dirs: Vec::new(),
-        unreadable_dirs: Vec::new(),
+        unreadable_dirs: HashSet::new(),
+        unreadable_parents: HashSet::new(),
         counts: WalkCounts::default(),
         ignore_cache: HashMap::new(),
         depth_warned: false,
@@ -1480,7 +1588,7 @@ fn new_walk_state(env_rules: &[Rule]) -> WalkState<'_> {
 fn kept_path_excluded(
     root: Option<&MediaRoot>,
     state: &mut WalkState<'_>,
-    unreadable_dirs: &[String],
+    unreadable_dirs: &HashSet<String>,
     rel: &str,
     size: u64,
 ) -> bool {
@@ -1491,10 +1599,12 @@ fn kept_path_excluded(
     let Some(root) = root else {
         return is_excluded(&parts, state.env_rules, false, Some(size));
     };
-    let known = unreadable_dirs
-        .iter()
-        .map(Path::new)
-        .find(|dir| rel.starts_with(dir))
+    let known = rel
+        .ancestors()
+        .find(|path| {
+            path.to_str()
+                .is_some_and(|path| unreadable_dirs.contains(path))
+        })
         .unwrap_or(rel);
     target_is_excluded(root, state, known, &parts, size)
 }
@@ -1526,12 +1636,10 @@ fn unix_due(at_unix: u64, retry: Duration) -> Instant {
     let due = UNIX_EPOCH
         .checked_add(Duration::from_secs(at_unix))
         .and_then(|base| base.checked_add(retry));
-    match due {
-        Some(due) => match due.duration_since(SystemTime::now()) {
-            Ok(remaining) => Instant::now() + remaining,
-            Err(_) => Instant::now(),
-        },
-        None => Instant::now(),
+    let now = Instant::now();
+    match due.map(|due| due.duration_since(SystemTime::now())) {
+        Some(Ok(remaining)) => now + remaining.min(retry),
+        _ => now.checked_sub(Duration::from_secs(1)).unwrap_or(now),
     }
 }
 
@@ -1542,8 +1650,77 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 #[cfg(test)]
+mod exclusion_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    #[test]
+    fn a_costly_rule_is_matched_once_for_a_deep_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = MediaRoot::open(Kind::Movies, temp.path()).unwrap();
+        let rules = parse_env(&vec![format!("*{}b", "a".repeat(20)); 40].join(","));
+        let folders = vec!["a".repeat(40); MAX_WALK_DEPTH - 1].join("/");
+        let path = PathBuf::from(format!("{folders}/film.mkv"));
+        let parts = path_part_refs(&path).unwrap();
+        let fastest = |check: &dyn Fn() -> bool| {
+            (0..3)
+                .map(|_| {
+                    let started = Instant::now();
+                    assert!(!check());
+                    started.elapsed()
+                })
+                .min()
+                .unwrap()
+        };
+        let once = fastest(&|| is_excluded(&parts, &rules, false, Some(MIN_FILE_SIZE)));
+        let whole = fastest(&|| {
+            let mut state = new_walk_state(&rules);
+            target_is_excluded(&root, &mut state, &path, &parts, MIN_FILE_SIZE)
+        });
+        assert!(whole < once * 10, "{whole:?} against {once:?}");
+    }
+}
+
+#[cfg(test)]
 mod schedule_tests {
     use super::*;
+
+    #[allow(clippy::unwrap_used)]
+    #[test]
+    fn many_unreadable_folders_take_no_quadratic_time() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = MediaRoot::open(Kind::Movies, temp.path()).unwrap();
+        let folders: Vec<String> = (0..40_000).map(|n| format!("folder-{n:05}")).collect();
+        let mut noted = new_walk_state(&[]);
+        let mut state = new_walk_state(&[]);
+        let started = Instant::now();
+        for folder in &folders {
+            note_unreadable(&mut noted, folder);
+        }
+        for folder in &folders {
+            let film = format!("{folder}/film.mkv");
+            assert!(!kept_path_excluded(
+                Some(&root),
+                &mut state,
+                &noted.unreadable_dirs,
+                &film,
+                MIN_FILE_SIZE
+            ));
+        }
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(5), "{took:?}");
+    }
+
+    #[test]
+    fn unreadable_entries_of_one_folder_are_logged_once() {
+        let mut state = new_walk_state(&[]);
+        for path in ["Show/a.mkv", "Show/b.mkv", "Other/c.mkv"] {
+            note_unreadable_entry(&mut state, Path::new(path));
+        }
+        assert_eq!(state.unreadable_dirs.len(), 3);
+        assert_eq!(state.unreadable_parents.len(), 2);
+    }
 
     fn schedule(now: Instant) -> Schedule {
         Schedule {
