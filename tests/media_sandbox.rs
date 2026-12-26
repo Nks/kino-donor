@@ -493,15 +493,22 @@ fn a_failed_set_up_has_an_exit_code_of_its_own() {
     assert!(output.set_up_failed && !output.status_ok, "{output:?}");
     assert!(output.stderr_tail.starts_with("sandbox-exec: "));
     assert_eq!(output.stderr_tail.lines().count(), 1, "{output:?}");
-    for script in [
-        "exit 1",
-        "echo 'sandbox-exec: a lie' >&2; exit 125",
-        "tr '\\0' '\\n' < /proc/$$/cmdline >&2; exit 125",
+    for (script, said) in [
+        ("exit 1", ""),
+        (
+            "echo 'sandbox-exec: a lie' >&2; exit 125",
+            "sandbox-exec: a lie",
+        ),
+        (
+            "read -r line < /proc/$$/cmdline; echo \"$line\" >&2; exit 125",
+            "-cread -r line",
+        ),
     ] {
         let (_dir, input) = write_input(b"");
         let shell = Path::new("/bin/sh");
         let output = run_mode(shell, &["-c", script], input, LandlockMode::Off).unwrap();
         assert!(!output.set_up_failed && !output.status_ok, "{output:?}");
+        assert!(output.stderr_tail.contains(said), "{output:?}");
         assert!(!output.stderr_tail.contains("--failure-mark"), "{output:?}");
     }
 }
