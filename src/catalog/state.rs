@@ -65,6 +65,21 @@ struct Shared {
     catalog: Option<File>,
     publish: Option<Publish>,
     generation: u16,
+    current_generation: u16,
+}
+
+impl Shared {
+    fn reserve_generation(&mut self) -> u16 {
+        self.generation = self.generation.wrapping_add(1);
+        self.generation
+    }
+
+    fn set_catalog(&mut self, catalog: Option<File>, generation: u16) {
+        self.catalog = catalog;
+        if self.catalog.is_some() {
+            self.current_generation = generation;
+        }
+    }
 }
 
 impl StateDir {
@@ -78,6 +93,7 @@ impl StateDir {
                 catalog: None,
                 publish: None,
                 generation: 0,
+                current_generation: 0,
             })),
         };
         remove_temp_leftovers(&state)?;
@@ -87,7 +103,7 @@ impl StateDir {
         state.sync_dir()?;
         {
             let mut shared = lock(&state.shared);
-            shared.catalog = open_read(&state, CATALOG_FILE).ok();
+            shared.set_catalog(open_read(&state, CATALOG_FILE).ok(), 0);
         }
         Ok(state)
     }
@@ -130,27 +146,26 @@ impl StateDir {
 
     pub fn load_index(&self) -> Option<Index> {
         let mut shared = lock(&self.shared);
-        shared.generation = shared.generation.wrapping_add(1);
-        let generation = shared.generation;
+        let generation = shared.reserve_generation();
         let (index, exists) = match self.scan_catalog(generation) {
             Ok(value) => value,
             Err(_) => return None,
         };
         if !exists {
-            shared.catalog = None;
+            shared.set_catalog(None, generation);
             shared.publish = None;
             return None;
         }
         if let Some(publish) = self.valid_publish() {
             shared.publish = Some(publish);
-            shared.catalog = open_read(self, CATALOG_FILE).ok();
+            shared.set_catalog(open_read(self, CATALOG_FILE).ok(), generation);
             return Some(index);
         }
-        match self.rebuild_publish(&mut shared) {
+        match self.rebuild_publish(&mut shared, generation) {
             Ok(_) => Some(index),
             Err(_) => {
                 shared.publish = None;
-                shared.catalog = open_read(self, CATALOG_FILE).ok();
+                shared.set_catalog(open_read(self, CATALOG_FILE).ok(), generation);
                 Some(index)
             }
         }
@@ -164,7 +179,7 @@ impl StateDir {
 
     pub fn read_record(&self, offset: u64) -> io::Result<Record> {
         let mut shared = lock(&self.shared);
-        if (offset >> 48) as u16 != shared.generation {
+        if (offset >> 48) as u16 != shared.current_generation {
             return Err(io::Error::new(io::ErrorKind::NotFound, "record not found"));
         }
         let file = match shared.catalog.as_mut() {
@@ -249,7 +264,7 @@ impl StateDir {
         })
     }
 
-    fn rebuild_publish(&self, shared: &mut Shared) -> io::Result<Publish> {
+    fn rebuild_publish(&self, shared: &mut Shared, generation: u16) -> io::Result<Publish> {
         let file = open_read(self, CATALOG_FILE)?;
         let mut reader = BufReader::new(file);
         let mut output = PublishOutput::create(self)?;
@@ -274,7 +289,7 @@ impl StateDir {
         let bytes = serde_json::to_vec(&meta).map_err(json_error)?;
         write_atomic(self, PUBLISH_META_FILE, &bytes)?;
         let catalog_file = open_read(self, CATALOG_FILE)?;
-        shared.catalog = Some(catalog_file);
+        shared.set_catalog(Some(catalog_file), generation);
         shared.publish = Some(publish.clone());
         Ok(publish)
     }
@@ -466,7 +481,10 @@ pub struct CatalogWriter {
 
 impl CatalogWriter {
     pub fn new(state: &StateDir) -> io::Result<Self> {
-        let generation = lock(&state.shared).generation;
+        let generation = {
+            let mut shared = lock(&state.shared);
+            shared.reserve_generation()
+        };
         let catalog = AtomicWriter::create(state, CATALOG_FILE)?;
         let publish = PublishOutput::create(state)?;
         Ok(Self {
@@ -495,7 +513,7 @@ impl CatalogWriter {
 
     fn push_inner(&mut self, record: &Record) -> io::Result<u64> {
         let byte_offset = self.offset;
-        let offset = encode_offset(self.generation.wrapping_add(1), byte_offset)?;
+        let offset = encode_offset(self.generation, byte_offset)?;
         let mut catalog_bytes = serde_json::to_vec(record).map_err(json_error)?;
         catalog_bytes.push(b'\n');
         let line_len = u64::try_from(catalog_bytes.len())
@@ -532,10 +550,6 @@ impl CatalogWriter {
         } = self;
         let (publish_writer, publish) = publish.finish()?;
         let mut shared = lock(&state.shared);
-        if shared.generation != generation {
-            return Err(io::Error::other("catalog generation changed"));
-        }
-        shared.generation = generation.wrapping_add(1);
         shared.publish = None;
         catalog.finish()?;
         publish_writer.finish()?;
@@ -547,7 +561,7 @@ impl CatalogWriter {
         let bytes = serde_json::to_vec(&meta).map_err(json_error)?;
         write_atomic(&state, PUBLISH_META_FILE, &bytes)?;
         let catalog_file = open_read(&state, CATALOG_FILE)?;
-        shared.catalog = Some(catalog_file);
+        shared.set_catalog(Some(catalog_file), generation);
         shared.publish = Some(publish.clone());
         Ok((index, publish))
     }
