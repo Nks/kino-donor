@@ -5,6 +5,7 @@ pub mod catalog;
 pub mod config;
 pub mod fsroot;
 pub mod health;
+pub mod heartbeat;
 pub mod hub;
 pub mod landlock;
 pub mod logging;

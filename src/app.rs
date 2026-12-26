@@ -9,7 +9,7 @@ use crate::media::subs::FailureMemory;
 use crate::serve::permits::Permits;
 use crate::serve::ratelimit::{RateLimiter, Throughput};
 use crate::shutdown::Stop;
-use crate::usage::{Usage, UsageSettings};
+use crate::usage::Usage;
 
 #[derive(Debug, Default)]
 pub struct Events {
@@ -34,15 +34,7 @@ pub struct App {
 
 impl App {
     pub fn new(cfg: Config) -> io::Result<Self> {
-        let usage_settings = UsageSettings {
-            daily_limit_gb: cfg.daily_limit_gb,
-            monthly_limit_gb: cfg.monthly_limit_gb,
-            active_hours: cfg.active_hours.clone(),
-            timezone: cfg.tz.clone(),
-            state_dir: cfg.state_dir.clone(),
-            access_log: cfg.access_log,
-        };
-        let usage = Usage::open(&usage_settings)?;
+        let usage = Usage::open(&cfg)?;
         let state = StateDir::open(&cfg.state_dir)?;
         let index = SharedIndex::new();
         if let Some(loaded) = state.load_index() {
