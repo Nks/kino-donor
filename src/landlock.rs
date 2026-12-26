@@ -1,11 +1,11 @@
 use std::fmt;
-use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use landlock::{
-    ABI, Access, AccessFs, AccessNet, BitFlags, NetPort, PathBeneath, Ruleset, RulesetAttr,
-    RulesetCreated, RulesetCreatedAttr, Scope,
+    ABI, Access, AccessFs, AccessNet, BitFlags, CompatLevel, Compatible, LandlockStatus, NetPort,
+    PathBeneath, PathFd, RestrictionStatus, Ruleset, RulesetAttr, RulesetCreated,
+    RulesetCreatedAttr, RulesetStatus, Scope,
 };
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -13,6 +13,7 @@ pub struct Policy {
     pub read: Vec<PathBuf>,
     pub execute: Vec<PathBuf>,
     pub write: Vec<PathBuf>,
+    pub write_files: Vec<PathBuf>,
     pub connect_ports: Vec<u16>,
 }
 
@@ -60,14 +61,11 @@ impl fmt::Display for Enforced {
     }
 }
 
-const CANDIDATES: [(ABI, u32); 6] = [
-    (ABI::V6, 6),
-    (ABI::V5, 5),
-    (ABI::V4, 4),
-    (ABI::V3, 3),
-    (ABI::V2, 2),
-    (ABI::V1, 1),
-];
+struct PathRule {
+    path: PathBuf,
+    fd: PathFd,
+    access: BitFlags<AccessFs>,
+}
 
 pub fn enforce(policy: &Policy, mode: LandlockMode) -> io::Result<Enforced> {
     if mode == LandlockMode::Off {
@@ -80,201 +78,162 @@ pub fn enforce(policy: &Policy, mode: LandlockMode) -> io::Result<Enforced> {
             skipped: Vec::new(),
         });
     }
-    let (read, mut skipped) = split_existing(&policy.read);
-    let (execute, skipped_execute) = split_existing(&policy.execute);
-    let (write, skipped_write) = split_existing(&policy.write);
-    skipped.extend(skipped_execute);
-    skipped.extend(skipped_write);
-    let mut last_error: Option<io::Error> = None;
-    for (abi, abi_number) in CANDIDATES {
-        let mut ruleset = match Ruleset::default().handle_access(AccessFs::from_all(abi)) {
-            Ok(ruleset) => ruleset,
-            Err(error) => {
-                last_error = Some(io::Error::other(error));
-                continue;
-            }
+
+    let mut skipped = Vec::new();
+    let read = open_paths(
+        &policy.read,
+        AccessFs::ReadFile | AccessFs::ReadDir,
+        &mut skipped,
+    );
+    let execute = open_paths(
+        &policy.execute,
+        AccessFs::ReadFile | AccessFs::Execute,
+        &mut skipped,
+    );
+    let write = open_paths(
+        &policy.write,
+        AccessFs::ReadFile
+            | AccessFs::ReadDir
+            | AccessFs::WriteFile
+            | AccessFs::Truncate
+            | AccessFs::MakeReg
+            | AccessFs::MakeDir
+            | AccessFs::RemoveFile
+            | AccessFs::RemoveDir,
+        &mut skipped,
+    );
+    let write_files = open_paths(
+        &policy.write_files,
+        AccessFs::WriteFile.into(),
+        &mut skipped,
+    );
+
+    let initial_compatibility = if mode == LandlockMode::Require {
+        CompatLevel::HardRequirement
+    } else {
+        CompatLevel::BestEffort
+    };
+    let ruleset = Ruleset::default()
+        .set_compatibility(initial_compatibility)
+        .handle_access(AccessFs::from_all(ABI::V4))
+        .map_err(io::Error::other)?
+        .handle_access(AccessNet::from_all(ABI::V4))
+        .map_err(io::Error::other)?
+        .set_compatibility(CompatLevel::BestEffort)
+        .handle_access(AccessFs::from_all(ABI::V10))
+        .map_err(io::Error::other)?
+        .handle_access(AccessNet::from_all(ABI::V10))
+        .map_err(io::Error::other)?
+        .scope(Scope::from_all(ABI::V10))
+        .map_err(io::Error::other)?;
+    let mut created = ruleset.create().map_err(io::Error::other)?;
+
+    for rule in read {
+        created = add_path_rule(created, rule, mode, &mut skipped)?;
+    }
+    for rule in execute {
+        created = add_path_rule(created, rule, mode, &mut skipped)?;
+    }
+    for rule in write {
+        created = add_path_rule(created, rule, mode, &mut skipped)?;
+    }
+    for rule in write_files {
+        created = add_path_rule(created, rule, mode, &mut skipped)?;
+    }
+    for port in &policy.connect_ports {
+        let tcp = BitFlags::<AccessNet>::from(AccessNet::ConnectTcp);
+        let access = if *port == 53 {
+            tcp | AccessNet::ConnectSendUdp
+        } else {
+            tcp
         };
-        if abi_number >= 4 {
-            match ruleset.handle_access(AccessNet::from_all(abi)) {
-                Ok(next) => ruleset = next,
-                Err(error) => {
-                    last_error = Some(io::Error::other(error));
-                    continue;
-                }
-            }
-        }
-        if abi_number >= 6 {
-            match ruleset.scope(Scope::Signal | Scope::AbstractUnixSocket) {
-                Ok(next) => ruleset = next,
-                Err(error) => {
-                    last_error = Some(io::Error::other(error));
-                    continue;
-                }
-            }
-        }
-        let mut created: Option<RulesetCreated> = match ruleset.create() {
-            Ok(created) => Some(created),
-            Err(error) => {
-                last_error = Some(io::Error::other(error));
-                continue;
-            }
-        };
-        let mut file_rules = 0_usize;
-        let mut add_error: Option<io::Error> = None;
-        for path in &read {
-            let Some(current) = created.take() else {
-                break;
-            };
-            match add_path_rule(current, path, AccessFs::from_read(abi)) {
-                Ok(next) => {
-                    created = Some(next);
-                    file_rules = file_rules.saturating_add(1);
-                }
-                Err(error) => {
-                    if mode == LandlockMode::Require {
-                        return Err(error);
-                    }
-                    add_error = Some(error);
-                    break;
-                }
-            }
-        }
-        if add_error.is_none() {
-            for path in &execute {
-                let Some(current) = created.take() else {
-                    break;
-                };
-                let access = AccessFs::from_read(abi) | AccessFs::Execute;
-                match add_path_rule(current, path, access) {
-                    Ok(next) => {
-                        created = Some(next);
-                        file_rules = file_rules.saturating_add(1);
-                    }
-                    Err(error) => {
-                        if mode == LandlockMode::Require {
-                            return Err(error);
-                        }
-                        add_error = Some(error);
-                        break;
-                    }
-                }
-            }
-        }
-        if add_error.is_none() {
-            for path in &write {
-                let Some(current) = created.take() else {
-                    break;
-                };
-                let access = AccessFs::from_read(abi) | AccessFs::from_write(abi);
-                match add_path_rule(current, path, access) {
-                    Ok(next) => {
-                        created = Some(next);
-                        file_rules = file_rules.saturating_add(1);
-                    }
-                    Err(error) => {
-                        if mode == LandlockMode::Require {
-                            return Err(error);
-                        }
-                        add_error = Some(error);
-                        break;
-                    }
-                }
-            }
-        }
-        if add_error.is_none() && abi_number >= 4 {
-            for port in &policy.connect_ports {
-                let Some(current) = created.take() else {
-                    break;
-                };
-                let rule = NetPort::new(*port, AccessNet::ConnectTcp);
-                match current.add_rule(rule) {
-                    Ok(next) => created = Some(next),
-                    Err(error) => {
-                        if mode == LandlockMode::Require {
-                            return Err(io::Error::other(error));
-                        }
-                        add_error = Some(io::Error::other(error));
-                        break;
-                    }
-                }
-            }
-        }
-        if let Some(error) = add_error {
-            last_error = Some(error);
-            continue;
-        }
-        let Some(created) = created else {
-            continue;
-        };
-        match created.restrict_self() {
-            Ok(_) => {
-                let files_enforced = file_rules > 0;
-                let network_enforced = abi_number >= 4;
-                let scope_enforced = abi_number >= 6;
-                if mode == LandlockMode::Require && (!files_enforced || !network_enforced) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        "landlock require: files and TCP enforcement unavailable",
-                    ));
-                }
-                return Ok(Enforced {
-                    disabled: false,
-                    abi: Some(abi_number),
-                    files_enforced,
-                    network_enforced,
-                    scope_enforced,
-                    skipped,
-                });
-            }
-            Err(error) => {
-                if mode == LandlockMode::Require {
-                    return Err(io::Error::other(error));
-                }
-                return Ok(Enforced {
-                    disabled: false,
-                    abi: Some(abi_number),
-                    files_enforced: false,
-                    network_enforced: false,
-                    scope_enforced: false,
-                    skipped,
-                });
-            }
+        created = add_net_rule(created, *port, access, mode)?;
+    }
+    created = add_net_rule(created, 0, AccessNet::BindUdp.into(), mode)?;
+
+    let status = created.restrict_self().map_err(io::Error::other)?;
+    let enforced = enforced_from_status(status, skipped);
+    if mode == LandlockMode::Require && (!enforced.files_enforced || !enforced.network_enforced) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "landlock require: files and TCP enforcement unavailable",
+        ));
+    }
+    Ok(enforced)
+}
+
+fn open_paths(
+    paths: &[PathBuf],
+    access: BitFlags<AccessFs>,
+    skipped: &mut Vec<PathBuf>,
+) -> Vec<PathRule> {
+    let mut opened = Vec::new();
+    for path in paths {
+        match PathFd::new(path) {
+            Ok(fd) => opened.push(PathRule {
+                path: path.clone(),
+                fd,
+                access,
+            }),
+            Err(_) => skipped.push(path.clone()),
         }
     }
-    match mode {
-        LandlockMode::Require => {
-            Err(last_error.unwrap_or_else(|| io::Error::other("landlock is unavailable")))
+    opened
+}
+
+fn add_path_rule(
+    created: RulesetCreated,
+    rule: PathRule,
+    mode: LandlockMode,
+    skipped: &mut Vec<PathBuf>,
+) -> io::Result<RulesetCreated> {
+    let PathRule { path, fd, access } = rule;
+    let candidate = created.try_clone().map_err(io::Error::other)?;
+    match candidate.add_rule(PathBeneath::new(fd, access)) {
+        Ok(next) => Ok(next),
+        Err(error) if mode == LandlockMode::Require => Err(io::Error::other(error)),
+        Err(_) => {
+            skipped.push(path);
+            Ok(created)
         }
-        _ => Ok(Enforced {
+    }
+}
+
+fn add_net_rule(
+    created: RulesetCreated,
+    port: u16,
+    access: BitFlags<AccessNet>,
+    mode: LandlockMode,
+) -> io::Result<RulesetCreated> {
+    let candidate = created.try_clone().map_err(io::Error::other)?;
+    match candidate.add_rule(NetPort::new(port, access)) {
+        Ok(next) => Ok(next),
+        Err(error) if mode == LandlockMode::Require => Err(io::Error::other(error)),
+        Err(_) => Ok(created),
+    }
+}
+
+fn enforced_from_status(status: RestrictionStatus, skipped: Vec<PathBuf>) -> Enforced {
+    let ruleset_enforced = status.ruleset != RulesetStatus::NotEnforced;
+    match status.landlock {
+        LandlockStatus::Available { effective_abi, .. } => {
+            let available = ruleset_enforced && effective_abi != ABI::Unsupported;
+            Enforced {
+                disabled: false,
+                abi: (effective_abi != ABI::Unsupported).then_some(effective_abi as u32),
+                files_enforced: available,
+                network_enforced: available && effective_abi >= ABI::V4,
+                scope_enforced: available && effective_abi >= ABI::V6,
+                skipped,
+            }
+        }
+        LandlockStatus::NotEnabled | LandlockStatus::NotImplemented => Enforced {
             disabled: false,
             abi: None,
             files_enforced: false,
             network_enforced: false,
             scope_enforced: false,
             skipped,
-        }),
+        },
     }
-}
-
-fn split_existing(paths: &[PathBuf]) -> (Vec<PathBuf>, Vec<PathBuf>) {
-    let mut existing = Vec::new();
-    let mut missing = Vec::new();
-    for path in paths {
-        if fs::metadata(path).is_ok() {
-            existing.push(path.clone());
-        } else {
-            missing.push(path.clone());
-        }
-    }
-    (existing, missing)
-}
-
-fn add_path_rule(
-    created: RulesetCreated,
-    path: &Path,
-    access: BitFlags<AccessFs, u64>,
-) -> io::Result<RulesetCreated> {
-    let file = fs::File::open(path)?;
-    let rule = PathBeneath::new(&file, access);
-    created.add_rule(rule).map_err(io::Error::other)
 }

@@ -16,6 +16,7 @@ fn status() -> Status {
     Status {
         written_at: 10_000,
         started_at: 10_000,
+        active_since: 9_000,
         last_heartbeat_ok: None,
         interval_sec: 60,
         blocked: None,
@@ -45,8 +46,11 @@ fn verdict_stale_written_at_is_unhealthy_even_when_blocked() {
 
 #[test]
 fn verdict_first_120_seconds_are_healthy_without_a_heartbeat() {
-    let value = status();
+    let mut value = status();
+    value.started_at = 9_000;
+    value.active_since = 10_000;
     assert!(health::verdict(&value, 10_120).is_ok());
+    value.written_at = 10_121;
     assert!(health::verdict(&value, 10_121).is_err());
 }
 
@@ -63,16 +67,18 @@ fn verdict_recent_heartbeat_is_healthy() {
 #[test]
 fn verdict_missing_heartbeat_after_startup_is_unhealthy() {
     let mut value = status();
-    value.started_at = 9_000;
+    value.started_at = 10_000;
     assert!(health::verdict(&value, 10_000).is_err());
 }
 
 #[test]
-fn verdict_future_written_at_is_not_stale() {
+fn verdict_future_written_at_over_grace_is_unhealthy() {
     let mut value = status();
     value.blocked = Some("owner".to_owned());
-    value.written_at = 10_600;
+    value.written_at = 10_120;
     assert!(health::verdict(&value, 10_000).is_ok());
+    value.written_at = 10_121;
+    assert!(health::verdict(&value, 10_000).is_err());
 }
 
 #[test]
@@ -91,7 +97,21 @@ fn write_and_read_round_trip() {
     assert_eq!(names, vec!["status.json".to_owned()]);
     let raw = fs::read_to_string(dir.join("status.json")).unwrap();
     assert!(raw.contains("\"written_at\":10000"));
+    assert!(raw.contains("\"active_since\":9000"));
     assert!(raw.contains("\"blocked\":\"daily_quota\""));
+}
+
+#[test]
+fn failed_rename_removes_the_temporary_file() {
+    let directory = tempdir().unwrap();
+    let dir = directory.path().join("tmp");
+    fs::create_dir_all(dir.join("status.json")).unwrap();
+    assert!(health::write(&dir, &status()).is_err());
+    let names: Vec<String> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, vec!["status.json".to_owned()]);
 }
 
 #[test]
