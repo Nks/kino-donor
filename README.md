@@ -95,7 +95,7 @@ A file that this user cannot open is not published. The hub could ask for it and
 | Monthly quota | `MONTHLY_LIMIT_GB`, the same for a calendar month. | `0`, no limit | `MONTHLY_LIMIT_GB=500` |
 | Active hours | `ACTIVE_HOURS`, one or more windows in the time zone `TZ`. The end is not included. A window may cross midnight. `24:00` is the end of the day. A window that is empty, such as `08:00-08:00`, is refused. | empty, always | `ACTIVE_HOURS=01:00-08:00,22:00-24:00` |
 | Pause | `pause` takes the agent offline until `resume`, also over a restart. | not paused | `pause` |
-| Resume | `resume` ends the pause. A used-up quota or the active hours can still keep the agent offline. | | `resume` |
+| Resume | `resume` ends the pause. The agent then connects at once, unless a used-up quota or the active hours still keep it offline. Without a pause `resume` changes nothing, so it does not shorten the wait `returning`. | | `resume` |
 | Stats | `stats` shows the traffic of today and this month with the limits, whether the hub hears the agent or why not, active streams, speed, number of files and the last heartbeat. It says so when the agent is not running. | | `stats --json` |
 | Excluded folders | `EXCLUDE_DIRS`, names or paths separated by comma, semicolon or line break. Capital letters do not matter. | empty | `EXCLUDE_DIRS=Private,/Family/Videos` |
 | `.kinoignore` | A file in the library with rules for its folder and everything below. | none | see below |
@@ -123,7 +123,7 @@ The first line is one of these:
 | --- | --- |
 | `serving` | The hub answers the agent's heartbeats. |
 | `starting` | The first two heartbeat intervals after a start or a pause; the hub has not answered yet. |
-| `offline, reason: ...` | Something of yours keeps the agent offline: `owner` (you paused it), `daily_quota`, `monthly_quota`, `outside_hours` or `state_unwritable`. Several look like this: `offline, reasons: owner, daily_quota`. |
+| `offline, reason: ...` | Something of yours keeps the agent offline: `owner` (you paused it), `daily_quota`, `monthly_quota`, `outside_hours` or `state_unwritable`. `returning` means that a quota or the time outside the active hours has just ended and the agent goes online within 60 s. Several look like this: `offline, reasons: owner, daily_quota`. |
 | `not_connected, for 38 s` | Nothing of yours keeps it offline, but the hub has not answered for three heartbeat intervals, or not at all in the first two. See "Troubleshooting". |
 | `not_running` | No agent is running. |
 
@@ -199,11 +199,13 @@ Some things are never published: files other than mkv, mp4, m4v, avi, ts, webm a
 - If you set another `HUB_URL`, that hub can move the agent to `https://kino.vas3k.cloud`, until the next restart. It cannot move it to any other address. With `HUB_CA_FILE` set the agent does not move at all.
 - The hub can send three commands: ping, send a byte range of a file, and send the subtitles of a film. There is no command to run a program, to write a file or to list a folder.
 
-After a lost connection the agent always waits before it connects again, and the waits are random, so that all donors do not return at the same moment:
+When a connection fails or the hub drops it, the agent always waits before it connects again, and the waits are random, so that all donors do not return at the same moment:
 
 - When connecting fails, it tries one connection at a time. The wait starts at `POOL_BACKOFF_BASE_SEC` (1 s) and doubles up to `POOL_BACKOFF_MAX_SEC` (60 s); each wait is a random 50 to 100 % of that. It goes back to the start only after a connection has lasted 5 s or carried a command.
 - When the hub drops the idle connections, for example at a restart, the agent waits a random time of up to 3 s and opens one connection. When that works, the others follow one by one with random gaps. If the hub drops connections again that are less than 45 s old, the longest wait doubles each time, up to `POOL_BACKOFF_MAX_SEC`; after a dropped connection that lasted 45 s or longer, or after two quiet minutes, it is 3 s again. Connections that the agent itself ends after 260 s without a command are also replaced one by one with random gaps.
-- When the agent refuses a command of the hub, such as one for a file that is not on its list, that connection ends. The first time it is replaced at once. When another command is refused within two minutes, on a connection less than 45 s old, the agent waits a random time of up to 3 s, then up to 6 s, 12 s and so on, up to `POOL_BACKOFF_MAX_SEC`. The log says so once, when the wait first grows: `hub keeps sending commands that are refused`. The first valid command ends the wait.
+- When the hub asks for something that the library does not have, such as a film that was just removed, the connection is replaced at once the first time. After that the agent waits a random time of up to 3 s, and this holds back at most half of the connections.
+- When the hub keeps sending invalid commands, which a working hub does not do, the agent waits up to 3 s, then up to 6 s, 12 s and so on, up to `POOL_BACKOFF_MAX_SEC`. The log then says `hub keeps sending invalid commands`. The first well-formed command ends the wait.
+- When a quota or the time outside the active hours has ended, the agent waits a random time of up to 60 s before it goes online.
 - When the hub refuses the token, the agent waits `AUTH_REVOKED_RETRY_SEC` (300 s) and up to 20 % more.
 - When a heartbeat fails, the next one follows after `HEARTBEAT_INTERVAL_SEC` (60 s) and up to 20 % more.
 

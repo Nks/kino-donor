@@ -6,7 +6,7 @@ First version in Rust. It replaces the Python agent, version 2.2, and speaks the
 
 ### New
 
-- Quotas per day and per month, active hours, pause and resume. While one of them applies, the agent is offline for the hub.
+- Quotas per day and per month, active hours, pause and resume. While one of them applies, the agent is offline for the hub. After a quota or the time outside the active hours has ended, it comes back after a random wait of up to 60 s.
 - The commands `check-config`, `scan`, `pause`, `resume`, `stats`, `healthcheck` and `version`.
 - An access log with one line for each request.
 - The whole list of films is saved in `STATE_DIR`, together with the counters and the pause. The Python agent kept the film details and the allowed paths.
@@ -23,7 +23,7 @@ First version in Rust. It replaces the Python agent, version 2.2, and speaks the
 
 ### Changed
 
-- **Reconnecting.** A new connection alone no longer ends the backoff: it must last 5 s or carry a command. After the hub drops its idle connections, the agent waits up to 3 s, opens one connection, and then the others one by one; the wait grows only when the hub again drops connections less than 45 s old, and connections that reach the agent's own limit of 260 s are replaced one by one too. When the hub keeps sending commands that the agent refuses, the agent waits up to 3 s from the second one on, and longer each time; a valid command ends the wait. The waits after a refused token and after a failed heartbeat are up to 20 % longer, at random.
+- **Reconnecting.** A new connection alone no longer ends the backoff: it must last 5 s or carry a command. After the hub drops its idle connections, the agent waits up to 3 s, opens one connection, and then the others one by one; the wait grows only when the hub again drops connections less than 45 s old, and connections that reach the agent's own limit of 260 s are replaced one by one too. When the hub keeps asking for files that are not there, the agent waits up to 3 s before it replaces some of the connections; when it keeps sending invalid commands, the wait grows each time. The waits after a refused token and after a failed heartbeat are up to 20 % longer, at random.
 - **Speed limit.** Subtitles count against the speed limit too, and a burst can be larger: 256 KB or 50 ms of traffic, whichever is more. In the Python agent it was never more than 256 KB.
 - **Settings.** A value that cannot be read stops the start; the Python agent used the default. An empty switch means its default. `HUB_URL` with `?`, `#` or a user name is refused. `PLEDGED_MBPS` is still read leniently, but a negative number is refused and a value without a number gives a warning. Numbers that do not fit in 64 bits are invalid, also in commands from the hub. `/` is refused as a folder or file.
 - **Proxy variables** are ignored for every connection. The Python agent used them for heartbeats, but never for tunnels.
