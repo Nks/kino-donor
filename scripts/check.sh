@@ -61,9 +61,12 @@ fi
 docker --context "$context" build -f - -t "$image" "$context_dir" < "$script_dir/check.Dockerfile"
 docker --context "$context" run -d --name "$container" --user 1000:1000 --cpus "$cpus" \
     --volume kino-donor-cargo:/cargo --volume "$target_volume":/target \
+    --env KINO_TEST_NO_LANDLOCK \
     "$image" tail -f /dev/null >/dev/null
 container_created=1
 
+# -m gives every copy new file times: cargo would otherwise take the program of another checkout
+# that shares the target volume for up to date and test that one.
 # Not an --exclude: bsdtar would match src/media as well.
 (cd "$root" && GLOBIGNORE=./media && tar \
     --exclude='.git' --exclude='./.git' \
@@ -73,7 +76,7 @@ container_created=1
     --exclude='.env*' --exclude='*/.env*' \
     --exclude='donor_token*' --exclude='*/donor_token*' \
     --exclude='scripts/check-context.*' --exclude='scripts/kino-donor-*-context.*' \
-    -cf - ./*) | docker --context "$context" exec -i "$container" tar -xf - -C /src
+    -cf - ./*) | docker --context "$context" exec -i "$container" tar -xmf - -C /src
 
 run_cargo() {
     docker --context "$context" exec -w /src "$container" cargo "$@"
