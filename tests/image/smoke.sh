@@ -76,7 +76,7 @@ run_donor() {
       --read-only \
       --cap-drop ALL \
       --security-opt no-new-privileges:true \
-      --tmpfs /tmp:size=64m,noexec,nosuid,nodev \
+      --tmpfs /tmp:size=96m,noexec,nosuid,nodev \
       --memory 256m \
       --memory-swap 256m \
       --cpus 2 \
@@ -238,7 +238,7 @@ printf '%s\n' "$third_party" | awk -F '\t' '$1 == "serde" { found = 1 } END { ex
 
 if ! docker_cmd run --rm --name "$writable_container" --network none \
     --read-only \
-    --tmpfs /tmp:size=64m,noexec,nosuid,nodev \
+    --tmpfs /tmp:size=96m,noexec,nosuid,nodev \
     --user 1000:1000 \
     --cap-drop ALL \
     --security-opt no-new-privileges:true \

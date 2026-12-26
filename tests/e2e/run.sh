@@ -324,7 +324,7 @@ create_agent() {
             --cap-drop ALL \
             --security-opt no-new-privileges \
             --user 1000:1000 \
-            --tmpfs /tmp:size=64m,noexec,nosuid,nodev \
+            --tmpfs /tmp:size=96m,noexec,nosuid,nodev \
             --memory 256m \
             --memory-swap 256m \
             --cpus 2.0 \
