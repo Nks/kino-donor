@@ -13,7 +13,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use kino_donor::catalog::state::{
     CATALOG_FILE, CatalogWriter, JOURNAL_FILE, Journal, PUBLISH_FILE, PUBLISH_META_FILE, Record,
@@ -520,6 +520,72 @@ fn crash_between_publish_and_meta_rebuilds_on_load_index() {
         value.as_array().unwrap()[0]["rel_path"],
         "folder/file-1.mkv"
     );
+}
+
+#[test]
+fn list_of_another_or_damaged_catalog_is_rebuilt_whatever_the_file_times_say() {
+    let long_ago = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+    let write_back = |path: &Path, bytes: &[u8]| {
+        fs::write(path, bytes).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(long_ago)
+            .unwrap();
+    };
+    for case in [
+        "damaged line",
+        "other catalog",
+        "damaged list",
+        "item count",
+    ] {
+        let (_temp, state) = open_state();
+        let mut writer = CatalogWriter::new(&state).unwrap();
+        writer.push(&record(0)).unwrap();
+        writer.push(&record(1)).unwrap();
+        writer.finish().unwrap();
+        let catalog_path = state.path.join(CATALOG_FILE);
+        let publish_path = state.path.join(PUBLISH_FILE);
+        let meta_path = state.path.join(PUBLISH_META_FILE);
+        let mut catalog = fs::read(&catalog_path).unwrap();
+        let expected = match case {
+            "damaged line" => {
+                catalog[0] = b'x';
+                write_back(&catalog_path, &catalog);
+                vec!["folder/file-1.mkv"]
+            }
+            "other catalog" => {
+                let text = String::from_utf8(catalog).unwrap();
+                write_back(&catalog_path, text.replace("file-1", "file-7").as_bytes());
+                vec!["folder/file-0.mkv", "folder/file-7.mkv"]
+            }
+            "damaged list" => {
+                let text = fs::read_to_string(&publish_path).unwrap();
+                fs::write(&publish_path, text.replace("file-1", "file-7")).unwrap();
+                vec!["folder/file-0.mkv", "folder/file-1.mkv"]
+            }
+            _ => {
+                let mut meta: Value =
+                    serde_json::from_slice(&fs::read(&meta_path).unwrap()).unwrap();
+                meta["items"] = 3.into();
+                fs::write(&meta_path, serde_json::to_vec(&meta).unwrap()).unwrap();
+                vec!["folder/file-0.mkv", "folder/file-1.mkv"]
+            }
+        };
+        let restarted = StateDir::open(&state.path).unwrap();
+        assert_eq!(restarted.load_index().unwrap().len(), expected.len());
+        let publish = restarted.publish().unwrap();
+        assert_eq!(publish.items, expected.len(), "{case}");
+        let list: Value = serde_json::from_slice(&fs::read(publish.path).unwrap()).unwrap();
+        let names: Vec<&str> = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["rel_path"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, expected, "{case}");
+    }
 }
 
 #[test]

@@ -816,7 +816,7 @@ fn scan_command_lists_exactly_what_the_hub_receives() {
         ("movies", "smaller than 1 MiB", "small.mkv"),
         ("movies", "not a video file", "Film/poster.jpg"),
         ("movies", "cannot be opened", "locked.mkv"),
-        ("movies", "cannot be opened", "back\\slash.mkv"),
+        ("movies", "name contains a backslash", "back\\slash.mkv"),
         ("movies", "link to an excluded file", "link-private.mkv"),
         ("movies", "link to an excluded file", "link-secret.mkv"),
         ("movies", "link to a folder", "link-folder"),

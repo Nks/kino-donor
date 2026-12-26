@@ -17,7 +17,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use kino_donor::catalog::ignore::{KinoIgnore, is_excluded, parse_env, parse_kinoignore};
 use kino_donor::catalog::index::{Index, SharedIndex};
-use kino_donor::catalog::scan::{ProviderIdsFn, ScanCtx, Scanner, walk};
+use kino_donor::catalog::scan::{ProviderIdsFn, ScanCtx, Scanner, walk, walk_explained};
 use kino_donor::catalog::state::{
     CATALOG_FILE, DIRS_FILE, JOURNAL_FILE, PUBLISH_FILE, Record, StateDir,
 };
@@ -454,7 +454,7 @@ fn walk_unreadable_dir_and_unreadable_kinoignore_hide_folder() {
             .collect::<Vec<_>>(),
         vec!["keep.mkv"]
     );
-    assert!(found.unreadable_dirs.contains(&"Locked".to_owned()));
+    assert!(found.unreadable_dirs.contains("Locked"));
 }
 
 #[cfg(unix)]
@@ -1540,9 +1540,122 @@ fn restart_without_any_mount_keeps_the_saved_catalog_unconfirmed() {
     assert_eq!(waiting.roots_failed, Kind::ALL.to_vec());
     assert_eq!(published_paths(&state_path), vec!["a.mkv"]);
     std::thread::sleep(Duration::from_millis(600));
-    assert!(restarted.scan_once().published);
-    assert!(published_paths(&state_path).is_empty());
-    assert_eq!(*counters.ended.lock().unwrap(), vec![false, true]);
+    assert!(!restarted.scan_once().published);
+    assert_eq!(*counters.ended.lock().unwrap(), vec![false, false]);
+}
+
+#[test]
+fn restart_retries_a_failed_probe_of_the_last_run() {
+    let (_temp, movies, tv, state_path) = fixture();
+    write_sparse(&movies.join("a.mkv"), BIG);
+    let (scanner, _counters, _stop) =
+        build_scanner(&movies, &tv, &state_path, ProbeMode::FailFirst, "");
+    assert_eq!(scanner.scan_once().probe_failures, 1);
+    drop(scanner);
+    std::thread::sleep(Duration::from_millis(1_100));
+    let (restarted, counters, _stop) = build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
+    assert_eq!(restarted.scan_once().reused, 1);
+    assert!(restarted.retry_failed_probes().published);
+    assert_eq!(counters.probe_calls.load(Ordering::SeqCst), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn restart_leaves_out_a_root_it_has_never_read_and_keeps_its_probes() {
+    for case in ["missing", "empty", "unreadable"] {
+        let (temp, movies, tv, state_path) = fixture();
+        let away = temp.path().join("away");
+        write_sparse(&movies.join("a.mkv"), BIG);
+        write_sparse(&movies.join("broken.mkv"), BROKEN);
+        write_sparse(&tv.join("show/ep1.mkv"), BIG);
+        let (scanner, _counters, _stop) =
+            build_scanner(&movies, &tv, &state_path, ProbeMode::FailBroken, "");
+        assert!(scanner.scan_once().published);
+        drop(scanner);
+        match case {
+            "unreadable" => set_mode(&tv, 0o000),
+            _ => std::fs::rename(&tv, &away).unwrap(),
+        }
+        if case == "empty" {
+            std::fs::create_dir(&tv).unwrap();
+        }
+        let (restarted, counters, _stop) =
+            build_scanner(&movies, &tv, &state_path, ProbeMode::FailBroken, "");
+        let first = restarted.scan_once();
+        std::thread::sleep(Duration::from_millis(1_100));
+        let retry = restarted.retry_failed_probes();
+        let second = restarted.scan_once();
+        match case {
+            "unreadable" => set_mode(&tv, 0o700),
+            "empty" => std::fs::remove_dir(&tv).unwrap(),
+            _ => {}
+        }
+        assert!(first.published, "{case}");
+        assert!(retry.completed && second.completed, "{case}");
+        assert_eq!((first.preserved, second.preserved), (0, 0), "{case}");
+        let list = std::fs::read_to_string(state_path.join(PUBLISH_FILE)).unwrap();
+        assert!(
+            list.contains("a.mkv") && !list.contains("ep1.mkv"),
+            "{case}"
+        );
+
+        if case != "unreadable" {
+            std::fs::rename(&away, &tv).unwrap();
+        }
+        let probes = counters.probe_calls.load(Ordering::SeqCst);
+        assert!(restarted.mtime_changed(), "{case}");
+        let back = restarted.scan_once();
+        assert_eq!((back.items, back.reused_from_journal), (3, 1), "{case}");
+        assert_eq!(counters.probe_calls.load(Ordering::SeqCst), probes);
+        assert!(!state_path.join(JOURNAL_FILE).exists(), "{case}");
+    }
+}
+
+#[test]
+fn name_with_a_backslash_is_never_opened_under_another_path() {
+    let (_temp, movies, tv, state_path) = fixture();
+    write_sparse(&movies.join("keep.mkv"), BIG);
+    write_sparse(&movies.join("Private/film.mkv"), BIG);
+    write_sparse(&movies.join("Private\\film.mkv"), BIG);
+    write_sparse(&movies.join("Other\\Folder/film.mkv"), BIG);
+    let (scanner, counters, _stop) =
+        build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "/private");
+    let summary = scanner.scan_once();
+    assert_eq!((summary.found, summary.scan_errors), (1, 0));
+    assert_eq!(counters.probe_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(published_paths(&state_path), vec!["keep.mkv"]);
+    assert!(!scanner.mtime_changed());
+
+    let root = MediaRoot::open(Kind::Movies, &movies).unwrap();
+    let mut reasons = Vec::new();
+    let mut note = |path: &Path, reason: &'static str| {
+        reasons.push((path.to_str().unwrap().to_owned(), reason));
+    };
+    walk_explained(&root, &[], &mut note);
+    for name in ["Other\\Folder", "Private\\film.mkv"] {
+        assert!(reasons.contains(&(name.to_owned(), "name contains a backslash")));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn kinoignore_link_to_nothing_hides_its_folder() {
+    let (_temp, movies, tv, state_path) = fixture();
+    write_sparse(&movies.join("keep.mkv"), BIG);
+    write_sparse(&movies.join("Films/a.mkv"), BIG);
+    std::os::unix::fs::symlink("../shared.rules", movies.join("Films/.kinoignore")).unwrap();
+    let (scanner, _counters, _stop) = build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
+    let summary = scanner.scan_once();
+    assert_eq!(summary.scan_errors, 1);
+    assert_eq!(published_paths(&state_path), vec!["keep.mkv"]);
+    assert!(!scanner.mtime_changed());
+    std::fs::remove_file(movies.join("Films/.kinoignore")).unwrap();
+    assert!(scanner.mtime_changed());
+    assert!(scanner.scan_once().published);
+    assert_eq!(
+        published_paths(&state_path),
+        vec!["Films/a.mkv", "keep.mkv"]
+    );
 }
 
 #[cfg(unix)]
