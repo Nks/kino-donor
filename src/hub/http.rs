@@ -1,10 +1,12 @@
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Cursor, Read};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::catalog::state::Publish;
-use crate::config::{BUILT_IN_HUB_URL, Config, HubAddress};
+use crate::config::{BUILT_IN_HUB_URL, Config, HubAddress, Secret};
+use crate::hub::pool::BoolCallback;
 use crate::hub::tunnel::TlsSetup;
 
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(8);
@@ -19,7 +21,8 @@ pub struct HubClient {
     hub: HubAddress,
     replaced_roots: bool,
     switch_refused: std::sync::Once,
-    token: String,
+    token: Secret,
+    interrupted: BoolCallback,
     health_agent: ureq::Agent,
     heartbeat_agent: ureq::Agent,
 }
@@ -39,10 +42,16 @@ impl HubClient {
             hub: cfg.hub.clone(),
             replaced_roots: tls.ca_certificates().is_some(),
             switch_refused: std::sync::Once::new(),
-            token: cfg.token.expose().to_owned(),
+            token: Secret::from(cfg.token.expose()),
+            interrupted: Arc::new(|| false),
             health_agent: build_agent(tls, HEALTH_TIMEOUT, Some(HEALTH_TIMEOUT)),
             heartbeat_agent: build_agent(tls, HEARTBEAT_TIMEOUT, None),
         }
+    }
+
+    pub fn interrupted_by(mut self, interrupted: BoolCallback) -> Self {
+        self.interrupted = interrupted;
+        self
     }
 
     pub fn from_config(cfg: &Config) -> Result<Self, io::Error> {
@@ -100,7 +109,10 @@ impl HubClient {
             .and_then(|length| length.checked_add(suffix.len() as u64))
             .ok_or_else(|| self.transport("heartbeat body too large"))?;
         let file_reader: Box<dyn Read> = match file {
-            Some(file) => Box::new(file.take(file_len)),
+            Some(file) => Box::new(CatalogReader {
+                file: file.take(file_len),
+                interrupted: Arc::clone(&self.interrupted),
+            }),
             None => Box::new(io::empty()),
         };
         let reader = Cursor::new(prefix)
@@ -113,7 +125,7 @@ impl HubClient {
             .post(&url)
             .header("Content-Type", "application/json")
             .header("Content-Length", content_length.to_string())
-            .header("X-Donor-Token", &self.token)
+            .header("X-Donor-Token", self.token.expose())
             .header("User-Agent", "Vas3kDonor/1.2")
             .send(body)
             .map_err(|error| self.map_error(error))?;
@@ -171,10 +183,11 @@ impl HubClient {
 
     fn transport(&self, message: impl Into<String>) -> HubError {
         let message = message.into();
-        let message = if self.token.is_empty() {
+        let token = self.token.expose();
+        let message = if token.is_empty() {
             message
         } else {
-            message.replace(&self.token, "[redacted]")
+            message.replace(token, "[redacted]")
         };
         HubError::Transport(message)
     }
@@ -193,6 +206,22 @@ impl HubClient {
             return Err(self.transport("hub response body too large"));
         }
         Ok(bytes)
+    }
+}
+
+struct CatalogReader {
+    file: io::Take<File>,
+    interrupted: BoolCallback,
+}
+
+impl Read for CatalogReader {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if (self.interrupted)() {
+            return Err(io::Error::other(
+                "catalog upload ended by a stop or a pause",
+            ));
+        }
+        self.file.read(buffer)
     }
 }
 

@@ -24,6 +24,7 @@ use common::{TestCert, make_cert, server_config};
 
 const TOKEN: &str = "agent-proof-token";
 const FILE_SIZE: usize = 1_048_576 + 16;
+const STALLED_FILE_SIZE: u64 = 64 * 1024 * 1024;
 
 struct AgentShared {
     stop: AtomicBool,
@@ -36,6 +37,7 @@ struct AgentShared {
     reject_heartbeats: AtomicBool,
     catalog_seen: AtomicBool,
     hold: AtomicBool,
+    stall: AtomicBool,
     heartbeats: AtomicUsize,
     tunnels: AtomicUsize,
     transfer_bytes: AtomicU64,
@@ -71,6 +73,7 @@ impl AgentHub {
             reject_heartbeats: AtomicBool::new(false),
             catalog_seen: AtomicBool::new(false),
             hold: AtomicBool::new(hold),
+            stall: AtomicBool::new(false),
             heartbeats: AtomicUsize::new(0),
             tunnels: AtomicUsize::new(0),
             transfer_bytes: AtomicU64::new(0),
@@ -235,12 +238,19 @@ fn handle_connection(
     if shared.hold.load(Ordering::Acquire) {
         let command = format!(
             "{{\"op\":\"range\",\"kind\":\"movies\",\"path\":\"movie.mkv\",\"start\":0,\"end\":{}}}\n",
-            FILE_SIZE - 1
+            if shared.stall.load(Ordering::Acquire) {
+                STALLED_FILE_SIZE - 1
+            } else {
+                FILE_SIZE as u64 - 1
+            }
         );
         let _ = tls.write_all(command.as_bytes());
         let _ = tls.flush();
         let header = read_line(&mut tls);
         *lock(&shared.range_response) = Some(header);
+        while shared.stall.load(Ordering::Acquire) && !shared.stop.load(Ordering::Acquire) {
+            thread::sleep(Duration::from_millis(20));
+        }
         drain_counted(&mut tls, &shared);
         lock(&shared.sockets).remove(&id);
         return;
@@ -992,6 +1002,34 @@ fn paused_file_closes_tunnels_and_removal_resumes() {
     );
     let (status, _, _) = stop_agent(&mut child);
     assert!(status.success(), "agent exit status was {status}");
+}
+
+#[test]
+fn stop_does_not_wait_for_a_transfer_that_nobody_reads() {
+    let cert = make_cert();
+    let hub = AgentHub::start_hold(&cert);
+    hub.shared.stall.store(true, Ordering::Release);
+    let dirs = AgentDirs::new();
+    std::fs::File::options()
+        .write(true)
+        .open(dirs.movies.join("movie.mkv"))
+        .unwrap()
+        .set_len(STALLED_FILE_SIZE)
+        .unwrap();
+    let mut child = spawn_agent(&dirs, &hub, &cert, &[("LOG_LEVEL", "info")]);
+    assert!(
+        wait_until(|| hub.range_response().is_some(), Duration::from_secs(10)),
+        "transfer did not start"
+    );
+    thread::sleep(Duration::from_secs(1));
+    let stopping = Instant::now();
+    let (status, stdout, stderr) = stop_agent(&mut child);
+    let elapsed = stopping.elapsed();
+    let output = format!("{stdout}{stderr}");
+    assert!(status.success(), "agent exit status was {status}");
+    assert!(elapsed < Duration::from_secs(5), "stop took {elapsed:?}");
+    assert!(output.contains("stopped cleanly"), "{output}");
+    assert!(!output.contains("did not stop"), "{output}");
 }
 
 #[test]

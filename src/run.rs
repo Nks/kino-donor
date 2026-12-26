@@ -33,6 +33,7 @@ use crate::types::{Kind, ProbeOutcome, ProviderIds};
 
 pub(crate) const ROOT_REFUSED: &str = "refusing to run as root; set ALLOW_ROOT=1";
 const POOL_STOP_TIMEOUT: Duration = Duration::from_secs(8);
+const TRANSFER_STOP_GRACE: Duration = Duration::from_secs(1);
 
 pub fn run() -> ExitCode {
     if refuses_root() {
@@ -73,7 +74,8 @@ pub fn run() -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let client = Arc::new(HubClient::new(app.cfg.as_ref(), &tls));
+    let client =
+        Arc::new(HubClient::new(app.cfg.as_ref(), &tls).interrupted_by(upload_interrupted(&app)));
     let started_at = unix_now();
     let _status_file = StatusFile {
         dir: &app.cfg.tmpdir,
@@ -124,9 +126,9 @@ pub fn run() -> ExitCode {
     });
     let handler_app = Arc::clone(&app);
     let handler_active = Arc::clone(&active_tunnels);
-    let handle: TunnelHandler = Arc::new(move |tunnel, line| {
+    let handle: TunnelHandler = Arc::new(move |tunnel, line, accepted| {
         let id = handler_active.register(tunnel.closer());
-        let result = serve::handle_line(handler_app.as_ref(), tunnel, line);
+        let result = serve::handle_line(handler_app.as_ref(), tunnel, line, accepted);
         handler_active.unregister(id);
         let _ = result;
     });
@@ -163,14 +165,14 @@ pub fn run() -> ExitCode {
         Ok(handle) => handle,
         Err(error) => {
             log::warn!("cannot start heartbeat thread: {error}");
-            finish_shutdown(app.as_ref(), &pool);
+            finish_shutdown(app.as_ref(), &pool, &active_tunnels);
             return ExitCode::from(1);
         }
     };
 
     let housekeeping_handlers = HeartbeatHandlers::new(&heartbeat_shared);
     heartbeat::housekeeping(housekeeping_handlers.ctx(&heartbeat_shared));
-    if finish_shutdown(app.as_ref(), &pool) {
+    if finish_shutdown(app.as_ref(), &pool, &active_tunnels) {
         log::info!("Donor agent stopped cleanly");
     }
     ExitCode::SUCCESS
@@ -206,6 +208,11 @@ fn allow_root(value: Option<OsString>) -> bool {
         .and_then(|value| value.to_str())
         .and_then(parse_bool)
         .unwrap_or(false)
+}
+
+fn upload_interrupted(app: &Arc<App>) -> BoolCallback {
+    let app = Arc::clone(app);
+    Arc::new(move || app.stop.is_set() || app.usage.is_blocked())
 }
 
 fn start_line(app: &App) -> String {
@@ -463,9 +470,12 @@ impl HeartbeatHandlers {
     }
 }
 
-fn finish_shutdown(app: &App, pool: &PoolHandle) -> bool {
+fn finish_shutdown(app: &App, pool: &PoolHandle, active: &ActiveTunnels) -> bool {
     app.stop.request();
-    let stopped = pool.wait_stopped(POOL_STOP_TIMEOUT);
+    let stopped = pool.wait_stopped(TRANSFER_STOP_GRACE) || {
+        active.close_all();
+        pool.wait_stopped(POOL_STOP_TIMEOUT.saturating_sub(TRANSFER_STOP_GRACE))
+    };
     if !stopped {
         log::warn!("hub pool did not stop within 8 seconds");
     }
@@ -730,6 +740,33 @@ mod tests {
             assert!(!allow_root(Some(value.into())), "{value}");
         }
         assert!(!allow_root(None));
+    }
+
+    #[test]
+    fn a_stop_or_a_pause_interrupts_the_catalog_upload() {
+        let app = || {
+            let temp = tempfile::tempdir().unwrap();
+            let state = temp.path().join("state");
+            let (config, _) = Config::from_lookup(&|name| match name {
+                "DONOR_TOKEN" => Some("test-token".into()),
+                "STATE_DIR" => Some(state.clone().into_os_string()),
+                _ => None,
+            })
+            .unwrap();
+            (Arc::new(App::new(config).unwrap()), state, temp)
+        };
+        let (stopped, _, _temp) = app();
+        let interrupted = upload_interrupted(&stopped);
+        assert!(!interrupted());
+        stopped.stop.request();
+        assert!(interrupted());
+        let (paused, state, _temp) = app();
+        let interrupted = upload_interrupted(&paused);
+        assert!(!interrupted());
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(state.join("paused"), b"").unwrap();
+        paused.usage.tick();
+        assert!(interrupted());
     }
 
     #[test]
