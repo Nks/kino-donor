@@ -1,4 +1,5 @@
 use std::io;
+use std::sync::Arc;
 
 use crate::catalog::ignore::{Rule, parse_env};
 use crate::catalog::index::SharedIndex;
@@ -12,7 +13,7 @@ use crate::shutdown::Stop;
 use crate::usage::Usage;
 
 pub struct App {
-    pub cfg: Config,
+    pub cfg: Arc<Config>,
     pub roots: Roots,
     pub index: SharedIndex,
     pub state: StateDir,
@@ -27,8 +28,9 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(cfg: Config) -> io::Result<Self> {
-        let usage = Usage::open(&cfg)?;
+    pub fn new(cfg: impl Into<Arc<Config>>) -> io::Result<Self> {
+        let cfg = cfg.into();
+        let usage = Usage::open(cfg.as_ref())?;
         let state = StateDir::open(&cfg.state_dir)?;
         let index = SharedIndex::new();
         if let Some(loaded) = state.load_index() {
@@ -36,7 +38,7 @@ impl App {
         }
         let failures = FailureMemory::new();
         let rules = parse_env(&cfg.exclude_dirs);
-        let roots = Roots::open(&cfg);
+        let roots = Roots::open(cfg.as_ref());
         let limiter = RateLimiter::new(cfg.pledged_mbps, cfg.rate_limit_enabled);
         let throughput = Throughput::new();
         let transfers = Permits::new(cfg.max_active_transfers);
