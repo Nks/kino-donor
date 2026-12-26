@@ -57,9 +57,23 @@ These variables keep their names and their meaning:
 What changes:
 
 - **Old cache files are not imported.** The first scan reads the details of every film again. `ALLOWLIST_CACHE` is ignored with a warning. `PROBE_CACHE` only names a folder: its parent is the state folder when `STATE_DIR` is not set.
-- **Plex and Jellyfin databases are not searched for.** They are read only when `PLEX_DB` or `JELLYFIN_DB` names the file and you mount it. They are read again with every scan.
+- **Plex and Jellyfin databases are not searched for.** They are read only when `PLEX_DB` or `JELLYFIN_DB` names the file and you mount it, see below. They are read again with every scan.
 - **Wrong settings stop the start.** The Python agent used the default instead.
 - **The process is not root any more.** The image runs as 65532:65532 and `compose.yaml` as 1000:1000. As root the agent refuses to start, unless you set `ALLOW_ROOT=1`.
+
+To use a Plex database, mount the folder that holds it and name the file. Add this to the two lists in `compose.yaml`; a Jellyfin database works the same way with `JELLYFIN_DB`:
+
+```yaml
+    environment:
+      PLEX_DB: /plex/com.plexapp.plugins.library.db
+    volumes:
+      - type: bind
+        source: /srv/plex/databases
+        target: /plex
+        read_only: true
+```
+
+The database must be in a folder of its own inside the container, such as `/plex`. Directly in `/` it is refused, because the agent gives itself the right to read the whole folder around it.
 
 To pick `user:`, look at who owns the library:
 
@@ -69,7 +83,7 @@ ls -ln /srv/media/movies
 
 The third and fourth columns are the user and group number. Use a pair that can read the files and enter the folders, and give the token file to the same user. If the state volume was already used by another user, it must be writable for the new one.
 
-A file that this user cannot open is not published. The hub could ask for it and would only get errors, and the agent has no rights with which to get around the file's permissions.
+A file that this user cannot open is not published. The hub could ask for it and would only get errors, and the agent has no rights with which to get around the file's permissions. If the file was on the list before, it leaves the list at the next scan; until then a request for it is refused.
 
 ## Your limits
 
@@ -82,7 +96,7 @@ A file that this user cannot open is not published. The hub could ask for it and
 | Active hours | `ACTIVE_HOURS`, one or more windows in the time zone `TZ`. The end is not included. A window may cross midnight. `24:00` is the end of the day. A window that is empty, such as `08:00-08:00`, is refused. | empty, always | `ACTIVE_HOURS=01:00-08:00,22:00-24:00` |
 | Pause | `pause` takes the agent offline until `resume`, also over a restart. | not paused | `pause` |
 | Resume | `resume` ends the pause. A used-up quota or the active hours can still keep the agent offline. | | `resume` |
-| Stats | `stats` shows the traffic of today and this month with the limits, whether the agent serves or why not, active streams, speed, number of files and the last heartbeat. It says so when the agent is not running. | | `stats --json` |
+| Stats | `stats` shows the traffic of today and this month with the limits, whether the hub hears the agent or why not, active streams, speed, number of files and the last heartbeat. It says so when the agent is not running. | | `stats --json` |
 | Excluded folders | `EXCLUDE_DIRS`, names or paths separated by comma, semicolon or line break. Capital letters do not matter. | empty | `EXCLUDE_DIRS=Private,/Family/Videos` |
 | `.kinoignore` | A file in the library with rules for its folder and everything below. | none | see below |
 | Access log | `ACCESS_LOG` writes one line for each video or subtitle request: path, start, bytes, duration, speed and result. Refused requests are logged too. | `true` | `ACCESS_LOG=false` |
@@ -99,18 +113,28 @@ today: 12.35 GB of 50 GB
 this month: 12.35 GB of 600 GB
 active streams: 0
 observed speed: 0.0 Mbps
-files: 5 movies, 2 tv
-last heartbeat: 29 s ago
+files: 6 movies, 2 tv
+last heartbeat: 1 s ago
 ```
 
-The traffic in `stats` can be up to 60 seconds or 1 GB behind. `stats --json` prints the same for programs:
+The first line is one of these:
+
+| State | Meaning |
+| --- | --- |
+| `serving` | The hub answers the agent's heartbeats. |
+| `starting` | The first two heartbeat intervals after a start or a pause; the hub has not answered yet. |
+| `offline, reason: ...` | Something of yours keeps the agent offline: `owner` (you paused it), `daily_quota`, `monthly_quota`, `outside_hours` or `state_unwritable`. Several look like this: `offline, reasons: owner, daily_quota`. |
+| `not_connected, for 38 s` | Nothing of yours keeps it offline, but the hub has not answered for three heartbeat intervals, or not at all in the first two. See "Troubleshooting". |
+| `not_running` | No agent is running. |
+
+The traffic in `stats` can be up to 60 seconds or 1 GB behind. `stats --json` prints the same for programs. `reasons` holds all reasons, `reason` the first of them:
 
 ```sh
 docker compose exec kino-donor /kino-donor stats --json
 ```
 
 ```text
-{"state":"serving","reason":null,"usage":{"day_bytes":12345678901,"day_limit_bytes":50000000000,"month_bytes":12345678901,"month_limit_bytes":600000000000},"written_at":1798319327,"started_at":1798319297,"active_since":1798319297,"last_heartbeat_ok":1798319298,"interval_sec":60,"blocked":null,"active_streams":0,"observed_mbps":0.0,"movies":5,"tv":2,"version":"3.0.0"}
+{"state":"serving","reason":null,"reasons":[],"usage":{"day_bytes":12345678901,"day_limit_bytes":50000000000,"month_bytes":12345678901,"month_limit_bytes":600000000000},"written_at":1798320989,"started_at":1798320987,"active_since":1798320987,"last_heartbeat_ok":1798320988,"interval_sec":10,"blocked":[],"active_streams":0,"observed_mbps":0.0,"movies":6,"tv":2,"version":"3.0.0"}
 ```
 
 ```sh
@@ -135,6 +159,13 @@ state: serving
 state: offline, reason: daily_quota
 ```
 
+It waits up to 5 s for the agent. When the agent has not reported by then, the pause is ended all the same, and it prints:
+
+```text
+state: not_confirmed
+the agent has not confirmed yet that it goes on; ask stats in a moment
+```
+
 When you pause, when a quota is used up or outside the active hours, the agent sends no heartbeat, closes its connections and stops running transfers. It notices this within about a second. The container keeps running and counts as healthy.
 
 The quotas and the speed limit cover what is sent through the tunnels: video data, subtitles and error replies. Heartbeats, the upload of the film list and the overhead of TLS are not counted. The counters are in `STATE_DIR/usage.json` and are saved every minute, after each GB and at a normal stop; if the process is killed, the traffic since the last save is not counted. When a quota is set and the counters cannot be saved, the agent stops serving until they can.
@@ -152,7 +183,8 @@ A `.kinoignore` file has one rule per line:
 - `*` stands for any text, `?` for one character. Capital letters do not matter.
 - A line with only `*` hides everything in the folder.
 - An empty file hides its folder. In `MOVIES_DIR` or `TV_DIR` itself an empty file has no effect; use `*` there.
-- A file that cannot be used hides its folder, with a warning in the log. In `MOVIES_DIR` or `TV_DIR` itself it hides all of that library. This happens when the file cannot be read, is larger than 256 KB, has more than 1,000 rules, or has a rule longer than 1,024 characters.
+- A file that cannot be used hides its folder, with a warning in the log. In `MOVIES_DIR` or `TV_DIR` itself it hides all of that library. This happens when the file cannot be read, is larger than 256 KB, has more than 1,000 rules, or has a rule longer than 1,024 characters, or when all rules in use need more than 32 MB of memory.
+- Rules that take too long to compare with a path, more than 10,000,000 steps for all rules together, hide that path, with a warning in the log. This also holds for `EXCLUDE_DIRS`. A thousand ordinary rules stay far below that.
 
 The rules are checked again at every request, so a new rule stops playback at once. The list at the hub changes after the next check of the folders (`MTIME_CHECK_INTERVAL_SEC`, one hour) or a restart. A change of `EXCLUDE_DIRS` needs a restart. After a restart the agent sends no list until a new scan has ended, so a name that you have just excluded is not sent again from the old list.
 
@@ -170,7 +202,7 @@ Some things are never published: files other than mkv, mp4, m4v, avi, ts, webm a
 After a lost connection the agent always waits before it connects again, and the waits are random, so that all donors do not return at the same moment:
 
 - When connecting fails, it tries one connection at a time. The wait starts at `POOL_BACKOFF_BASE_SEC` (1 s) and doubles up to `POOL_BACKOFF_MAX_SEC` (60 s); each wait is a random 50 to 100 % of that. It goes back to the start only after a connection has lasted 5 s or carried a command.
-- When the hub drops the idle connections, for example at a restart, the agent waits a random time of up to 3 s and opens one connection. When that works, the others follow one by one with random gaps. If the hub drops them again within two minutes, the longest wait doubles each time, up to `POOL_BACKOFF_MAX_SEC`.
+- When the hub drops the idle connections, for example at a restart, the agent waits a random time of up to 3 s and opens one connection. When that works, the others follow one by one with random gaps. If the hub drops connections again that are less than 45 s old, the longest wait doubles each time, up to `POOL_BACKOFF_MAX_SEC`; after a dropped connection that lasted 45 s or longer, or after two quiet minutes, it is 3 s again. Connections that the agent itself ends after 260 s without a command are also replaced one by one with random gaps.
 - When the hub refuses the token, the agent waits `AUTH_REVOKED_RETRY_SEC` (300 s) and up to 20 % more.
 - When a heartbeat fails, the next one follows after `HEARTBEAT_INTERVAL_SEC` (60 s) and up to 20 % more.
 
@@ -236,7 +268,7 @@ Landlock is a part of the Linux kernel with which a program gives up rights for 
 
 ## All variables
 
-An empty value means the default. Times are in seconds. A value that cannot be read stops the start with exit code 2; a number outside its range is moved to the nearest limit, with a warning. Switches take `1`/`0`, `true`/`false`, `yes`/`no` and `on`/`off`.
+An empty value means the default. Times are in seconds. A value that cannot be read stops the start with exit code 2; a number outside its range is moved to the nearest limit, with a warning. No folder or file setting can be `/` itself, and the files in `PLEX_DB`, `JELLYFIN_DB` and `PROBE_CACHE` cannot be directly in `/`; this also stops the start. Switches take `1`/`0`, `true`/`false`, `yes`/`no` and `on`/`off`.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
@@ -269,8 +301,8 @@ An empty value means the default. Times are in seconds. A value that cannot be r
 | `PAUSED_CATALOG_RETRY_SEC` | `600` | Wait before the list is offered again while the hub has the donor paused, at least 60. |
 | `ROOT_MISSING_GRACE_SEC` | `21600` | How long the last list is kept when `MOVIES_DIR` or `TV_DIR` is missing, unreadable or without any video. |
 | `SCAN_YIELD_TO_STREAMS` | `true` | Slow the scan down while transfers run. |
-| `PLEX_DB` | not set | Plex database, read for film numbers with every scan. |
-| `JELLYFIN_DB` | not set | Jellyfin database, read for film numbers with every scan. |
+| `PLEX_DB` | not set | Plex database, read for film numbers with every scan. Mount it in a folder of its own, such as `/plex`, not directly in `/`. |
+| `JELLYFIN_DB` | not set | Jellyfin database, read for film numbers with every scan. Mount it in a folder of its own, such as `/jellyfin`, not directly in `/`. |
 | `PROBE_TIMEOUT_SEC` | `20` | Time limit for one run of `ffprobe`, at least 1. |
 | `PROBE_FAIL_RETRY_SEC` | `600` | Wait before a film whose details could not be read is tried again, at least 30. |
 | `PROBE_CACHE_FLUSH_EVERY` | `25` | Films read between two saves during a scan, at least 1. |
@@ -326,20 +358,13 @@ The exit code is 0 when the agent would start and 1 when it would not; the last 
 
 ### scan
 
-It goes through the library once with the real rules and prints every path that would be published, with its size in bytes, then what is left out and why, then totals. It writes nothing to `STATE_DIR` and does not need the token. The exit code is 1 when something could not be read.
+It goes through the library once with the real rules and prints, for the films and then for the series, first what is left out and why, then every path that would be published, with its size in bytes. The totals come last. It writes nothing to `STATE_DIR` and does not need the token. The exit code is 1 when something could not be read, also when a `.kinoignore` cannot be read or is too large, or when a link cannot be examined. A link that is only broken is no error.
 
 ```sh
 docker compose exec kino-donor /kino-donor scan
 ```
 
 ```text
-publish	movies	4200000000	Arrival at Dawn (2019)/Arrival at Dawn (2019).mkv
-publish	movies	1500000000	Boats.mp4
-publish	movies	700000000	Kids/Moon Garden.mkv
-publish	movies	1500000000	Paper Boats (2007).mp4
-publish	movies	700000000	odd\nname.mkv
-publish	tv	950000000	Harbour Lights/Season 01/Harbour Lights S01E01.mkv
-publish	tv	910000000	Harbour Lights/Season 01/Harbour Lights S01E02.mkv
 exclude	movies	hidden, sample, extras or system name	.trash/
 exclude	movies	hidden, sample, extras or system name	Arrival at Dawn (2019)/Arrival at Dawn-sample.mkv
 exclude	movies	not a video file	Arrival at Dawn (2019)/poster.jpg
@@ -350,8 +375,16 @@ exclude	movies	link to an excluded file	Kids/party.mkv
 exclude	movies	EXCLUDE_DIRS	Private/
 exclude	movies	smaller than 1 MiB	half-copied.mkv
 exclude	movies	link is broken, absolute or leaves the library	passwd.mkv
+publish	movies	4200000000	Arrival at Dawn (2019)/Arrival at Dawn (2019).mkv
+publish	movies	1500000000	Boats.mp4
+publish	movies	700000000	Kids/Moon Garden.mkv
+publish	movies	1500000000	Paper Boats (2007).mp4
+publish	movies	700000000	Sunset\u202egpj.mkv
+publish	movies	700000000	odd\nname.mkv
 exclude	tv	hidden, sample, extras or system name	Harbour Lights/Extras/
-total	publish	7	10460000000 bytes
+publish	tv	950000000	Harbour Lights/Season 01/Harbour Lights S01E01.mkv
+publish	tv	910000000	Harbour Lights/Season 01/Harbour Lights S01E02.mkv
+total	publish	8	11160000000 bytes
 total	exclude	2	.kinoignore
 total	exclude	1	EXCLUDE_DIRS
 total	exclude	3	hidden, sample, extras or system name
@@ -385,12 +418,14 @@ You then have to change it by hand for every update. The signature says where th
 
 ## Troubleshooting
 
-- **The library is empty or films are missing.** Run `check-config` and `scan`. Most often the user in `user:` cannot read the files or enter a folder, or the disk was mounted after the container had started; then restart the container. When a mounted folder disappears, the last list is kept for six hours (`ROOT_MISSING_GRACE_SEC`).
+- **Is the list sent?** After each scan the log has a line such as `Catalog scan finished: 8 media files in 12.3s`, and after a new list has reached the hub `Published catalog (8 files, RTT 41.2 ms)`. The first scan of a large library takes long, because it reads the details of every film; until it ends there is no list to send. `Hub paused catalog ingest` means that the hub does not take the list now; the agent offers it again later.
+- **The library is empty or films are missing.** Look at the number of files in `Catalog scan finished`, and run `check-config` and `scan`. The log also names what is wrong: `no media root is mounted yet`, `media root movies missing or empty`, `unreadable media path` or `ignoring unusable .kinoignore`. Most often the user in `user:` cannot read the files or enter a folder, or the disk was mounted after the container had started; then restart the container. When a mounted folder disappears, the last list is kept for six hours (`ROOT_MISSING_GRACE_SEC`).
 - **The container restarts again and again and the log says that the application state could not be opened.** `STATE_DIR` must be writable for the user in `user:`. This happens when the state volume was used by another user before. Change its owner or use a new volume; a new volume means a new scan and counters at zero.
 - **The state becomes unwritable later**, for example on a full disk. With a quota set the agent goes offline until it can write again; `stats` names the reason.
+- **`stats` says `not_connected`.** The log says why: `Heartbeat failed` and `hub tunnel connect failed` give the error, for example when the hub is down or its name cannot be found. The agent keeps trying; `hub tunnel connected after recovery` shows that it is back. `hub authentication rejected` is the next point.
 - **401 or 403.** The hub refuses the token. Check that `donor_token.txt` holds the current token and nothing else, and that `user:` can read it. After a change run `docker compose up -d --force-recreate`. The agent tries again by itself after about five minutes.
 - **An old NAS kernel without Landlock.** With `LANDLOCK=auto` the agent runs, and `check-config` and the `landlock:` line in the log show what is missing. The container's limits and seccomp stay. `LANDLOCK=require` does not start on such a kernel.
-- **Exit code 2 at the start.** A setting has a value that cannot be read; the message names the variable and the reason.
+- **Exit code 2 at the start.** A setting has a value that cannot be read or is not allowed; the message names the variable and the reason.
 
 ## Build it yourself
 
