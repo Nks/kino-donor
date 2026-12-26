@@ -45,7 +45,7 @@ pub type SendHandler =
     dyn Fn(&Heartbeat, Option<&Publish>) -> Result<HeartbeatReply, HubError> + Send + Sync;
 pub type RttHandler = dyn Fn() -> Result<f64, HubError> + Send + Sync;
 pub type PublishHandler = dyn Fn() -> Option<Publish> + Send + Sync;
-pub type BlockedHandler = dyn Fn() -> Option<PauseReason> + Send + Sync;
+pub type BlockedHandler = dyn Fn() -> Vec<PauseReason> + Send + Sync;
 pub type TickHandler = dyn Fn() + Send + Sync;
 pub type StreamsHandler = dyn Fn() -> usize + Send + Sync;
 pub type CountsHandler = dyn Fn() -> (usize, usize) + Send + Sync;
@@ -189,7 +189,8 @@ impl CatalogSend {
 }
 
 struct HousekeepingState {
-    blocked: Option<PauseReason>,
+    blocked: Vec<PauseReason>,
+    last_heartbeat_ok: Option<u64>,
     active_since: u64,
     started_at: u64,
     next_usage_tick: Instant,
@@ -200,6 +201,7 @@ impl HousekeepingState {
     fn new(ctx: &HeartbeatCtx<'_>, started: Instant) -> Self {
         Self {
             blocked: (ctx.usage_blocked)(),
+            last_heartbeat_ok: ctx.shared.last_heartbeat_ok(),
             active_since: ctx.started_at,
             started_at: ctx.started_at,
             next_usage_tick: later(started, period(ctx.settings.usage_tick_interval)),
@@ -213,9 +215,9 @@ impl HousekeepingState {
             written_at: unix_now(),
             started_at: self.started_at,
             active_since: self.active_since,
-            last_heartbeat_ok: ctx.shared.last_heartbeat_ok(),
+            last_heartbeat_ok: self.last_heartbeat_ok,
             interval_sec: ctx.settings.heartbeat_interval.as_secs(),
-            blocked: self.blocked,
+            blocked: self.blocked.clone(),
             active_streams: count_u64((ctx.active_streams)()),
             observed_mbps: observed_mbps(ctx).unwrap_or(0.0),
             movies: count_u64(movies),
@@ -225,15 +227,17 @@ impl HousekeepingState {
         (ctx.status_writer)(&status);
     }
 
-    fn refresh_blocked(&mut self, ctx: &HeartbeatCtx<'_>) {
+    fn refresh(&mut self, ctx: &HeartbeatCtx<'_>) {
         let blocked = (ctx.usage_blocked)();
-        if blocked == self.blocked {
+        let last_heartbeat_ok = ctx.shared.last_heartbeat_ok();
+        if blocked == self.blocked && last_heartbeat_ok == self.last_heartbeat_ok {
             return;
         }
-        if self.blocked.is_some() && blocked.is_none() {
+        if !self.blocked.is_empty() && blocked.is_empty() {
             self.active_since = unix_now();
         }
         self.blocked = blocked;
+        self.last_heartbeat_ok = last_heartbeat_ok;
         self.write_status(ctx);
         self.next_status = later(Instant::now(), period(ctx.settings.status_interval));
     }
@@ -276,12 +280,12 @@ pub fn housekeeping(ctx: HeartbeatCtx<'_>) {
     state.write_status(&ctx);
     state.next_status = later(Instant::now(), period(ctx.settings.status_interval));
     while !ctx.stop.is_set() {
-        state.refresh_blocked(&ctx);
+        state.refresh(&ctx);
         let now = Instant::now();
         if now >= state.next_usage_tick {
             (ctx.usage_tick)();
             state.next_usage_tick = later(Instant::now(), period(ctx.settings.usage_tick_interval));
-            state.refresh_blocked(&ctx);
+            state.refresh(&ctx);
         }
         if ctx.stop.is_set() {
             break;
@@ -306,7 +310,7 @@ pub fn beats(ctx: HeartbeatCtx<'_>) {
     let mut state = BeatState::new(started);
     while !ctx.stop.is_set() {
         let now = Instant::now();
-        if (ctx.usage_blocked)().is_some() {
+        if !(ctx.usage_blocked)().is_empty() {
             state.blocked = true;
         } else if state.blocked {
             state.blocked = false;
@@ -366,7 +370,7 @@ fn perform_beat(ctx: &HeartbeatCtx<'_>, state: &mut BeatState) {
     if ctx.stop.is_set() {
         return;
     }
-    if (ctx.usage_blocked)().is_some() {
+    if !(ctx.usage_blocked)().is_empty() {
         state.blocked = true;
         return;
     }

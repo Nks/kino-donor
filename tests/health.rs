@@ -9,7 +9,7 @@
 
 use std::fs;
 
-use kino_donor::health::{self, Status};
+use kino_donor::health::{self, Connection, Status};
 use kino_donor::usage::PauseReason;
 use tempfile::tempdir;
 
@@ -20,7 +20,7 @@ fn status() -> Status {
         active_since: 9_000,
         last_heartbeat_ok: None,
         interval_sec: 60,
-        blocked: None,
+        blocked: Vec::new(),
         active_streams: 2,
         observed_mbps: 12.5,
         movies: 40,
@@ -32,7 +32,7 @@ fn status() -> Status {
 #[test]
 fn verdict_blocked_is_healthy_with_a_stale_heartbeat() {
     let mut value = status();
-    value.blocked = Some(PauseReason::Owner);
+    value.blocked = vec![PauseReason::Owner];
     value.last_heartbeat_ok = Some(9_000);
     assert!(health::verdict(&value, 10_060).is_ok());
 }
@@ -40,7 +40,7 @@ fn verdict_blocked_is_healthy_with_a_stale_heartbeat() {
 #[test]
 fn verdict_stale_written_at_is_unhealthy_even_when_blocked() {
     let mut value = status();
-    value.blocked = Some(PauseReason::Owner);
+    value.blocked = vec![PauseReason::Owner];
     assert!(health::verdict(&value, 10_120).is_ok());
     assert!(health::verdict(&value, 10_121).is_err());
 }
@@ -75,7 +75,7 @@ fn verdict_missing_heartbeat_after_startup_is_unhealthy() {
 #[test]
 fn verdict_future_written_at_over_grace_is_unhealthy() {
     let mut value = status();
-    value.blocked = Some(PauseReason::Owner);
+    value.blocked = vec![PauseReason::Owner];
     value.written_at = 10_120;
     assert!(health::verdict(&value, 10_000).is_ok());
     value.written_at = 10_121;
@@ -108,7 +108,7 @@ fn write_and_read_round_trip() {
     let dir = directory.path().join("tmp");
     let mut value = status();
     value.last_heartbeat_ok = Some(9_950);
-    value.blocked = Some(PauseReason::DailyQuota);
+    value.blocked = vec![PauseReason::Owner, PauseReason::DailyQuota];
     health::write(&dir, &value).unwrap();
     assert_eq!(health::read(&dir).unwrap(), value);
     let names: Vec<String> = fs::read_dir(&dir)
@@ -119,7 +119,7 @@ fn write_and_read_round_trip() {
     let raw = fs::read_to_string(dir.join("status.json")).unwrap();
     assert!(raw.contains("\"written_at\":10000"));
     assert!(raw.contains("\"active_since\":9000"));
-    assert!(raw.contains("\"blocked\":\"daily_quota\""));
+    assert!(raw.contains("\"blocked\":[\"owner\",\"daily_quota\"]"));
 }
 
 #[test]
@@ -169,4 +169,28 @@ fn read_reports_a_missing_file() {
     let directory = tempdir().unwrap();
     let error = health::read(directory.path()).unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+}
+
+#[test]
+fn connection_needs_a_heartbeat_since_the_agent_became_active() {
+    for (active_since, last_heartbeat_ok, now, expected) in [
+        (9_000, None, 9_120, Connection::Starting),
+        (9_000, None, 9_121, Connection::Lost { seconds: 121 }),
+        (9_000, Some(9_001), 9_002, Connection::Connected),
+        (1_000, Some(9_000), 9_179, Connection::Connected),
+        (1_000, Some(9_000), 9_180, Connection::Lost { seconds: 180 }),
+        (9_100, Some(9_050), 9_110, Connection::Starting),
+        (9_100, Some(9_099), 9_110, Connection::Connected),
+        (9_000, Some(5_000), 9_300, Connection::Lost { seconds: 300 }),
+        (9_900, Some(9_000), 9_010, Connection::Connected),
+    ] {
+        let mut value = status();
+        value.active_since = active_since;
+        value.last_heartbeat_ok = last_heartbeat_ok;
+        assert_eq!(
+            value.connection(now),
+            expected,
+            "active since {active_since}, heartbeat {last_heartbeat_ok:?}, now {now}"
+        );
+    }
 }
