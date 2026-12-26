@@ -480,6 +480,11 @@ fn resume_names_everything_that_still_blocks() {
         ),
         (
             vec![("DAILY_LIMIT_GB", "3")],
+            &["returning"],
+            "state: offline, reason: returning",
+        ),
+        (
+            vec![("DAILY_LIMIT_GB", "3")],
             &["state_unwritable"],
             "state: offline, reason: state_unwritable",
         ),

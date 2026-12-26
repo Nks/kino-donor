@@ -10,12 +10,15 @@ use jiff::{Timestamp, civil::Date, tz::TimeZone};
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
+use crate::heartbeat::random_fraction;
 
 const REASON_OWNER: u8 = 1;
 const REASON_DAILY: u8 = 2;
 const REASON_MONTHLY: u8 = 4;
 const REASON_OUTSIDE: u8 = 8;
 const REASON_STATE: u8 = 16;
+const REASON_RETURNING: u8 = 32;
+const RETURN_SPREAD: Duration = Duration::from_secs(60);
 const FLUSH_INTERVAL: Duration = Duration::from_secs(60);
 const FLUSH_RETRY: Duration = Duration::from_secs(10);
 const FLUSH_BYTES: u64 = 1_000_000_000;
@@ -31,6 +34,10 @@ pub trait Clock: Send + Sync {
     fn instant(&self) -> Instant {
         Instant::now()
     }
+
+    fn random(&self) -> f64 {
+        random_fraction()
+    }
 }
 
 struct SystemClock;
@@ -45,6 +52,7 @@ impl Clock for SystemClock {
 pub struct ManualClock {
     now: Arc<Mutex<Timestamp>>,
     instant: Arc<Mutex<Instant>>,
+    random: Arc<Mutex<f64>>,
 }
 
 impl ManualClock {
@@ -52,11 +60,16 @@ impl ManualClock {
         Self {
             now: Arc::new(Mutex::new(now)),
             instant: Arc::new(Mutex::new(Instant::now())),
+            random: Arc::new(Mutex::new(0.0)),
         }
     }
 
     pub fn set(&self, now: Timestamp) {
         *lock(&self.now) = now;
+    }
+
+    pub fn set_random(&self, random: f64) {
+        *lock(&self.random) = random;
     }
 
     pub fn advance(&self, duration: Duration) {
@@ -74,6 +87,10 @@ impl Clock for ManualClock {
 
     fn instant(&self) -> Instant {
         *lock(&self.instant)
+    }
+
+    fn random(&self) -> f64 {
+        *lock(&self.random)
     }
 }
 
@@ -154,6 +171,7 @@ pub enum PauseReason {
     DailyQuota,
     MonthlyQuota,
     OutsideHours,
+    Returning,
 }
 
 impl PauseReason {
@@ -164,6 +182,7 @@ impl PauseReason {
             Self::MonthlyQuota => "monthly_quota",
             Self::OutsideHours => "outside_hours",
             Self::StateUnwritable => "state_unwritable",
+            Self::Returning => "returning",
         }
     }
 }
@@ -188,6 +207,8 @@ struct State {
     unflushed: u64,
     last_attempt: Instant,
     flush_failed: bool,
+    return_spread: bool,
+    return_at: Option<Instant>,
 }
 
 impl Usage {
@@ -243,6 +264,8 @@ impl Usage {
                 unflushed: 0,
                 last_attempt: start,
                 flush_failed: unreadable,
+                return_spread: false,
+                return_at: None,
             }),
             write_lock: Mutex::new(()),
             memory_only: unreadable,
@@ -271,8 +294,8 @@ impl Usage {
                 usage.state_dir.display()
             );
             let now = usage.clock.now();
-            let state = lock(&usage.state);
-            usage.refresh(&state, now);
+            let mut state = lock(&usage.state);
+            usage.refresh(&mut state, now);
             drop(state);
             return Ok(usage);
         }
@@ -302,15 +325,15 @@ impl Usage {
         }
         state.unflushed = state.unflushed.saturating_add(bytes);
         prune(&mut state.days, Some(key.as_str()));
-        self.refresh(&state, now);
+        self.refresh(&mut state, now);
     }
 
     pub fn tick(&self) {
         let instant = self.clock.instant();
         let should_write = {
-            let state = lock(&self.state);
+            let mut state = lock(&self.state);
             let now = self.clock.now();
-            self.refresh(&state, now);
+            self.refresh(&mut state, now);
             self.due(&state, instant)
         };
         if should_write && let Err(error) = self.write(instant) {
@@ -363,7 +386,7 @@ impl Usage {
         state.flush_failed = result.is_err();
         state.last_attempt = instant;
         let now = self.clock.now();
-        self.refresh(&state, now);
+        self.refresh(&mut state, now);
         result
     }
 
@@ -378,7 +401,7 @@ impl Usage {
         state.unflushed > 0 && (state.unflushed >= FLUSH_BYTES || elapsed >= FLUSH_INTERVAL)
     }
 
-    fn refresh(&self, state: &State, now: Timestamp) {
+    fn refresh(&self, state: &mut State, now: Timestamp) {
         let zoned = now.to_zoned(self.timezone.clone());
         let (day_bytes, month_bytes) = day_month_bytes(&state.days, zoned.date());
         let minute = zoned.hour() as u32 * 60 + zoned.minute() as u32;
@@ -399,6 +422,23 @@ impl Usage {
         for (enabled, mask) in checks {
             if enabled {
                 bits |= mask;
+            }
+        }
+        if bits & REASON_OWNER != 0 {
+            state.return_spread = false;
+            state.return_at = None;
+        } else if bits & (REASON_DAILY | REASON_MONTHLY | REASON_OUTSIDE) != 0 {
+            state.return_spread = true;
+            state.return_at = None;
+        } else if bits == 0 && state.return_spread {
+            let instant = self.clock.instant();
+            let wait = RETURN_SPREAD.mul_f64(self.clock.random().clamp(0.0, 1.0));
+            let at = *state.return_at.get_or_insert(later(instant, wait));
+            if instant < at {
+                bits = REASON_RETURNING;
+            } else {
+                state.return_spread = false;
+                state.return_at = None;
             }
         }
         self.reasons.store(bits, Ordering::Release);
@@ -519,6 +559,10 @@ fn day_month_bytes(days: &BTreeMap<String, u64>, date: Date) -> (u64, u64) {
     (day_bytes, month_bytes)
 }
 
+fn later(instant: Instant, wait: Duration) -> Instant {
+    instant.checked_add(wait).unwrap_or(instant)
+}
+
 fn quota_reached(bytes: u64, limit: f64) -> bool {
     limit > 0.0 && limit.is_finite() && bytes as f64 >= limit * BYTES_PER_GB
 }
@@ -530,6 +574,7 @@ fn reasons_from_bits(bits: u8) -> impl Iterator<Item = PauseReason> {
         (REASON_DAILY, PauseReason::DailyQuota),
         (REASON_MONTHLY, PauseReason::MonthlyQuota),
         (REASON_OUTSIDE, PauseReason::OutsideHours),
+        (REASON_RETURNING, PauseReason::Returning),
     ]
     .into_iter()
     .filter(move |(mask, _)| bits & mask != 0)

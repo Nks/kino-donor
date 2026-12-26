@@ -54,7 +54,7 @@ struct FailureKey {
 struct FailureEntry {
     at: Instant,
     cost: Duration,
-    error: &'static str,
+    error: Option<&'static str>,
 }
 
 #[derive(Debug, Default)]
@@ -79,7 +79,7 @@ impl FailureMemory {
         lock(&self.entries).is_empty()
     }
 
-    fn cached(&self, key: &FailureKey, retry: Duration) -> Option<&'static str> {
+    fn cached(&self, key: &FailureKey, retry: Duration) -> Option<Option<&'static str>> {
         let mut entries = lock(&self.entries);
         let entry = entries.get(key)?;
         if entry.at.elapsed() < retry.max(entry.cost.saturating_mul(FAILURE_COST_FACTOR)) {
@@ -89,7 +89,7 @@ impl FailureMemory {
         None
     }
 
-    fn remember(&self, key: FailureKey, error: &'static str, cost: Duration) {
+    fn remember(&self, key: FailureKey, error: Option<&'static str>, cost: Duration) {
         let mut entries = lock(&self.entries);
         if entries.len() >= FAILURE_CACHE_MAX {
             entries.clear();
@@ -399,13 +399,8 @@ fn collect(
         mtime_ns: opened.mtime_ns,
         size: opened.size,
     };
-    if let Some(error) = ctx.failures.cached(&key, ctx.config.sub_fail_retry) {
-        let error = match error {
-            "ffmpeg_timeout" => "cached_ffmpeg_timeout",
-            "ffmpeg_failed" => "cached_ffmpeg_failed",
-            _ => error,
-        };
-        return Ok(error_reply(error, tracks));
+    if let Some(result) = ctx.failures.cached(&key, ctx.config.sub_fail_retry) {
+        return Ok(remembered_reply(result, tracks));
     }
     if (ctx.is_stopped)() {
         return Err(SubsError::Stopped);
@@ -416,6 +411,9 @@ fn collect(
             Err(SlotError::Stopped) => return Err(SubsError::Stopped),
             Err(SlotError::Busy) => return Ok(error_reply("busy", tracks)),
         };
+    if let Some(result) = ctx.failures.cached(&key, ctx.config.sub_fail_retry) {
+        return Ok(remembered_reply(result, tracks));
+    }
     let (wanted, wanted_left_out) = match run_ffprobe(ctx, &slot, opened.file, &target.rel)? {
         Ok(wanted) => wanted,
         Err(error) => return Ok(error_reply(error, tracks)),
@@ -490,46 +488,32 @@ fn collect(
         },
     };
     let started = Instant::now();
-    let output = match sandbox::run(&slot, spec, ctx.config.landlock, ctx.is_stopped) {
-        Ok(output) => output,
+    let result = sandbox::run(&slot, spec, ctx.config.landlock, ctx.is_stopped);
+    let cost = started.elapsed();
+    let (error, stderr) = match result {
         Err(ChildError::Stopped) => return Err(SubsError::Stopped),
-        Err(error) => {
-            let cached = matches!(error, ChildError::Timeout | ChildError::OutputTooLarge);
-            let error_name = match error {
-                ChildError::Timeout => "ffmpeg_timeout",
-                ChildError::Spawn | ChildError::Stopped => "ffmpeg_error",
-                ChildError::OutputTooLarge => "ffmpeg_failed",
-            };
-            warn_failure("ffmpeg", &target.rel, error_name, "");
-            if cached {
-                return Ok(fail_cached(
-                    ctx,
-                    &key,
-                    error_name,
-                    started.elapsed(),
-                    tracks,
-                ));
-            }
-            return Ok(error_reply(error_name, tracks));
+        Err(ChildError::Spawn) => {
+            warn_failure("ffmpeg", &target.rel, "ffmpeg_error", "");
+            return Ok(error_reply("ffmpeg_error", tracks));
         }
+        Ok(output) if output.set_up_failed => {
+            warn_failure("ffmpeg", &target.rel, "ffmpeg_error", &output.stderr_tail);
+            return Ok(error_reply("ffmpeg_error", tracks));
+        }
+        Err(ChildError::Timeout) => (Some("ffmpeg_timeout"), String::new()),
+        Err(ChildError::OutputTooLarge) => (Some("ffmpeg_failed"), String::new()),
+        Ok(output) if !output.status_ok => (Some("ffmpeg_failed"), output.stderr_tail),
+        Ok(_) => (None, String::new()),
     };
-    if output.set_up_failed {
-        warn_failure("ffmpeg", &target.rel, "ffmpeg_error", &output.stderr_tail);
-        return Ok(error_reply("ffmpeg_error", tracks));
-    }
-    if !output.status_ok {
-        warn_failure("ffmpeg", &target.rel, "ffmpeg_failed", &output.stderr_tail);
-        return Ok(fail_cached(
-            ctx,
-            &key,
-            "ffmpeg_failed",
-            started.elapsed(),
-            tracks,
-        ));
+    if let Some(error) = error {
+        warn_failure("ffmpeg", &target.rel, error, &stderr);
+        ctx.failures.remember(key, Some(error), cost);
+        return Ok(error_reply(error, tracks));
     }
     if (ctx.is_stopped)() {
         return Err(SubsError::Stopped);
     }
+    let mut delivered = false;
     for (path, wanted) in output_tracks {
         let Ok(metadata) = std::fs::symlink_metadata(&path) else {
             *left_out += 1;
@@ -542,7 +526,7 @@ fn collect(
         if metadata.len() == 0 {
             continue;
         }
-        if metadata.len() <= 8 || metadata.len() > max_track_bytes as u64 {
+        if metadata.len() <= 8 {
             *left_out += 1;
             continue;
         }
@@ -550,10 +534,19 @@ fn collect(
             *left_out += 1;
             continue;
         };
+        let fits = usize::try_from(metadata.len()).is_ok_and(|size| {
+            size <= max_track_bytes && total_bytes.saturating_add(size) <= MAX_SUB_TOTAL_BYTES
+        });
+        if !fits {
+            delivered = true;
+            *left_out += 1;
+            continue;
+        }
         let Some(raw) = read_capped(file, metadata.len(), 9, max_track_bytes, total_bytes) else {
             *left_out += 1;
             continue;
         };
+        delivered = true;
         let track = SubTrack {
             ext: wanted.ext,
             lang: wanted.lang,
@@ -566,6 +559,9 @@ fn collect(
         if !add_track(&mut tracks, &mut total_bytes, track, raw) {
             *left_out += 1;
         }
+    }
+    if !delivered {
+        ctx.failures.remember(key, None, cost);
     }
     Ok(ok_reply(tracks))
 }
@@ -610,15 +606,12 @@ fn error_reply(error: &'static str, tracks: Vec<SubTrack>) -> SubsReply {
     }
 }
 
-fn fail_cached(
-    ctx: &SubsCtx<'_>,
-    key: &FailureKey,
-    error: &'static str,
-    cost: Duration,
-    tracks: Vec<SubTrack>,
-) -> SubsReply {
-    ctx.failures.remember(key.clone(), error, cost);
-    error_reply(error, tracks)
+fn remembered_reply(result: Option<&'static str>, tracks: Vec<SubTrack>) -> SubsReply {
+    match result {
+        None => ok_reply(tracks),
+        Some("ffmpeg_timeout") => error_reply("cached_ffmpeg_timeout", tracks),
+        Some(_) => error_reply("cached_ffmpeg_failed", tracks),
+    }
 }
 
 fn run_ffprobe(

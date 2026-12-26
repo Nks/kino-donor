@@ -58,6 +58,12 @@ dd if=/dev/urandom of="$MEDIA/movies/uncatalogued.mkv" bs=128 count=1 2>/dev/nul
 ln -s /outside/secret.mkv "$MEDIA/movies/escape.mkv"
 dd if=/dev/urandom of="$MEDIA/movies/large.mkv" bs=1048576 count=200 2>/dev/null
 
+ffmpeg -nostdin -hide_banner -loglevel error \
+    -f lavfi -i 'testsrc2=size=320x240:rate=15:duration=4' -i /tmp/e2e-sub-one.srt \
+    -map 0 -map 1 -c:v libx264 -preset ultrafast -pix_fmt yuv420p -c:s srt \
+    -f matroska pipe:1 > "$MEDIA/movies/slow.mkv"
+truncate -s 8G "$MEDIA/movies/slow.mkv"
+
 MEDIA_ROOT="$MEDIA" FIXTURES_DIR="$FIXTURES" python3 - <<'PY'
 import hashlib
 import json
@@ -113,6 +119,8 @@ large_size = large.stat().st_size
 if large_size != 200 * 1024 * 1024:
     raise SystemExit("large random file has the wrong size")
 catalog.append({"kind": "movies", "rel_path": "large.mkv", "size": large_size})
+slow_size = (root / "movies" / "slow.mkv").stat().st_size
+catalog.append({"kind": "movies", "rel_path": "slow.mkv", "size": slow_size})
 manifest = {
     "catalog": catalog,
     "partial": {
