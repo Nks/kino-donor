@@ -23,6 +23,7 @@ pub const JOURNAL_FILE: &str = "journal.v1.jsonl";
 
 const MAX_LINE: usize = 64 * 1024;
 const MAX_META: u64 = 4 * 1024;
+const OFFSET_MASK: u64 = (1_u64 << 48) - 1;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -63,6 +64,7 @@ impl fmt::Debug for StateDir {
 struct Shared {
     catalog: Option<File>,
     publish: Option<Publish>,
+    generation: u16,
 }
 
 impl StateDir {
@@ -75,6 +77,7 @@ impl StateDir {
             shared: Arc::new(Mutex::new(Shared {
                 catalog: None,
                 publish: None,
+                generation: 0,
             })),
         };
         remove_temp_leftovers(&state)?;
@@ -101,17 +104,15 @@ impl StateDir {
         Journal::new(self, flush_every)
     }
 
-    pub fn save_dirs<I, P>(&self, entries: I) -> io::Result<()>
+    pub fn save_dirs<I>(&self, entries: I) -> io::Result<()>
     where
-        I: IntoIterator<Item = (P, i64)>,
-        P: AsRef<str>,
+        I: IntoIterator,
+        I::Item: IntoDirEntry,
     {
         let mut output = AtomicWriter::create(self, DIRS_FILE)?;
-        for (path, mtime_ns) in entries {
-            let line = DirEntry {
-                path: path.as_ref().to_owned(),
-                mtime_ns,
-            };
+        for entry in entries {
+            let (path, mtime_ns) = entry.into_dir_entry();
+            let line = DirEntry { path, mtime_ns };
             let mut bytes = serde_json::to_vec(&line).map_err(json_error)?;
             bytes.push(b'\n');
             output.write_all(&bytes)?;
@@ -129,7 +130,9 @@ impl StateDir {
 
     pub fn load_index(&self) -> Option<Index> {
         let mut shared = lock(&self.shared);
-        let (index, exists) = match self.scan_catalog() {
+        shared.generation = shared.generation.wrapping_add(1);
+        let generation = shared.generation;
+        let (index, exists) = match self.scan_catalog(generation) {
             Ok(value) => value,
             Err(_) => return None,
         };
@@ -161,13 +164,16 @@ impl StateDir {
 
     pub fn read_record(&self, offset: u64) -> io::Result<Record> {
         let mut shared = lock(&self.shared);
+        if (offset >> 48) as u16 != shared.generation {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "record not found"));
+        }
         let file = match shared.catalog.as_mut() {
             Some(file) => file,
             None => {
                 return Err(io::Error::new(io::ErrorKind::NotFound, "record not found"));
             }
         };
-        file.seek(SeekFrom::Start(offset))?;
+        file.seek(SeekFrom::Start(offset & OFFSET_MASK))?;
         let mut reader = BufReader::new(&mut *file);
         match read_capped_line(&mut reader, MAX_LINE)? {
             CappedLine::End => Err(io::Error::new(io::ErrorKind::NotFound, "record not found")),
@@ -179,7 +185,7 @@ impl StateDir {
         }
     }
 
-    fn scan_catalog(&self) -> io::Result<(Index, bool)> {
+    fn scan_catalog(&self, generation: u16) -> io::Result<(Index, bool)> {
         let file = match open_read(self, CATALOG_FILE) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -201,7 +207,7 @@ impl StateDir {
                 }
                 CappedLine::Line(line) => line,
             };
-            let record_offset = offset;
+            let record_offset = encode_offset(generation, offset)?;
             let line_len = u64::try_from(line.len())
                 .map_err(|_| io::Error::other("catalog line length overflow"))?;
             offset = offset
@@ -283,6 +289,13 @@ enum CappedLine {
     End,
     Line(Vec<u8>),
     Oversized(u64),
+}
+
+fn encode_offset(generation: u16, offset: u64) -> io::Result<u64> {
+    if offset > OFFSET_MASK {
+        return Err(io::Error::other("catalog offset overflow"));
+    }
+    Ok((u64::from(generation) << 48) | offset)
 }
 
 fn read_capped_line<R: BufRead>(reader: &mut R, limit: usize) -> io::Result<CappedLine> {
@@ -447,11 +460,13 @@ pub struct CatalogWriter {
     publish: PublishOutput,
     index: Index,
     offset: u64,
+    generation: u16,
     failed: bool,
 }
 
 impl CatalogWriter {
     pub fn new(state: &StateDir) -> io::Result<Self> {
+        let generation = lock(&state.shared).generation;
         let catalog = AtomicWriter::create(state, CATALOG_FILE)?;
         let publish = PublishOutput::create(state)?;
         Ok(Self {
@@ -460,6 +475,7 @@ impl CatalogWriter {
             publish,
             index: Index::new(),
             offset: 0,
+            generation,
             failed: false,
         })
     }
@@ -478,13 +494,13 @@ impl CatalogWriter {
     }
 
     fn push_inner(&mut self, record: &Record) -> io::Result<u64> {
-        let offset = self.offset;
+        let byte_offset = self.offset;
+        let offset = encode_offset(self.generation.wrapping_add(1), byte_offset)?;
         let mut catalog_bytes = serde_json::to_vec(record).map_err(json_error)?;
         catalog_bytes.push(b'\n');
         let line_len = u64::try_from(catalog_bytes.len())
             .map_err(|_| io::Error::other("catalog line length overflow"))?;
-        let next_offset = self
-            .offset
+        let next_offset = byte_offset
             .checked_add(line_len)
             .ok_or_else(|| io::Error::other("catalog offset overflow"))?;
         self.catalog.write_all(&catalog_bytes)?;
@@ -511,10 +527,16 @@ impl CatalogWriter {
             publish,
             index,
             offset: _,
+            generation,
             failed: _,
         } = self;
         let (publish_writer, publish) = publish.finish()?;
         let mut shared = lock(&state.shared);
+        if shared.generation != generation {
+            return Err(io::Error::other("catalog generation changed"));
+        }
+        shared.generation = generation.wrapping_add(1);
+        shared.publish = None;
         catalog.finish()?;
         publish_writer.finish()?;
         let meta = PublishMeta {
@@ -612,6 +634,58 @@ impl Journal {
 pub struct DirEntry {
     pub path: String,
     pub mtime_ns: i64,
+}
+
+pub trait IntoDirEntry {
+    fn into_dir_entry(self) -> (String, i64);
+}
+
+impl IntoDirEntry for DirEntry {
+    fn into_dir_entry(self) -> (String, i64) {
+        (self.path, self.mtime_ns)
+    }
+}
+
+impl IntoDirEntry for &DirEntry {
+    fn into_dir_entry(self) -> (String, i64) {
+        (self.path.clone(), self.mtime_ns)
+    }
+}
+
+impl<P> IntoDirEntry for (P, i64)
+where
+    P: AsRef<str>,
+{
+    fn into_dir_entry(self) -> (String, i64) {
+        (self.0.as_ref().to_owned(), self.1)
+    }
+}
+
+impl<P> IntoDirEntry for (P, &i64)
+where
+    P: AsRef<str>,
+{
+    fn into_dir_entry(self) -> (String, i64) {
+        (self.0.as_ref().to_owned(), *self.1)
+    }
+}
+
+impl<P> IntoDirEntry for &(P, i64)
+where
+    P: AsRef<str>,
+{
+    fn into_dir_entry(self) -> (String, i64) {
+        (self.0.as_ref().to_owned(), self.1)
+    }
+}
+
+impl<P> IntoDirEntry for &(P, &i64)
+where
+    P: AsRef<str>,
+{
+    fn into_dir_entry(self) -> (String, i64) {
+        (self.0.as_ref().to_owned(), *self.1)
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
