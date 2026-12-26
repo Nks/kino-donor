@@ -313,7 +313,7 @@ An empty value means the default. Times are in seconds. A value that cannot be r
 | `PROBE_CACHE_FLUSH_EVERY` | `25` | Films read between two saves during a scan, at least 1. |
 | `SUB_MIN_READ_MBYTES_PER_SEC` | `30` | Read speed in MB/s from which the time limit for subtitles is worked out, at least 1. |
 | `SUB_TIMEOUT_MAX_SEC` | `3600` | Longest time limit for subtitles, at least 90. |
-| `SUB_FAIL_RETRY_SEC` | `1800` | Wait before failed subtitles are tried again, at least 60. If ten times the duration of the failed run is longer, that is the wait. |
+| `SUB_FAIL_RETRY_SEC` | `1800` | Wait before `ffmpeg` reads the same film again after it failed or delivered no subtitles, at least 60. If ten times the duration of that run is longer, that is the wait. Subtitle files beside the film are still sent meanwhile. |
 | `CHILD_MEMORY_LIMIT_MB` | `512`; Compose: `320` | Memory limit for one run of `ffmpeg` or `ffprobe`, at least 64. |
 | `FFMPEG_PATH` | `/usr/local/bin/ffmpeg` | Full path of `ffmpeg`. |
 | `FFPROBE_PATH` | `/usr/local/bin/ffprobe` | Full path of `ffprobe`. |
