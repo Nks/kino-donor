@@ -64,7 +64,8 @@ docker --context "$context" run -d --name "$container" --user 1000:1000 --cpus "
     "$image" tail -f /dev/null >/dev/null
 container_created=1
 
-tar \
+# Not an --exclude: bsdtar would match src/media as well.
+(cd "$root" && GLOBIGNORE=./media && tar \
     --exclude='.git' --exclude='./.git' \
     --exclude='.claude' --exclude='./.claude' \
     --exclude='.claude-flow' --exclude='./.claude-flow' \
@@ -72,7 +73,7 @@ tar \
     --exclude='.env*' --exclude='*/.env*' \
     --exclude='donor_token*' --exclude='*/donor_token*' \
     --exclude='scripts/check-context.*' --exclude='scripts/kino-donor-*-context.*' \
-    -C "$root" -cf - . | docker --context "$context" exec -i "$container" tar -xf - -C /src
+    -cf - ./*) | docker --context "$context" exec -i "$container" tar -xf - -C /src
 
 run_cargo() {
     docker --context "$context" exec -w /src "$container" cargo "$@"
