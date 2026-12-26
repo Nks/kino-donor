@@ -317,7 +317,14 @@ fn write_subs_reply(
         };
         let mut buffered = io::BufWriter::with_capacity(REPLY_BUFFER_BYTES, &mut writer);
         let result = reply.write_json(&mut buffered);
-        result.and_then(|_| buffered.flush())
+        let result = match result {
+            Ok(()) => buffered.flush(),
+            Err(error) => Err(error),
+        };
+        if result.is_err() {
+            let _ = buffered.into_parts();
+        }
+        result
     };
     access.bytes = written.get();
     finish_counted(access, complete.get(), result)
@@ -343,15 +350,33 @@ impl Write for CountedWriter<'_, '_, '_> {
                 self.complete.set(false);
                 return Ok(());
             }
-            let count = u64::try_from(chunk.len()).map_err(io::Error::other)?;
             let _ = self.app.limiter.consume(chunk.len(), &self.app.stop);
             if inactive(self.app) {
                 self.complete.set(false);
                 return Ok(());
             }
-            self.app.usage.add(count);
-            self.written.set(self.written.get().saturating_add(count));
-            self.out.write_all(chunk)?;
+            let mut offset = 0usize;
+            while offset < chunk.len() {
+                let Some(remaining) = chunk.get(offset..) else {
+                    return Err(io::Error::other("invalid write progress"));
+                };
+                match self.out.write(remaining) {
+                    Ok(0) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "failed to write whole buffer",
+                        ));
+                    }
+                    Ok(written) => {
+                        offset = offset.saturating_add(written);
+                        let count = u64::try_from(written).map_err(io::Error::other)?;
+                        self.app.usage.add(count);
+                        self.written.set(self.written.get().saturating_add(count));
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(error),
+                }
+            }
         }
         Ok(())
     }

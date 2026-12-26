@@ -9,12 +9,14 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::Once;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use base64::Engine as _;
 use kino_donor::config::Config;
 use kino_donor::fsroot::MediaRoot;
+use kino_donor::media::sandbox::set_test_sandbox_exe;
 use kino_donor::media::subs::{
     FailureMemory, MAX_SUB_TRACK_BYTES, SubsCtx, SubsError, SubsReply, cap_stderr, extract,
     guess_lang, sweep_leftovers,
@@ -22,7 +24,28 @@ use kino_donor::media::subs::{
 use kino_donor::shutdown::Stop;
 use kino_donor::types::{Kind, SubTrack};
 
+static SANDBOX_EXE_INIT: Once = Once::new();
+
+fn ensure_sandbox_exe() {
+    SANDBOX_EXE_INIT.call_once(|| {
+        let path = std::env::var("CARGO_BIN_EXE_kino-donor")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| {
+                std::env::current_exe()
+                    .ok()
+                    .and_then(|exe| {
+                        exe.parent()
+                            .and_then(|deps| deps.parent())
+                            .map(|dir| dir.join("kino-donor"))
+                    })
+                    .unwrap_or_else(|| PathBuf::from("/proc/self/exe"))
+            });
+        set_test_sandbox_exe(path);
+    });
+}
+
 fn test_config(tmpdir: &Path) -> Config {
+    ensure_sandbox_exe();
     Config::from_lookup(&|name| match name {
         "HUB_URL" => Some(OsString::from("https://localhost")),
         "DONOR_TOKEN" => Some(OsString::from("test-token")),
