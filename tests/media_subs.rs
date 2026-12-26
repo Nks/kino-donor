@@ -1219,6 +1219,40 @@ fn a_film_that_gave_no_track_rests_like_a_failed_one() {
 }
 
 #[test]
+fn a_track_over_the_limit_of_one_request_is_sent_to_the_next() {
+    let library = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let srt = scratch.path().join("long.srt");
+    let line = "x".repeat(70_000);
+    std::fs::write(&srt, format!("1\n00:00:00,000 --> 00:00:01,000\n{line}\n")).unwrap();
+    let status = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-f", "lavfi", "-i"])
+        .args(["testsrc=duration=1:size=160x120:rate=10", "-i"])
+        .arg(&srt)
+        .args(["-map", "0:v", "-map", "1:s", "-c:v", "mpeg4", "-c:s", "srt"])
+        .arg(library.path().join("movie.mkv"))
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let root = MediaRoot::open(Kind::Movies, library.path()).unwrap();
+    let config = test_config(scratch.path());
+    let failures = FailureMemory::new();
+    let is_excluded = |_: &str, _: bool| false;
+    let ctx = SubsCtx {
+        config: &config,
+        is_stopped: &|| false,
+        failures: &failures,
+        is_excluded: &is_excluded,
+    };
+    let limited = extract(&ctx, &root, "movie.mkv", 65_536).unwrap();
+    assert!(limited.ok && limited.tracks.is_empty(), "{limited:?}");
+    let reply = extract(&ctx, &root, "movie.mkv", 0).unwrap();
+    assert!(reply.ok, "{:?}", reply.error);
+    assert_eq!(reply.tracks.len(), 1);
+    assert!(reply.tracks[0].data.len() > 70_000);
+}
+
+#[test]
 fn ffmpeg_may_open_files_for_its_outputs_only() {
     let library = tempfile::tempdir().unwrap();
     let scratch = tempfile::tempdir().unwrap();
