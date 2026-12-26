@@ -503,6 +503,51 @@ fn a_file_over_a_limit_hides_its_folder_and_names_the_limit() {
 }
 
 #[test]
+fn a_mark_is_stripped_and_utf_16_hides_the_folder() {
+    fn utf_16(text: &str, encode: fn(u16) -> [u8; 2]) -> Vec<u8> {
+        text.encode_utf16().flat_map(encode).collect()
+    }
+    capture_warnings();
+    for (name, rule, films_left) in [("anchored", "/Private", 2), ("all", "*", 1)] {
+        for (encoding, bytes) in [
+            ("plain", rule.as_bytes().to_vec()),
+            ("mark", format!("\u{feff}{rule}").into_bytes()),
+            (
+                "little",
+                utf_16(&format!("\u{feff}{rule}"), u16::to_le_bytes),
+            ),
+            ("big", utf_16(&format!("\u{feff}{rule}"), u16::to_be_bytes)),
+            ("no-mark", utf_16(rule, u16::to_le_bytes)),
+            (
+                "letters",
+                utf_16("\u{feff}\u{444}\u{438}", u16::to_le_bytes),
+            ),
+        ] {
+            let marker = format!("{name}-{encoding}");
+            let temporary = tempfile::tempdir().unwrap();
+            let folder = temporary.path().join(&marker);
+            std::fs::create_dir_all(folder.join("private")).unwrap();
+            add_film(&folder.join("private"));
+            add_film(&folder);
+            add_film(temporary.path());
+            assert_eq!(walked(temporary.path()).len(), 3, "{marker}");
+            std::fs::write(folder.join(".kinoignore"), bytes).unwrap();
+            let films = walked(temporary.path());
+            let warnings = warnings_about(&marker);
+            if matches!(encoding, "plain" | "mark") {
+                assert_eq!(films.len(), films_left, "{marker}: {films:?}");
+                assert!(warnings.is_empty(), "{warnings:?}");
+            } else {
+                assert_eq!(films, vec!["film.mkv".to_owned()], "{marker}");
+                assert_eq!(warnings.len(), 1, "{warnings:?}");
+                assert!(warnings[0].contains("not UTF-8"), "{warnings:?}");
+            }
+        }
+    }
+    assert!(parse_kinoignore(b"\xEF\xBB\xBF", &[]).skip_all);
+}
+
+#[test]
 fn a_root_file_over_a_limit_hides_the_root() {
     let temporary = tempfile::tempdir().unwrap();
     std::fs::create_dir(temporary.path().join("films")).unwrap();
