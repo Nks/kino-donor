@@ -9,6 +9,7 @@
 
 mod common;
 
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -858,8 +859,6 @@ fn daily_limit_cuts_transfer_and_survives_restart() {
 
 #[test]
 fn saved_index_serves_while_the_first_rescan_is_blocked() {
-    use std::os::unix::fs::PermissionsExt;
-
     let cert = make_cert();
     let first_hub = AgentHub::start(&cert);
     let dirs = AgentDirs::new();
@@ -871,93 +870,86 @@ fn saved_index_serves_while_the_first_rescan_is_blocked() {
     let (status, _, _) = stop_agent(&mut first);
     assert!(status.success(), "initial agent exit status was {status}");
 
-    let root = dirs.movies.parent().unwrap().to_path_buf();
     std::fs::write(dirs.movies.join("slow.mkv"), vec![b'y'; FILE_SIZE]).unwrap();
-    let gate = root.join("probe.gate");
-    let started = root.join("probe.started");
-    let probe = root.join("probe.sh");
-    let script = format!(
-        "#!/bin/sh\n: > '{}'\nwhile [ ! -e '{}' ]; do\n    /bin/sleep 0.05\ndone\nexit 1\n",
-        started.display(),
-        gate.display()
-    );
-    std::fs::write(&probe, script).unwrap();
-    let mut permissions = std::fs::metadata(&probe).unwrap().permissions();
-    permissions.set_mode(0o755);
-    std::fs::set_permissions(&probe, permissions).unwrap();
-
+    let probe = GatedProbe::new(&dirs);
     let second_hub = AgentHub::start(&cert);
     let mut second = spawn_agent(
         &dirs,
         &second_hub,
         &cert,
         &[
-            ("FFPROBE_PATH", probe.to_str().unwrap()),
-            ("PROBE_TIMEOUT_SEC", "30"),
+            ("FFPROBE_PATH", probe.script.to_str().unwrap()),
+            ("PROBE_TIMEOUT_SEC", "60"),
         ],
     );
-    let scan_started = wait_until(|| started.exists(), Duration::from_secs(10));
+    assert!(probe.wait_started(1), "rescan did not invoke the probe");
     let served = wait_until(|| second_hub.range_response().is_some(), Duration::from_secs(10));
-    let scan_was_blocked = !gate.exists();
-    std::fs::write(&gate, b"release").unwrap();
-    let (status, _, _) = stop_agent(&mut second);
-    assert!(scan_started, "rescan did not invoke the probe");
     assert!(served, "saved index was not served during the rescan");
-    assert!(scan_was_blocked, "rescan ended before the range arrived");
+    assert!(
+        probe.is_blocked(1),
+        "rescan ended before the range arrived"
+    );
+    probe.release(1);
+    let (status, _, _) = stop_agent(&mut second);
     assert!(status.success(), "restarted agent exit status was {status}");
 }
 
 struct GatedProbe {
-    root: PathBuf,
     script: PathBuf,
-    gates: Vec<std::fs::File>,
+    gates: [(PathBuf, OnceCell<std::fs::File>); 2],
 }
 
 impl GatedProbe {
     fn new(dirs: &AgentDirs) -> Self {
         use std::os::unix::fs::PermissionsExt;
 
-        let root = dirs.movies.parent().unwrap().to_path_buf();
+        let root = dirs.movies.parent().unwrap();
         let script = root.join("gated-probe.sh");
+        let gates = [1, 2].map(|run| (root.join(format!("gate.{run}")), OnceCell::new()));
+        for (gate, _) in &gates {
+            let created = Command::new("mkfifo").arg(gate).status().unwrap();
+            assert!(created.success());
+        }
         let text = format!(
-            "#!/bin/sh\ncd '{}'\nn=1\nwhile [ -e started.$n ]; do n=$((n+1)); done\n: > started.$n\nread -r _ < gate.$n\nexit 1\n",
-            root.display()
+            "#!/bin/sh\ngate='{}'\n[ -e \"$gate\" ] || gate='{}'\nread -r _ < \"$gate\"\nexit 1\n",
+            gates[0].0.display(),
+            gates[1].0.display()
         );
         std::fs::write(&script, text).unwrap();
         let mut permissions = std::fs::metadata(&script).unwrap().permissions();
         permissions.set_mode(0o755);
         std::fs::set_permissions(&script, permissions).unwrap();
-        let gates = (1..=2)
-            .map(|run| {
-                let gate = root.join(format!("gate.{run}"));
-                assert!(
-                    Command::new("mkfifo")
-                        .arg(&gate)
-                        .status()
-                        .unwrap()
-                        .success()
-                );
-                std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(&gate)
-                    .unwrap()
-            })
-            .collect();
-        Self {
-            root,
-            script,
-            gates,
-        }
+        Self { script, gates }
+    }
+
+    fn open_if_blocked(&self, run: usize) -> Option<std::fs::File> {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
+            .open(&self.gates[run - 1].0)
+            .ok()
+    }
+
+    fn is_blocked(&self, run: usize) -> bool {
+        self.open_if_blocked(run).is_some()
     }
 
     fn wait_started(&self, run: usize) -> bool {
-        let started = self.root.join(format!("started.{run}"));
-        wait_until(|| started.exists(), Duration::from_secs(10))
+        wait_until(
+            || {
+                self.open_if_blocked(run)
+                    .is_some_and(|writer| self.gates[run - 1].1.set(writer).is_ok())
+            },
+            Duration::from_secs(10),
+        )
     }
 
     fn release(&self, run: usize) {
-        (&self.gates[run - 1]).write_all(b"\n").unwrap();
+        let (gate, writer) = &self.gates[run - 1];
+        std::fs::remove_file(gate).unwrap();
+        writer.get().unwrap().write_all(b"\n").unwrap();
     }
 }
 
