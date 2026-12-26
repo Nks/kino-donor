@@ -127,14 +127,7 @@ impl Throughput {
         }
     }
 
-    pub fn record<T>(&self, bytes: T, start: Instant, end: Instant)
-    where
-        T: TryInto<u64>,
-    {
-        let bytes = match bytes.try_into() {
-            Ok(bytes) => bytes,
-            Err(_) => return,
-        };
+    pub fn record(&self, bytes: u64, start: Instant, end: Instant) {
         if bytes == 0 || end <= start {
             return;
         }
