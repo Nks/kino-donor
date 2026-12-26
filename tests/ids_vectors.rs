@@ -207,9 +207,7 @@ fn lookup_vectors() {
         let actual_lookup = provider_index.lookup(path, size);
         let mut expected = case.get("out").cloned().unwrap();
         let case_name = size_rule_case_name(case).unwrap_or("lookup_vector");
-        if matches!(case_name, "unknown_pair_sizes")
-            && !expected.get("lookup").unwrap().is_null()
-        {
+        if matches!(case_name, "unknown_pair_sizes") && !expected.get("lookup").unwrap().is_null() {
             expected
                 .as_object_mut()
                 .unwrap()

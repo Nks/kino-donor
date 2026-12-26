@@ -225,10 +225,7 @@ fn overwrite_parts_page(path: &Path, table: &str, insert_rows: &str) {
     let page = usize::try_from(page).unwrap();
     let start = (page - 1) * page_size;
     let mut bytes = fs::read(path).unwrap();
-    bytes
-        .get_mut(start..start + page_size)
-        .unwrap()
-        .fill(0xff);
+    bytes.get_mut(start..start + page_size).unwrap().fill(0xff);
     fs::write(path, bytes).unwrap();
 
     let connection = Connection::open(path).unwrap();
