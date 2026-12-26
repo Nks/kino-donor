@@ -242,16 +242,16 @@ fn folders_must_not_be_the_root_folder() {
         assert!(parse_with_token(&[(name, temp.path().to_str().unwrap())]).is_ok());
         let in_root = link.join("kino-missing");
         for value in ["/kino-missing", in_root.to_str().unwrap()] {
-            let parsed = parse_with_token(&[(name, value)]);
-            if ["PLEX_DB", "JELLYFIN_DB", "PROBE_CACHE"].contains(&name) {
+            let parsed = parse_with_token(&[("STATE_DIR", "/state"), (name, value)]);
+            assert!(parsed.is_ok(), "{name}={value}");
+            let without_state = parse_with_token(&[(name, value)]);
+            if name == "PROBE_CACHE" {
                 assert_eq!(
-                    parsed.unwrap_err().to_string(),
-                    format!(
-                        "{name}: must not lie directly in the root folder /; mount the file into a folder of its own"
-                    )
+                    without_state.unwrap_err().to_string(),
+                    "PROBE_CACHE: must not lie directly in the root folder / unless STATE_DIR is set"
                 );
             } else {
-                assert!(parsed.is_ok(), "{name}={value}");
+                assert!(without_state.is_ok(), "{name}={value}");
             }
         }
     }

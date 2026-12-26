@@ -312,29 +312,26 @@ fn run_and_check_config_refuse_the_root_folder() {
     let fixture = Fixture::new();
     let link = fixture.temp.path().join("link");
     std::os::unix::fs::symlink("/", &link).unwrap();
-    let root = "must not be the root folder /";
-    let in_root = "must not lie directly in the root folder /; mount the file into a folder";
-    for (name, file, reason) in [
-        ("MOVIES_DIR", "", root),
-        ("TV_DIR", "", root),
-        ("STATE_DIR", "", root),
-        ("TMPDIR", "", root),
-        ("HUB_CA_FILE", "", root),
-        ("FFMPEG_PATH", "", root),
-        ("FFPROBE_PATH", "", root),
-        ("PLEX_DB", "plex.db", in_root),
-        ("JELLYFIN_DB", "jellyfin.db", in_root),
-        ("PROBE_CACHE", "probe.json", in_root),
+    for name in [
+        "MOVIES_DIR",
+        "TV_DIR",
+        "STATE_DIR",
+        "TMPDIR",
+        "PLEX_DB",
+        "JELLYFIN_DB",
+        "PROBE_CACHE",
+        "HUB_CA_FILE",
+        "FFMPEG_PATH",
+        "FFPROBE_PATH",
     ] {
-        for folder in [Path::new("/"), &link] {
-            let path = folder.join(file);
-            let value = path.to_str().unwrap();
+        for value in ["/", link.to_str().unwrap()] {
             for (command, code) in [("check-config", 1), ("run", 2)] {
                 let extra = [("DONOR_TOKEN", "check-token"), (name, value)];
                 let output = fixture.output(&[command], &extra);
                 assert_eq!(output.status.code(), Some(code), "{command}: {output:?}");
                 assert!(
-                    text(&output.stderr).contains(&format!("{name}: {reason}")),
+                    text(&output.stderr)
+                        .contains(&format!("{name}: must not be the root folder /")),
                     "{command}: {output:?}"
                 );
             }
