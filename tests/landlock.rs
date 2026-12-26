@@ -11,7 +11,7 @@ use std::fs;
 use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::{SocketAddr as UnixSocketAddr, UnixListener};
+use std::os::unix::net::{SocketAddr as UnixSocketAddr, UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::OnceLock;
@@ -31,6 +31,7 @@ const MISSING_EXECUTE_PATH_ENV: &str = "KINO_DONOR_LANDLOCK_MISSING_EXECUTE_PATH
 const FIFO_PATH_ENV: &str = "KINO_DONOR_LANDLOCK_FIFO_PATH";
 const LISTED_PORT_ENV: &str = "KINO_DONOR_LANDLOCK_LISTED_PORT";
 const UNLISTED_PORT_ENV: &str = "KINO_DONOR_LANDLOCK_UNLISTED_PORT";
+const ABSTRACT_SOCKET_ENV: &str = "KINO_DONOR_LANDLOCK_ABSTRACT_SOCKET";
 
 #[derive(Clone, Copy)]
 struct KernelExpectation {
@@ -397,16 +398,25 @@ fn landlock_proc_write_files_are_inherited() {
     let execute_dir = directory.path().join("execute");
     fs::create_dir_all(&execute_dir).unwrap();
     copy_busybox(&execute_dir);
+    let allowed = execute_dir.join("allowed.txt");
+    fs::write(&allowed, b"allowed").unwrap();
     let output = run_child(
         "proc",
-        &[(EXECUTE_DIR_ENV, execute_dir.to_string_lossy().into_owned())],
+        &[
+            (EXECUTE_DIR_ENV, execute_dir.to_string_lossy().into_owned()),
+            (ALLOWED_FILE_ENV, allowed.to_string_lossy().into_owned()),
+        ],
     );
     assert_child(&output);
 }
 
 #[test]
 fn landlock_scope_flag_matches_abstract_socket_behaviour() {
-    let output = run_child("scope", &[]);
+    let name = format!("kino-donor-guard-{}", std::process::id());
+    let address = UnixSocketAddr::from_abstract_name(name.as_bytes()).unwrap();
+    let listener = UnixListener::bind_addr(&address).unwrap();
+    let output = run_child("scope", &[(ABSTRACT_SOCKET_ENV, name)]);
+    drop(listener);
     assert_child(&output);
 }
 
@@ -768,6 +778,7 @@ fn child_auto() {
 fn child_proc() {
     let execute_dir = path_var(EXECUTE_DIR_ENV);
     let program = execute_dir.join("busybox");
+    let allowed = path_var(ALLOWED_FILE_ENV);
     let enforced = enforce(
         &Policy {
             execute: vec![execute_dir, PathBuf::from("/lib")],
@@ -781,16 +792,18 @@ fn child_proc() {
     assert_flags(&enforced, expected);
     let parent_environ = format!("/proc/{}/environ", std::process::id());
     let script = if expected.files {
-        "echo 1000 >> /proc/self/oom_score_adj || exit 10; if cat \"$1\" >/dev/null 2>&1; then exit 11; else exit 0; fi"
+        "echo 1000 >> /proc/self/oom_score_adj || exit 10; \"$2\" cat \"$3\" >/dev/null 2>&1 || exit 12; if \"$2\" cat \"$1\" >/dev/null 2>&1; then exit 11; else exit 0; fi"
     } else {
         "echo 1000 >> /proc/self/oom_score_adj"
     };
-    let status = Command::new(program)
+    let status = Command::new(&program)
         .arg("sh")
         .arg("-c")
         .arg(script)
         .arg("sh")
         .arg(parent_environ)
+        .arg(&program)
+        .arg(allowed)
         .status()
         .unwrap();
     assert!(status.success(), "proc child failed");
@@ -801,13 +814,24 @@ fn child_scope() {
     let enforced = enforce(&Policy::default(), LandlockMode::Auto).unwrap();
     let expected = kernel_expectation();
     assert_flags(&enforced, expected);
-    let name = format!("kino-donor-guard-{}", std::process::id());
+    let name = std::env::var(ABSTRACT_SOCKET_ENV).unwrap();
     let address = UnixSocketAddr::from_abstract_name(name.as_bytes()).unwrap();
-    let result = UnixListener::bind_addr(&address);
+    let socket_result = UnixStream::connect_addr(&address);
+    let signal_result = rustix::process::test_kill_process(rustix::process::getppid().unwrap());
     if expected.scope {
-        assert!(result.is_err(), "abstract socket was not scoped");
+        assert_eq!(
+            socket_result.unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "abstract socket connection was not denied"
+        );
+        assert_eq!(
+            signal_result.unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "signal to parent was not denied"
+        );
     } else {
-        assert!(result.is_ok(), "abstract socket was scoped");
+        assert!(socket_result.is_ok(), "abstract socket was scoped");
+        assert!(signal_result.is_ok(), "signal to parent was scoped");
     }
     println!("landlock-ok: scope {enforced}");
 }
