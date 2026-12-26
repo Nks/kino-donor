@@ -262,7 +262,11 @@ fn build_agent(
 
 fn heartbeat_prefix(heartbeat: &Heartbeat, include_items: bool) -> Vec<u8> {
     let mut text = String::new();
-    text.push_str("{\"agent_version\":\"3.0.0-rust\",\"measured_mbps\":");
+    text.push_str(concat!(
+        "{\"agent_version\":\"",
+        env!("CARGO_PKG_VERSION"),
+        "-rust\",\"measured_mbps\":"
+    ));
     text.push_str(&number(heartbeat.pledged_mbps));
     text.push_str(",\"pledged_mbps\":");
     text.push_str(&number(heartbeat.pledged_mbps));
