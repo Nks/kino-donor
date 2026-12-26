@@ -14,7 +14,7 @@ use crate::catalog::ignore::{KinoIgnore, Rule, is_excluded, parse_env, parse_kin
 use crate::catalog::index::{Entry, Index, SharedIndex};
 use crate::catalog::state::{CatalogWriter, Journal, JournalMap, Record, StateDir};
 use crate::config::Config;
-use crate::fsroot::{FsError, MediaRoot, Roots};
+use crate::fsroot::{MediaRoot, Roots};
 use crate::shutdown::Stop;
 use crate::types::{Kind, ProbeOutcome, ProviderIds};
 
@@ -468,8 +468,7 @@ impl Scanner {
                             && old.mtime_ns == file.mtime_ns
                             && !pass.journal_map.contains_key(&key) =>
                     {
-                        if let Err(FsError::NotFound | FsError::NotAllowed) = root.open_file(&key.1)
-                        {
+                        if read_refused(root, &key.1) {
                             Checked::Unopened(key.1)
                         } else {
                             pass.summary.reused += 1;
@@ -1325,6 +1324,16 @@ fn open_nonblocking(root: &MediaRoot, path: &Path) -> std::io::Result<cap_std::f
     options.read(true);
     options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
     root.dir().open_with(path, &options)
+}
+
+fn read_refused(root: &MediaRoot, rel: &str) -> bool {
+    use rustix::fs::{Access, AtFlags, accessat};
+    use rustix::io::Errno;
+
+    matches!(
+        accessat(root.dir(), rel, Access::READ_OK, AtFlags::EACCESS),
+        Err(Errno::ACCESS | Errno::PERM | Errno::NOENT | Errno::NOTDIR)
+    )
 }
 
 fn path_changed(root: &MediaRoot, rel: &str, saved: i64) -> bool {
