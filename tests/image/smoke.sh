@@ -97,7 +97,7 @@ run_donor() {
 run_donor "$version_container" version
 run_donor "$config_container" check-config
 # Re-exec through /proc/self/exe with the same root and tmpfs restrictions.
-run_donor "$sandbox_container" sandbox-exec /kino-donor version
+run_donor "$sandbox_container" sandbox-exec --memory-mb 512 --cpu-seconds 20 --file-size-bytes 6291456 --nofile 64 -- /kino-donor version
 docker_cmd run --rm --network none --entrypoint /usr/local/bin/ffmpeg "$image" -hide_banner -version >/dev/null || fail "ffmpeg -version failed in final image"
 docker_cmd run --rm --network none --entrypoint /usr/local/bin/ffprobe "$image" -hide_banner -version >/dev/null || fail "ffprobe -version failed in final image"
 
@@ -127,16 +127,19 @@ fi
 
 if ! printf '%s\n' "$fs_listing" | awk '
 BEGIN {
-  n = split("kino-donor licenses licenses/ffmpeg licenses/ffmpeg/COPYING.LGPLv2.1 licenses/ffmpeg/CONFIGURE licenses/ffmpeg/SOURCE licenses/ffmpeg/VERSION licenses/third-party.txt usr usr/local usr/local/bin usr/local/bin/ffmpeg usr/local/bin/ffprobe state tmp", expected, " ")
+  n = split("kino-donor licenses licenses/MIT licenses/ffmpeg licenses/ffmpeg/COPYING.LGPLv2.1 licenses/ffmpeg/CONFIGURE licenses/ffmpeg/SOURCE licenses/ffmpeg/VERSION licenses/third-party.txt usr usr/local usr/local/bin usr/local/bin/ffmpeg usr/local/bin/ffprobe state tmp", expected, " ")
   for (i = 1; i <= n; i++) wanted[expected[i]] = 1
   m = split(".dockerenv dev dev/console dev/pts dev/shm etc etc/hostname etc/hosts etc/mtab etc/resolv.conf proc sys", runtime_paths, " ")
   for (i = 1; i <= m; i++) runtime[runtime_paths[i]] = 1
+  n = split("kino-donor licenses/MIT licenses/ffmpeg/COPYING.LGPLv2.1 licenses/ffmpeg/CONFIGURE licenses/ffmpeg/SOURCE licenses/ffmpeg/VERSION licenses/third-party.txt usr/local/bin/ffmpeg usr/local/bin/ffprobe", file_paths, " ")
+  for (i = 1; i <= n; i++) file_wanted[file_paths[i]] = 1
+  n = split("kino-donor usr/local/bin/ffmpeg usr/local/bin/ffprobe", binary_paths, " ")
+  for (i = 1; i <= n; i++) binary_wanted[binary_paths[i]] = 1
 }
 {
   mode = $1
   owner = $2
   line = $0
-  # Strip a link target so the last field is the link own name.
   if (index(line, " -> ")) {
     line = substr(line, 1, index(line, " -> ") - 1)
   } else if (index(line, " link to ")) {
@@ -153,6 +156,14 @@ BEGIN {
   if (path in runtime) next
   if (path in wanted) {
     seen[path] = 1
+    if (path in file_wanted && substr(mode, 1, 1) != "-") {
+      printf "not a regular file: /%s\n", path
+      bad = 1
+    }
+    if (path in binary_wanted && mode !~ /x/) {
+      printf "not executable: /%s\n", path
+      bad = 1
+    }
   } else {
     printf "unexpected path: %s\n", $0
     bad = 1
@@ -213,6 +224,17 @@ END {
 ' >&2; then
   fail "image filesystem check failed"
 fi
+
+third_party=
+for license_path in ./licenses/third-party.txt licenses/third-party.txt /licenses/third-party.txt; do
+  if third_party=$(tar -x -O -f "$export_file" "$license_path" 2>/dev/null); then
+    break
+  fi
+done
+[ -n "$third_party" ] || fail "could not read /licenses/third-party.txt"
+printf '%s\n' "$third_party" | awk -F '\t' 'NR > 1 && ($1 == "rustls" || $1 == "serde" || $1 == "serde_json" || $1 == "rustix") { found = 1 } END { exit(found ? 0 : 1) }' || fail "third-party.txt has no known crates"
+printf '%s\n' "$third_party" | awk -F '\t' '$1 == "rustls" { found = 1 } END { exit(found ? 0 : 1) }' || fail "third-party.txt does not list rustls"
+printf '%s\n' "$third_party" | awk -F '\t' '$1 == "serde" { found = 1 } END { exit(found ? 0 : 1) }' || fail "third-party.txt does not list serde"
 
 if ! docker_cmd run --rm --name "$writable_container" --network none \
     --read-only \

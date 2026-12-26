@@ -8,6 +8,7 @@ src/**
 !src/**/*.rs
 !tests/
 !tests/image/
+tests/**
 !tests/image/ffmpeg-corpus.sh
 !LICENSE
 **/.env*

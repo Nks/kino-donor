@@ -39,8 +39,8 @@ RUN if printf 'int main(void){return 0;}\n' > /tmp/sp.c && gcc -static-pie -O2 -
       --enable-protocol=fd,file \
       --enable-demuxer=matroska,mov,avi,mpegts \
       --enable-parser=h264,hevc,av1,vp9,vp8,mpeg4video,mpegvideo,aac,mpegaudio,ac3,dca \
-      --enable-decoder=movtext,text \
-      --enable-encoder=subrip \
+      --enable-decoder=movtext,text,subrip,srt \
+      --enable-encoder=subrip,srt \
       --enable-muxer=srt,ass,webvtt \
       --extra-cflags="-O2 -D_FORTIFY_SOURCE=2 -fstack-protector-strong ${PIE_CFLAG}" \
       --extra-ldflags="-Wl,-z,relro,-z,now ${PIE_LDFLAGS}" \
@@ -87,7 +87,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
  && mkdir -p /licenses \
  && if [ -f /src/LICENSE ]; then cp /src/LICENSE /licenses/MIT; fi \
  && host=$(rustc -vV | awk '/^host:/ { print $2 }') \
- && cargo tree -e normal --target "$host" --locked --prefix none > /cargo-tree.txt \
+ && cargo tree -e normal,no-proc-macro --target "$host" --locked --prefix none > /cargo-tree.txt \
  && cargo metadata --format-version 1 --locked --filter-platform "$host" > /cargo-metadata.json \
  && printf 'name\tversion\tlicense\n' > /licenses/third-party.txt \
  && jq -r --rawfile tree /cargo-tree.txt '[$tree | split("\n")[] | select(length > 0) | capture("^(?<name>[^ ]+) v(?<version>[^ ]+)")] as $wanted | .packages[] | select(.name != "kino-donor") | select(. as $package | any($wanted[]; .name == $package.name and .version == $package.version)) | [.name, .version, (.license // "NOASSERTION")] | @tsv' /cargo-metadata.json > /licenses/third-party.body \
