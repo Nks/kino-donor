@@ -105,9 +105,9 @@ pub struct Scanner {
     state: Mutex<ScannerState>,
 }
 
-struct IgnoreLoad {
-    ignore: KinoIgnore,
-    unreadable: bool,
+pub(crate) struct IgnoreLoad {
+    pub(crate) ignore: KinoIgnore,
+    pub(crate) unreadable: bool,
 }
 
 struct WalkState<'a> {
@@ -990,6 +990,17 @@ fn load_ignore(root: &MediaRoot, state: &mut WalkState<'_>, path: &Path) -> Igno
             unreadable: cached.unreadable,
         };
     }
+    let (loaded, scanned) = read_ignore(root, path);
+    if let Some(scanned) = scanned {
+        state.dirs.push(scanned);
+    }
+    cache_load(state, &rel, loaded)
+}
+
+pub(crate) fn read_ignore(
+    root: &MediaRoot,
+    path: &Path,
+) -> (IgnoreLoad, Option<ScannedDir>) {
     let ignore_path = path.join(".kinoignore");
     let mut options = OpenOptions::new();
     options.read(true);
@@ -1001,28 +1012,28 @@ fn load_ignore(root: &MediaRoot, state: &mut WalkState<'_>, path: &Path) -> Igno
                 ignore: KinoIgnore::default(),
                 unreadable: false,
             };
-            return cache_load(state, &rel, loaded);
+            return (loaded, None);
         }
-        Err(_) => return unreadable_ignore(state, &rel, &ignore_path),
+        Err(_) => return (unreadable_ignore(&ignore_path), None),
     };
     let metadata = match file.metadata() {
         Ok(metadata) => metadata,
-        Err(_) => return unreadable_ignore(state, &rel, &ignore_path),
+        Err(_) => return (unreadable_ignore(&ignore_path), None),
     };
     if !metadata.file_type().is_file() {
-        return unreadable_ignore(state, &rel, &ignore_path);
+        return (unreadable_ignore(&ignore_path), None);
     }
-    state.dirs.push(ScannedDir {
+    let scanned = ScannedDir {
         kind: root.kind(),
         rel: ignore_path.to_string_lossy().into_owned(),
         mtime_ns: mtime_from(&metadata),
-    });
+    };
     if metadata.len() > MAX_IGNORE_BYTES {
-        return unreadable_ignore(state, &rel, &ignore_path);
+        return (unreadable_ignore(&ignore_path), Some(scanned));
     }
     let owned = match std::os::fd::AsFd::as_fd(&file).try_clone_to_owned() {
         Ok(owned) => owned,
-        Err(_) => return unreadable_ignore(state, &rel, &ignore_path),
+        Err(_) => return (unreadable_ignore(&ignore_path), Some(scanned)),
     };
     let std_file = File::from(owned);
     let mut bytes: Vec<u8> = Vec::new();
@@ -1031,31 +1042,27 @@ fn load_ignore(root: &MediaRoot, state: &mut WalkState<'_>, path: &Path) -> Igno
         .read_to_end(&mut bytes)
         .is_err()
     {
-        return unreadable_ignore(state, &rel, &ignore_path);
+        return (unreadable_ignore(&ignore_path), Some(scanned));
     }
     let Some(scope) = path_scope(path) else {
-        return unreadable_ignore(state, &rel, &ignore_path);
+        return (unreadable_ignore(&ignore_path), Some(scanned));
     };
     let loaded = IgnoreLoad {
         ignore: parse_kinoignore(&bytes, &scope),
         unreadable: false,
     };
-    cache_load(state, &rel, loaded)
+    (loaded, Some(scanned))
 }
 
-fn unreadable_ignore(state: &mut WalkState<'_>, rel: &str, ignore_path: &Path) -> IgnoreLoad {
+fn unreadable_ignore(ignore_path: &Path) -> IgnoreLoad {
     warn!(
         "ignoring unusable .kinoignore at {}; hiding its folder",
         ignore_path.display()
     );
-    cache_load(
-        state,
-        rel,
-        IgnoreLoad {
-            ignore: KinoIgnore::unreadable(),
-            unreadable: true,
-        },
-    )
+    IgnoreLoad {
+        ignore: KinoIgnore::unreadable(),
+        unreadable: true,
+    }
 }
 
 fn path_scope(path: &Path) -> Option<Vec<String>> {
