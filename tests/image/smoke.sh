@@ -98,7 +98,7 @@ run_donor() {
       --read-only \
       --cap-drop ALL \
       --security-opt no-new-privileges:true \
-      --tmpfs /tmp:size=96m,noexec,nosuid,nodev \
+      --tmpfs /tmp:size=96m,nr_inodes=1024,noexec,nosuid,nodev \
       --memory 256m \
       --memory-swap 256m \
       --cpus 2 \
@@ -129,7 +129,7 @@ if ! media_output=$(docker_cmd run --rm --name "$media_container" \
     --read-only \
     --cap-drop ALL \
     --security-opt no-new-privileges:true \
-    --tmpfs /tmp:size=96m,noexec,nosuid,nodev \
+    --tmpfs /tmp:size=96m,nr_inodes=1024,noexec,nosuid,nodev \
     --memory 448m \
     --memory-swap 448m \
     --cpus 2 \
@@ -305,7 +305,7 @@ grep -q 'Rich Felker' "$tmp_dir/licenses/musl/COPYRIGHT" || fail "no licence tex
 
 if ! docker_cmd run --rm --name "$writable_container" --network none \
     --read-only \
-    --tmpfs /tmp:size=96m,noexec,nosuid,nodev \
+    --tmpfs /tmp:size=96m,nr_inodes=1024,noexec,nosuid,nodev \
     --user 1000:1000 \
     --cap-drop ALL \
     --security-opt no-new-privileges:true \

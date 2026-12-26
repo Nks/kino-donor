@@ -252,6 +252,7 @@ fn make_scanner(
 ) -> Scanner {
     let config = Arc::clone(&app.cfg);
     let probe_config = Arc::clone(&app.cfg);
+    let probe_stop = app.stop.clone();
     let ids = provider_ids(Arc::clone(media_ids));
     let begin_ids = Arc::clone(media_ids);
     let ended_ids = Arc::clone(media_ids);
@@ -267,7 +268,7 @@ fn make_scanner(
         state: app.state.clone(),
         stop: app.stop.clone(),
         probe: Box::new(move |file: File| -> ProbeOutcome {
-            probe::probe(probe_config.as_ref(), file)
+            probe::probe(probe_config.as_ref(), &probe_stop, file)
         }),
         begin_pass: Box::new(move || begin_ids.clear()),
         provider_ids: Box::new(ids),
