@@ -311,11 +311,86 @@ fn check_config_exits_one_for_an_invalid_value() {
 }
 
 #[test]
+fn missing_state_and_temporary_folders_are_created_under_landlock() {
+    for command in ["check-config", "run"] {
+        for legacy in [false, true] {
+            let mut fixture = Fixture::new();
+            fixture.state = fixture.state.join("new/state");
+            fixture.tmp = fixture.tmp.join("new/tmp");
+            let cache = fixture.state.join("probe.json");
+            let mut extra = vec![("DONOR_TOKEN", "check-token"), ("LANDLOCK", "require")];
+            if legacy {
+                extra.push(("STATE_DIR", ""));
+                extra.push(("PROBE_CACHE", cache.to_str().unwrap()));
+            }
+            if command == "run" {
+                fixture.run(&extra).expect("the agent did not start").stop();
+            } else {
+                let output = fixture.output(&[command], &extra);
+                assert!(output.status.success(), "{output:?}");
+                assert!(text(&output.stdout).contains("run would start"));
+            }
+            assert!(fixture.state.is_dir() && fixture.tmp.is_dir(), "{command}");
+        }
+    }
+}
+
+#[test]
+fn a_state_folder_that_cannot_be_created_is_named_under_landlock() {
+    let mut fixture = Fixture::new();
+    let parent = fixture.state.clone();
+    set_mode(&parent, 0o500);
+    fixture.state = parent.join("new");
+    let extra = [("DONOR_TOKEN", "check-token"), ("LANDLOCK", "require")];
+    let check = fixture.output(&["check-config"], &extra);
+    let run = fixture.output(&["run"], &extra);
+    set_mode(&parent, 0o700);
+    assert_eq!(check.status.code(), Some(1), "{check:?}");
+    assert!(
+        text(&check.stdout).contains("run would not start: STATE_DIR "),
+        "{check:?}"
+    );
+    assert_eq!(run.status.code(), Some(1), "{run:?}");
+    assert!(
+        text(&run.stderr).contains("could not open application state: Permission denied"),
+        "{run:?}"
+    );
+}
+
+#[test]
+fn healthcheck_reads_a_blank_tmpdir_as_the_settings_do() {
+    let fixture = Fixture::new();
+    fixture.write_status(unix_now(), Default::default());
+    let healthy = fixture.output(&["healthcheck"], &[]);
+    assert!(healthy.status.success(), "{healthy:?}");
+    for blank in ["", " "] {
+        let output = fixture
+            .command(&["healthcheck"], &[("TMPDIR", blank)])
+            .current_dir(&fixture.tmp)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert_eq!(text(&output.stdout), "healthcheck: unavailable\n");
+    }
+}
+
+#[test]
 fn run_and_check_config_refuse_the_root_folder() {
     let fixture = Fixture::new();
     let link = fixture.temp.path().join("link");
     std::os::unix::fs::symlink("/", &link).unwrap();
-    for name in ["MOVIES_DIR", "TV_DIR", "STATE_DIR", "TMPDIR"] {
+    for name in [
+        "MOVIES_DIR",
+        "TV_DIR",
+        "STATE_DIR",
+        "TMPDIR",
+        "PLEX_DB",
+        "JELLYFIN_DB",
+        "PROBE_CACHE",
+        "HUB_CA_FILE",
+        "FFMPEG_PATH",
+        "FFPROBE_PATH",
+    ] {
         for value in ["/", link.to_str().unwrap()] {
             for (command, code) in [("check-config", 1), ("run", 2)] {
                 let extra = [("DONOR_TOKEN", "check-token"), (name, value)];

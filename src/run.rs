@@ -13,7 +13,7 @@ use crate::app::App;
 use crate::catalog::ids::{self, merge};
 use crate::catalog::scan::{ScanCtx, Scanner};
 use crate::catalog::state::StateDir;
-use crate::config::{Config, is_file_system_root, parse_bool};
+use crate::config::{Config, is_file_system_root, parse_bool, tmpdir_from_env};
 use crate::fsroot::{MediaRoot, Roots};
 use crate::health;
 use crate::heartbeat::{
@@ -177,12 +177,9 @@ pub fn run() -> ExitCode {
 }
 
 pub fn healthcheck() -> ExitCode {
-    let directory = std::env::var_os("TMPDIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp"));
-    let status = match health::read(&directory) {
-        Ok(status) => status,
-        Err(_) => {
+    let status = match tmpdir_from_env().map(|directory| health::read(&directory)) {
+        Ok(Ok(status)) => status,
+        _ => {
             println!("healthcheck: unavailable");
             return ExitCode::from(1);
         }
@@ -482,6 +479,11 @@ fn finish_shutdown(app: &App, pool: &PoolHandle) -> bool {
 }
 
 pub(crate) fn enforce(config: &Config) -> io::Result<Enforced> {
+    if !refuses_root() {
+        for folder in [&config.state_dir, &config.tmpdir] {
+            let _ = std::fs::create_dir_all(folder);
+        }
+    }
     let (policy, closed) = policy(config);
     let enforced = landlock::enforce(&policy, config.landlock)?;
     for warning in closed_warnings(&enforced, closed) {
@@ -541,7 +543,7 @@ fn policy(config: &Config) -> (Policy, Vec<String>) {
     if config.hub_ca_file.is_none() && !connect_ports.contains(&443) {
         connect_ports.push(443);
     }
-    let policy = Policy {
+    let mut policy = Policy {
         read,
         execute: vec![
             config.ffmpeg_path.clone(),
@@ -552,6 +554,23 @@ fn policy(config: &Config) -> (Policy, Vec<String>) {
         write_files: vec![PathBuf::from("/proc"), PathBuf::from("/dev/null")],
         connect_ports,
     };
+    for paths in [
+        &mut policy.read,
+        &mut policy.execute,
+        &mut policy.write,
+        &mut policy.write_files,
+    ] {
+        paths.retain(|path| {
+            let is_root = is_file_system_root(path);
+            if is_root {
+                closed.push(format!(
+                    "{} is the root folder / and stays closed",
+                    path.display()
+                ));
+            }
+            !is_root
+        });
+    }
     (policy, closed)
 }
 
@@ -765,6 +784,49 @@ mod tests {
                 PathBuf::from("/etc/resolv.conf"),
                 PathBuf::from("/etc/hosts")
             ]
+        );
+    }
+
+    #[test]
+    fn policy_drops_the_root_folder_from_every_list() {
+        let temp = tempfile::tempdir().unwrap();
+        let link = temp.path().join("link");
+        std::os::unix::fs::symlink("/", &link).unwrap();
+        let (mut config, _) =
+            Config::from_lookup(&|name| (name == "DONOR_TOKEN").then(|| "test-token".into()))
+                .unwrap();
+        config.movies_dir = temp.path().to_path_buf();
+        config.tv_dir = temp.path().to_path_buf();
+        config.plex_db = Some("/".into());
+        config.jellyfin_db = Some(link.join("jellyfin.db"));
+        config.probe_cache = Some("/probe.json".into());
+        config.hub_ca_file = Some("/tmp/..".into());
+        config.ffmpeg_path = "/".into();
+        config.ffprobe_path = link.clone();
+        config.state_dir = "/".into();
+        config.tmpdir = link.clone();
+        let (policy, closed) = policy(&config);
+        assert_eq!(
+            policy.read,
+            [
+                temp.path().to_path_buf(),
+                link.join("jellyfin.db"),
+                PathBuf::from("/probe.json"),
+                PathBuf::from("/etc/resolv.conf"),
+                PathBuf::from("/etc/hosts")
+            ]
+        );
+        assert_eq!(policy.execute, [PathBuf::from("/proc/self/exe")]);
+        assert!(policy.write.is_empty());
+        assert_eq!(
+            policy.write_files,
+            ["/proc", "/dev/null"].map(PathBuf::from)
+        );
+        let link = link.to_str().unwrap();
+        assert_eq!(
+            closed,
+            ["/", "/tmp/..", "/", link, "/", link]
+                .map(|path| format!("{path} is the root folder / and stays closed"))
         );
     }
 

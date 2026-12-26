@@ -13,7 +13,7 @@ use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -1513,19 +1513,54 @@ fn configuration_errors_name_the_variable_and_the_reason() {
 }
 
 #[cfg(feature = "media-dbs")]
-#[test]
-fn every_scan_reads_the_media_server_ids_again() {
-    let cert = make_cert();
-    let dirs = AgentDirs::new();
-    save_first_catalog(&dirs, &cert);
-    let database = dirs.state.parent().unwrap().join("jellyfin.db");
-    let connection = rusqlite::Connection::open(&database).unwrap();
+fn jellyfin_database(path: &Path, dirs: &AgentDirs) -> rusqlite::Connection {
+    let connection = rusqlite::Connection::open(path).unwrap();
     connection
         .execute_batch(&format!(
             "CREATE TABLE BaseItemProviders (ItemId TEXT, ProviderId TEXT, ProviderValue TEXT); CREATE TABLE BaseItems (Id TEXT, Type TEXT, Path TEXT, SeriesId TEXT, Size INTEGER, IsVirtualItem INTEGER); INSERT INTO BaseItemProviders VALUES ('movie-id', 'imdb', 'tt1111111'); INSERT INTO BaseItems VALUES ('movie-id', 'MediaBrowser.Controller.Entities.Movies.Movie', '{}', NULL, {FILE_SIZE}, 0);",
             dirs.movies.join("movie.mkv").display()
         ))
         .unwrap();
+    connection
+}
+
+#[cfg(feature = "media-dbs")]
+#[test]
+fn database_in_the_root_folder_is_read_under_landlock() {
+    let cert = make_cert();
+    let dirs = AgentDirs::new();
+    let built = dirs.state.parent().unwrap().join("jellyfin.db");
+    drop(jellyfin_database(&built, &dirs));
+    let database = "/kino-root.db";
+    std::fs::copy(&built, database).expect("scripts/check.Dockerfile creates /kino-root.db");
+    let hub = AgentHub::start(&cert);
+    let mut agent = spawn_agent(
+        &dirs,
+        &hub,
+        &cert,
+        &[("JELLYFIN_DB", database), ("LANDLOCK", "require")],
+    );
+    let read = wait_until(
+        || {
+            hub.heartbeats()
+                .iter()
+                .any(|(_, body)| item_paths(body).is_some_and(|items| items.contains("tt1111111")))
+        },
+        Duration::from_secs(25),
+    );
+    let (status, stdout, stderr) = stop_agent(&mut agent);
+    assert!(status.success(), "agent exit status was {status}: {stderr}");
+    assert!(read, "the database in / was not read: {stdout} {stderr}");
+}
+
+#[cfg(feature = "media-dbs")]
+#[test]
+fn every_scan_reads_the_media_server_ids_again() {
+    let cert = make_cert();
+    let dirs = AgentDirs::new();
+    save_first_catalog(&dirs, &cert);
+    let database = dirs.state.parent().unwrap().join("jellyfin.db");
+    let connection = jellyfin_database(&database, &dirs);
 
     std::fs::write(dirs.movies.join("slow.mkv"), vec![b'y'; FILE_SIZE]).unwrap();
     let probe = GatedProbe::new(&dirs);
