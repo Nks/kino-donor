@@ -18,9 +18,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use kino_donor::catalog::ignore::{KinoIgnore, is_excluded, parse_env, parse_kinoignore};
 use kino_donor::catalog::index::{Index, SharedIndex};
 use kino_donor::catalog::scan::{ProviderIdsFn, ScanCtx, Scanner, walk};
-use kino_donor::catalog::state::{
-    CATALOG_FILE, DIRS_FILE, JOURNAL_FILE, Journal, PUBLISH_FILE, Record, StateDir,
-};
+use kino_donor::catalog::state::{CATALOG_FILE, DIRS_FILE, JOURNAL_FILE, PUBLISH_FILE, StateDir};
 use kino_donor::config::Config;
 use kino_donor::fsroot::{MediaRoot, Roots};
 use kino_donor::shutdown::Stop;
@@ -33,6 +31,7 @@ const BIG: u64 = 1_048_577;
 enum ProbeMode {
     Ok,
     FailFirst,
+    StopAfterThird,
 }
 
 struct Counters {
@@ -114,11 +113,12 @@ fn build_scanner_with_grace(
     let index = SharedIndex::new();
     let state = StateDir::open(state_path).unwrap();
     let stop = Stop::new();
+    let probe_stop = stop.clone();
     let first_failed = Arc::new(AtomicBool::new(false));
     let probe_count = Arc::clone(&counters.probe_calls);
     let first_done = Arc::clone(&first_failed);
     let probe: Box<dyn Fn(File) -> ProbeOutcome + Send + Sync> = Box::new(move |_file| {
-        probe_count.fetch_add(1, Ordering::SeqCst);
+        let count = probe_count.fetch_add(1, Ordering::SeqCst) + 1;
         match mode {
             ProbeMode::Ok => ProbeOutcome::Ok(ProbeMeta::default()),
             ProbeMode::FailFirst => {
@@ -129,6 +129,12 @@ fn build_scanner_with_grace(
                         at_unix: now_unix(),
                     }
                 }
+            }
+            ProbeMode::StopAfterThird => {
+                if count == 3 {
+                    probe_stop.request();
+                }
+                ProbeOutcome::Ok(ProbeMeta::default())
             }
         }
     });
@@ -506,54 +512,30 @@ fn restart_serves_from_saved_state_without_one_probe() {
 #[test]
 fn interrupted_first_scan_resumes_from_journal() {
     let (_temp, movies, tv, state_path) = fixture();
-    let path = movies.join("a/ep1.mkv");
-    write_sparse(&path, BIG);
-    let metadata = std::fs::metadata(&path).unwrap();
-    use std::os::unix::fs::MetadataExt;
-    let mtime_ns = metadata.mtime() * 1_000_000_000 + metadata.mtime_nsec();
-    let state = StateDir::open(&state_path).unwrap();
-    let journal = Journal::new(&state, 25).unwrap();
-    journal
-        .append(&Record {
-            kind: Kind::Movies,
-            path: "a/ep1.mkv".to_owned(),
-            size: BIG,
-            mtime_ns,
-            probe: ProbeOutcome::Ok(ProbeMeta {
-                br: 99.0,
-                res: "2160p".to_owned(),
-                w: 3840,
-                h: 2160,
-                dur: 42.0,
-                tags: "title=Journal".to_owned(),
-            }),
-            ids: ProviderIds::default(),
-        })
-        .unwrap();
-    drop(journal);
+    for name in ["a/ep1.mkv", "a/ep2.mkv", "a/ep3.mkv", "a/ep4.mkv"] {
+        write_sparse(&movies.join(name), BIG);
+    }
+    let (scanner, counters, stop) =
+        build_scanner(&movies, &tv, &state_path, ProbeMode::StopAfterThird, "");
+    let interrupted = scanner.scan_once();
+    assert!(interrupted.aborted);
+    assert_eq!(counters.probe_calls.load(Ordering::SeqCst), 3);
+    assert!(state_path.join(JOURNAL_FILE).exists());
+    drop(scanner);
+    drop(counters);
+    drop(stop);
 
-    let (scanner, counters, _stop) = build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
-    let summary = scanner.scan_once();
+    let (resumed, resumed_counters, _stop) =
+        build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
+    let summary = resumed.scan_once();
     assert!(summary.published);
-    assert_eq!(summary.reused_from_journal, 1);
-    assert_eq!(counters.probe_calls.load(Ordering::SeqCst), 0);
-    assert!(!state_path.join(JOURNAL_FILE).exists());
-    let state = StateDir::open(&state_path).unwrap();
-    let index = state.load_index().unwrap();
-    let entry = index.get(Kind::Movies, "a/ep1.mkv").unwrap();
-    let record = state.read_record(entry.offset).unwrap();
+    assert_eq!(summary.reused_from_journal, 3);
+    assert_eq!(resumed_counters.probe_calls.load(Ordering::SeqCst), 1);
     assert_eq!(
-        record.probe,
-        ProbeOutcome::Ok(ProbeMeta {
-            br: 99.0,
-            res: "2160p".to_owned(),
-            w: 3840,
-            h: 2160,
-            dur: 42.0,
-            tags: "title=Journal".to_owned(),
-        })
+        published_paths(&state_path),
+        vec!["a/ep1.mkv", "a/ep2.mkv", "a/ep3.mkv", "a/ep4.mkv"]
     );
-    assert_eq!(record.ids.imdb.as_deref(), Some("tt-a/ep1.mkv"));
+    assert!(!state_path.join(JOURNAL_FILE).exists());
 }
 
 #[test]
@@ -728,6 +710,108 @@ fn failed_probe_retried_alone() {
         state.read_record(entry.offset).unwrap().probe,
         ProbeOutcome::Ok(_)
     ));
+}
+
+#[test]
+fn deleted_failed_probe_retry_preserves_without_publishing() {
+    let (_temp, movies, tv, state_path) = fixture();
+    let path = movies.join("a/ep1.mkv");
+    write_sparse(&path, BIG);
+    let (scanner, counters, _stop) =
+        build_scanner(&movies, &tv, &state_path, ProbeMode::FailFirst, "");
+    assert!(scanner.scan_once().published);
+    std::fs::remove_file(&path).unwrap();
+    std::thread::sleep(Duration::from_millis(80));
+    let retry = scanner.retry_failed_probes();
+    assert!(!retry.published);
+    assert_eq!(retry.preserved, 1);
+    assert_eq!(counters.published_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(counters.probe_calls.load(Ordering::SeqCst), 1);
+    assert!(!scanner.retry_failed_probes().published);
+    assert_eq!(counters.published_calls.load(Ordering::SeqCst), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn unopenable_failed_probe_retry_preserves_without_publishing() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_temp, movies, tv, state_path) = fixture();
+    let path = movies.join("a/ep1.mkv");
+    write_sparse(&path, BIG);
+    let (scanner, counters, _stop) =
+        build_scanner(&movies, &tv, &state_path, ProbeMode::FailFirst, "");
+    assert!(scanner.scan_once().published);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    std::thread::sleep(Duration::from_millis(80));
+    let retry = scanner.retry_failed_probes();
+    let immediate = scanner.retry_failed_probes();
+    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    assert!(!retry.published);
+    assert_eq!(retry.preserved, 1);
+    assert_eq!(counters.published_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(counters.probe_calls.load(Ordering::SeqCst), 1);
+    assert!(!immediate.published);
+    assert_eq!(counters.published_calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn run_does_not_spin_after_failed_file_is_deleted() {
+    let (_temp, movies, tv, state_path) = fixture();
+    let path = movies.join("a/ep1.mkv");
+    write_sparse(&path, BIG);
+    let (scanner, counters, stop) =
+        build_scanner(&movies, &tv, &state_path, ProbeMode::FailFirst, "");
+    let scanner = Arc::new(scanner);
+    let thread_scanner = Arc::clone(&scanner);
+    let handle = std::thread::spawn(move || thread_scanner.run());
+    assert!(wait_until(|| counters
+        .published_calls
+        .load(Ordering::SeqCst)
+        >= 1));
+    std::fs::remove_file(&path).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    let begins = counters.begin_calls.load(Ordering::SeqCst);
+    let published = counters.published_calls.load(Ordering::SeqCst);
+    stop.request();
+    handle.join().unwrap();
+    assert_eq!(begins, 1);
+    assert_eq!(published, 1);
+}
+
+#[test]
+fn missing_tv_root_does_not_start_another_pass() {
+    let (_temp, movies, tv, state_path) = fixture();
+    write_sparse(&movies.join("keep.mkv"), BIG);
+    std::fs::remove_dir(&tv).unwrap();
+    let (scanner, counters, stop) = build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
+    let scanner = Arc::new(scanner);
+    let thread_scanner = Arc::clone(&scanner);
+    let handle = std::thread::spawn(move || thread_scanner.run());
+    assert!(wait_until(|| counters
+        .published_calls
+        .load(Ordering::SeqCst)
+        >= 1));
+    std::thread::sleep(Duration::from_millis(200));
+    let begins = counters.begin_calls.load(Ordering::SeqCst);
+    stop.request();
+    handle.join().unwrap();
+    assert_eq!(begins, 1);
+}
+
+#[test]
+fn retry_drops_a_newly_excluded_failed_file_without_probing() {
+    let (_temp, movies, tv, state_path) = fixture();
+    write_sparse(&movies.join("a/ep1.mkv"), BIG);
+    let (scanner, counters, _stop) =
+        build_scanner(&movies, &tv, &state_path, ProbeMode::FailFirst, "");
+    assert!(scanner.scan_once().published);
+    write_text(&movies.join(".kinoignore"), "a/ep1.mkv\n");
+    std::thread::sleep(Duration::from_millis(80));
+    let retry = scanner.retry_failed_probes();
+    assert!(retry.published);
+    assert_eq!(counters.probe_calls.load(Ordering::SeqCst), 1);
+    assert!(published_paths(&state_path).is_empty());
 }
 
 #[test]
