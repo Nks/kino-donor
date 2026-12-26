@@ -3,10 +3,12 @@
 !Cargo.toml
 !Cargo.lock
 !src/
-!src/**
+!src/**/
+src/**
+!src/**/*.rs
 !tests/
 !tests/image/
 !tests/image/ffmpeg-corpus.sh
 !LICENSE
-.env*
-donor_token.txt
+**/.env*
+**/donor_token.txt

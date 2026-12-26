@@ -91,19 +91,22 @@ COPY . /src
 
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
-    --mount=type=cache,target=/target,sharing=locked \
     cargo build --release --locked \
  && cp /target/release/kino-donor /kino-donor \
  && chmod 0755 /kino-donor \
  && mkdir -p /licenses \
  && if [ -f /src/LICENSE ]; then cp /src/LICENSE /licenses/MIT; fi \
- && cargo metadata --format-version 1 --locked > /cargo-metadata.json \
+ && host=$(rustc -vV | awk '/^host:/ { print $2 }') \
+ && cargo tree -e normal --target "$host" --locked --prefix none > /cargo-tree.txt \
+ && cargo metadata --format-version 1 --locked --filter-platform "$host" > /cargo-metadata.json \
  && printf 'name\tversion\tlicense\n' > /licenses/third-party.txt \
- && jq -r '.packages[] | select(.name != "kino-donor") | [.name, .version, (.license // "NOASSERTION")] | @tsv' /cargo-metadata.json | sort >> /licenses/third-party.txt
+ && jq -r --rawfile tree /cargo-tree.txt '[$tree | split("\n")[] | select(length > 0) | capture("^(?<name>[^ ]+) v(?<version>[^ ]+)")] as $wanted | .packages[] | select(.name != "kino-donor") | select(. as $package | any($wanted[]; .name == $package.name and .version == $package.version)) | [.name, .version, (.license // "NOASSERTION")] | @tsv' /cargo-metadata.json > /licenses/third-party.body \
+ && sort /licenses/third-party.body >> /licenses/third-party.txt \
+ && rm /licenses/third-party.body
 
 FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS rootfs
 
-RUN install -d -m 1777 /state /tmp && chmod 1777 /state /tmp
+RUN install -d -m 1777 /out/state /out/tmp
 
 FROM scratch
 
@@ -116,16 +119,7 @@ COPY --from=rust /kino-donor /kino-donor
 COPY --from=ffmpeg /usr/local/bin/ffmpeg /usr/local/bin/ffprobe /usr/local/bin/
 COPY --from=ffmpeg /usr/local/share/licenses/ffmpeg/ /licenses/ffmpeg/
 COPY --from=rust /licenses/ /licenses/
-COPY --from=rootfs /state /state
-COPY --from=rootfs /tmp /tmp
-
-# BusyBox and musl are bind-mounted only for this build step; neither is
-# copied into the final image. COPY cannot preserve these directory modes.
-SHELL ["/tmp/busybox", "sh", "-c"]
-RUN --mount=type=bind,from=rootfs,source=/bin/busybox,target=/tmp/busybox \
-    --mount=type=bind,from=rootfs,source=/lib,target=/lib \
-    /tmp/busybox mkdir -p /state /tmp && \
-    /tmp/busybox chmod 1777 /state /tmp
+COPY --from=rootfs /out/ /
 
 USER 65532:65532
 ENTRYPOINT ["/kino-donor"]

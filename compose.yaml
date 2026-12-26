@@ -2,6 +2,7 @@ services:
   kino-donor:
     image: ghcr.io/nks/kino-donor:3
     restart: unless-stopped
+    # Must be able to read the media folders.
     user: "1000:1000"
     read_only: true
     cap_drop: [ALL]
@@ -19,6 +20,7 @@ services:
         max-file: "3"
     environment:
       DONOR_TOKEN_FILE: /run/secrets/donor_token
+      CHILD_MEMORY_LIMIT_MB: "30"
       MOVIES_DIR: /media/movies
       TV_DIR: /media/tv
       # Pledged bandwidth in Mbps; 0 disables rate limiting.
@@ -57,4 +59,6 @@ volumes:
 
 secrets:
   donor_token:
+    # Compose preserves the file owner and mode.
+    # chown 1000:1000 donor_token.txt && chmod 0400 donor_token.txt
     file: ./donor_token.txt
