@@ -1562,25 +1562,30 @@ fn restart_without_any_mount_keeps_the_saved_catalog_unconfirmed() {
 }
 
 #[cfg(target_os = "linux")]
-#[test]
-fn system_call_filter_of_an_old_docker_does_not_empty_the_list() {
+fn refuse_system_call(number: i64, error: i32) {
     use seccompiler::{SeccompAction, SeccompFilter};
 
+    let filter: seccompiler::BpfProgram = SeccompFilter::new(
+        [(number, Vec::new())].into_iter().collect(),
+        SeccompAction::Allow,
+        SeccompAction::Errno(error as u32),
+        std::env::consts::ARCH.try_into().unwrap(),
+    )
+    .unwrap()
+    .try_into()
+    .unwrap();
+    seccompiler::apply_filter(&filter).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn system_call_filter_of_an_old_docker_does_not_empty_the_list() {
     let (_temp, movies, tv, state_path) = fixture();
     write_sparse(&movies.join("a.mkv"), BIG);
     let (scanner, counters, _stop) = build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
     assert!(scanner.scan_once().published);
     let summary = std::thread::spawn(move || {
-        let filter: seccompiler::BpfProgram = SeccompFilter::new(
-            [(libc::SYS_faccessat2, Vec::new())].into_iter().collect(),
-            SeccompAction::Allow,
-            SeccompAction::Errno(libc::EPERM as u32),
-            std::env::consts::ARCH.try_into().unwrap(),
-        )
-        .unwrap()
-        .try_into()
-        .unwrap();
-        seccompiler::apply_filter(&filter).unwrap();
+        refuse_system_call(libc::SYS_faccessat2, libc::EPERM);
         let refused = rustix::fs::accessat(
             rustix::fs::CWD,
             "/",
@@ -1650,6 +1655,7 @@ fn rule_added_while_probing_hides_its_films_before_the_list_is_written() {
             std::thread::sleep(Duration::from_millis(80));
         }
         let probes = counters.probe_calls.load(Ordering::SeqCst);
+        let passes = counters.begin_calls.load(Ordering::SeqCst);
         let handle = std::thread::spawn(move || {
             if retrying {
                 scanner.retry_failed_probes()
@@ -1669,6 +1675,119 @@ fn rule_added_while_probing_hides_its_films_before_the_list_is_written() {
             1 + usize::from(retrying)
         );
         assert_eq!(counters.probe_calls.load(Ordering::SeqCst), probes + 2);
+        assert_eq!(counters.begin_calls.load(Ordering::SeqCst), passes + 1);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_library_and_a_changing_one_take_a_single_pass() {
+    for (locked, before_the_pass) in [("", true), ("Films", true), ("", false), ("Films", false)] {
+        let (_temp, movies, tv, state_path) = fixture();
+        write_sparse(&movies.join("Films/a.mkv"), BIG);
+        write_sparse(&tv.join("old.mkv"), BIG);
+        let (scanner, counters, _stop) =
+            build_scanner(&movies, &tv, &state_path, ProbeMode::Slow, "");
+        assert!(scanner.scan_once().published);
+        write_sparse(&tv.join("new.mkv"), BIG);
+        let locked = movies.join(locked);
+        if before_the_pass {
+            set_mode(&locked, 0o000);
+        }
+        let probes = counters.probe_calls.load(Ordering::SeqCst);
+        let handle = std::thread::spawn(move || scanner.scan_once());
+        assert!(wait_until(
+            || counters.probe_calls.load(Ordering::SeqCst) > probes
+        ));
+        set_mode(&locked, 0o000);
+        std::fs::create_dir(tv.join("downloading")).unwrap();
+        let summary = handle.join().unwrap();
+        set_mode(&locked, 0o700);
+        assert!(summary.completed && summary.published);
+        assert_eq!(summary.preserved, usize::from(before_the_pass));
+        assert_eq!(counters.begin_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            published_paths(&state_path),
+            vec!["Films/a.mkv", "new.mkv", "old.mkv"]
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn folder_that_opens_but_cannot_be_listed_takes_a_single_pass() {
+    let (_temp, movies, tv, state_path) = fixture();
+    write_sparse(&movies.join("a.mkv"), BIG);
+    write_sparse(&tv.join("b.mkv"), BIG);
+    let (scanner, counters, stop) = build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
+    assert!(scanner.scan_once().published);
+    std::os::unix::fs::symlink(".kinoignore", movies.join(".kinoignore")).unwrap();
+    let handle = std::thread::spawn(move || {
+        refuse_system_call(libc::SYS_getdents64, libc::EIO);
+        assert!(std::fs::read_dir("/").unwrap().next().unwrap().is_err());
+        scanner.scan_once()
+    });
+    wait_until(|| handle.is_finished() || counters.begin_calls.load(Ordering::SeqCst) > 5);
+    stop.request();
+    let summary = handle.join().unwrap();
+    assert_eq!(counters.begin_calls.load(Ordering::SeqCst), 2);
+    assert!(summary.completed);
+    assert_eq!(summary.preserved, 2);
+    assert_eq!(published_paths(&state_path), vec!["a.mkv", "b.mkv"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_write_does_not_restart_the_grace_time() {
+    let (_temp, movies, tv, state_path) = fixture();
+    write_sparse(&movies.join("a.mkv"), BIG);
+    write_sparse(&tv.join("b.mkv"), BIG);
+    let (scanner, _counters, _stop) = build_scanner_with_grace(
+        &movies,
+        &tv,
+        &state_path,
+        ProbeMode::Ok,
+        "",
+        Duration::from_secs(1),
+    );
+    assert!(scanner.scan_once().published);
+    std::fs::remove_file(movies.join("a.mkv")).unwrap();
+    set_mode(&state_path, 0o500);
+    let failed = scanner.scan_once();
+    set_mode(&state_path, 0o700);
+    assert!(!failed.completed);
+    std::thread::sleep(Duration::from_millis(1_100));
+    assert!(scanner.scan_once().published);
+    assert_eq!(published_paths(&state_path), vec!["b.mkv"]);
+}
+
+#[test]
+fn film_removed_while_probing_is_left_out_but_a_vanished_library_is_not() {
+    for whole_library in [false, true] {
+        let (_temp, movies, tv, state_path) = fixture();
+        write_sparse(&movies.join("a.mkv"), BIG);
+        write_sparse(&movies.join("b.mkv"), BIG);
+        write_sparse(&tv.join("c.mkv"), BIG);
+        let (scanner, counters, _stop) =
+            build_scanner(&movies, &tv, &state_path, ProbeMode::Slow, "");
+        let handle = std::thread::spawn(move || scanner.scan_once());
+        assert!(wait_until(
+            || counters.probe_calls.load(Ordering::SeqCst) == 3
+        ));
+        std::fs::create_dir(movies.join(".private")).unwrap();
+        std::fs::rename(movies.join("a.mkv"), movies.join(".private/a.mkv")).unwrap();
+        if whole_library {
+            std::fs::remove_file(movies.join("b.mkv")).unwrap();
+        }
+        let summary = handle.join().unwrap();
+        assert!(summary.published && summary.changed_meanwhile);
+        assert_eq!(counters.begin_calls.load(Ordering::SeqCst), 1);
+        let expected = if whole_library {
+            vec!["a.mkv", "b.mkv", "c.mkv"]
+        } else {
+            vec!["b.mkv", "c.mkv"]
+        };
+        assert_eq!(published_paths(&state_path), expected);
     }
 }
 

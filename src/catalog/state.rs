@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
@@ -556,6 +556,32 @@ impl CatalogWriter {
 
     pub(crate) fn index(&self) -> &Index {
         &self.index
+    }
+
+    pub(crate) fn without(mut self, films: &HashSet<(Kind, String)>) -> io::Result<Self> {
+        if self.failed {
+            return Err(io::Error::other("catalog writer is in a failed state"));
+        }
+        self.catalog.file.flush()?;
+        let written = open_read(&self.state, &self.catalog.temp_name)?;
+        let mut reader = BufReader::new(written);
+        let mut remaining = Self::new(&self.state)?;
+        loop {
+            match read_capped_line(&mut reader, MAX_LINE)? {
+                CappedLine::End => return Ok(remaining),
+                CappedLine::Oversized(_) => {}
+                CappedLine::Line(line) => {
+                    let record: Record = serde_json::from_slice(&line).map_err(json_error)?;
+                    let film = (record.kind, record.path);
+                    if !films.contains(&film) {
+                        remaining.push(&Record {
+                            path: film.1,
+                            ..record
+                        })?;
+                    }
+                }
+            }
+        }
     }
 
     pub fn push(&mut self, record: &Record) -> io::Result<u64> {
