@@ -9,7 +9,7 @@ use seccompiler::{
 
 type Rules = BTreeMap<i64, Vec<SeccompRule>>;
 
-pub fn apply_seccomp(self_pid: i32, self_tid: i32) -> Result<(), String> {
+pub fn apply_seccomp(self_pid: i32, may_write: bool) -> Result<(), String> {
     #[cfg(target_arch = "x86_64")]
     let arch = TargetArch::x86_64;
     #[cfg(target_arch = "aarch64")]
@@ -28,7 +28,8 @@ pub fn apply_seccomp(self_pid: i32, self_tid: i32) -> Result<(), String> {
     allow_common(&mut rules);
     #[cfg(target_arch = "x86_64")]
     allow_x86_64(&mut rules);
-    allow_conditional(&mut rules, self_pid, self_tid)?;
+    allow_opening(&mut rules, may_write)?;
+    allow_conditional(&mut rules, self_pid)?;
     install_seccomp(
         rules,
         arch,
@@ -51,8 +52,6 @@ fn allow_common(rules: &mut Rules) {
         libc::SYS_pwritev2,
         libc::SYS_lseek,
         libc::SYS_close,
-        libc::SYS_openat,
-        libc::SYS_openat2,
         libc::SYS_newfstatat,
         libc::SYS_fstat,
         libc::SYS_statx,
@@ -64,10 +63,8 @@ fn allow_common(rules: &mut Rules) {
         libc::SYS_ftruncate,
         libc::SYS_fsync,
         libc::SYS_fdatasync,
-        libc::SYS_mmap,
         libc::SYS_munmap,
         libc::SYS_mremap,
-        libc::SYS_mprotect,
         libc::SYS_madvise,
         libc::SYS_brk,
         libc::SYS_futex,
@@ -83,6 +80,7 @@ fn allow_common(rules: &mut Rules) {
         libc::SYS_clock_gettime,
         libc::SYS_clock_nanosleep,
         libc::SYS_nanosleep,
+        libc::SYS_restart_syscall,
         libc::SYS_gettimeofday,
         libc::SYS_ppoll,
         libc::SYS_pselect6,
@@ -117,7 +115,6 @@ fn allow_common(rules: &mut Rules) {
 #[cfg(target_arch = "x86_64")]
 fn allow_x86_64(rules: &mut Rules) {
     for number in [
-        libc::SYS_open,
         libc::SYS_stat,
         libc::SYS_lstat,
         libc::SYS_readlink,
@@ -135,10 +132,48 @@ fn allow_x86_64(rules: &mut Rules) {
     }
 }
 
-fn allow_conditional(rules: &mut Rules, self_pid: i32, self_tid: i32) -> Result<(), String> {
+fn allow_opening(rules: &mut Rules, may_write: bool) -> Result<(), String> {
+    for (number, flags_index) in [
+        (libc::SYS_openat, 2),
+        #[cfg(target_arch = "x86_64")]
+        (libc::SYS_open, 1),
+    ] {
+        if may_write {
+            allow(rules, number);
+        } else {
+            allow_when(
+                rules,
+                number,
+                vec![none_of(
+                    flags_index,
+                    libc::O_WRONLY | libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC,
+                )?],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn allow_conditional(rules: &mut Rules, self_pid: i32) -> Result<(), String> {
     let self_pid = u64::try_from(self_pid).map_err(|_| "invalid pid".to_owned())?;
-    let self_tid = u64::try_from(self_tid).map_err(|_| "invalid tid".to_owned())?;
     let clone_thread = u64::from(libc::CLONE_THREAD.unsigned_abs());
+    let exec = u64::from(libc::PROT_EXEC.unsigned_abs());
+    let write_exec = u64::from((libc::PROT_WRITE | libc::PROT_EXEC).unsigned_abs());
+
+    allow_when(
+        rules,
+        libc::SYS_mprotect,
+        vec![none_of(2, libc::PROT_EXEC)?],
+    )?;
+    allow_when(rules, libc::SYS_mmap, vec![none_of(2, libc::PROT_EXEC)?])?;
+    allow_when(
+        rules,
+        libc::SYS_mmap,
+        vec![
+            condition(2, SeccompCmpOp::MaskedEq(write_exec), exec)?,
+            none_of(3, libc::MAP_ANONYMOUS)?,
+        ],
+    )?;
 
     allow_when(
         rules,
@@ -152,17 +187,12 @@ fn allow_conditional(rules: &mut Rules, self_pid: i32, self_tid: i32) -> Result<
     allow_when(
         rules,
         libc::SYS_prlimit64,
-        vec![condition(0, SeccompCmpOp::Eq, 0)?],
+        vec![condition(0, SeccompCmpOp::Eq, 0)?, null_pointer(2)?],
     )?;
     allow_when(
         rules,
         libc::SYS_prlimit64,
-        vec![condition(0, SeccompCmpOp::Eq, self_pid)?],
-    )?;
-    allow_when(
-        rules,
-        libc::SYS_tkill,
-        vec![condition(0, SeccompCmpOp::Eq, self_tid)?],
+        vec![condition(0, SeccompCmpOp::Eq, self_pid)?, null_pointer(2)?],
     )?;
     allow_when(
         rules,
@@ -193,7 +223,7 @@ fn allow_conditional(rules: &mut Rules, self_pid: i32, self_tid: i32) -> Result<
         libc::SYS_fcntl,
         vec![
             condition(1, SeccompCmpOp::Eq, libc::F_SETFL as u64)?,
-            condition(2, SeccompCmpOp::MaskedEq(libc::O_ASYNC as u64), 0)?,
+            none_of(2, libc::O_ASYNC)?,
         ],
     )?;
 
@@ -236,6 +266,19 @@ fn rule(conditions: Vec<SeccompCondition>) -> Result<SeccompRule, String> {
 
 fn condition(arg_index: u8, op: SeccompCmpOp, value: u64) -> Result<SeccompCondition, String> {
     SeccompCondition::new(arg_index, SeccompCmpArgLen::Dword, op, value)
+        .map_err(|_| "sandbox-exec: seccomp condition could not be built".to_owned())
+}
+
+fn none_of(arg_index: u8, flags: i32) -> Result<SeccompCondition, String> {
+    condition(
+        arg_index,
+        SeccompCmpOp::MaskedEq(u64::from(flags.unsigned_abs())),
+        0,
+    )
+}
+
+fn null_pointer(arg_index: u8) -> Result<SeccompCondition, String> {
+    SeccompCondition::new(arg_index, SeccompCmpArgLen::Qword, SeccompCmpOp::Eq, 0)
         .map_err(|_| "sandbox-exec: seccomp condition could not be built".to_owned())
 }
 

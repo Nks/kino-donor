@@ -8,9 +8,11 @@
 )]
 
 use std::ffi::OsString;
+use std::fmt::Write as _;
 use std::fs::File;
 use std::path::PathBuf;
-use std::sync::Once;
+use std::sync::{Mutex, Once};
+use std::time::{Duration, Instant};
 
 use kino_donor::config::Config;
 use kino_donor::media::probe::{parse, probe};
@@ -18,6 +20,24 @@ use kino_donor::media::sandbox::set_test_sandbox_exe;
 use kino_donor::types::ProbeOutcome;
 
 static SANDBOX_EXE_INIT: Once = Once::new();
+static SANDBOX_LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+struct SandboxLines;
+
+impl log::Log for SandboxLines {
+    fn enabled(&self, _: &log::Metadata) -> bool {
+        true
+    }
+
+    fn log(&self, record: &log::Record) {
+        let line = record.args().to_string();
+        if record.level() == log::Level::Warn && line.contains("sandbox") {
+            SANDBOX_LINES.lock().unwrap().push(line);
+        }
+    }
+
+    fn flush(&self) {}
+}
 
 fn ensure_sandbox_exe() {
     SANDBOX_EXE_INIT.call_once(|| {
@@ -163,6 +183,27 @@ fn duplicate_tag_key_keeps_first_place_last_value() {
 }
 
 #[test]
+fn many_distinct_tag_keys_parse_within_one_second() {
+    let mut raw = String::with_capacity(2_000_000);
+    raw.push_str(r#"{"format":{"tags":{"#);
+    for index in 0..100_000 {
+        if index > 0 {
+            raw.push(',');
+        }
+        write!(&mut raw, "\"key{index}\":null").unwrap();
+    }
+    raw.push_str("}}}");
+    let started = Instant::now();
+    let meta = parse(raw.as_bytes()).unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "parsing took {:?}",
+        started.elapsed()
+    );
+    assert!(meta.tags.is_empty());
+}
+
+#[test]
 fn na_values_fail() {
     assert!(parse(br#"{"format": {"bit_rate": "N/A", "duration": "12"}}"#).is_err());
     assert!(parse(br#"{"format": {"duration": "N/A"}}"#).is_err());
@@ -215,4 +256,26 @@ fn garbage_input_fails() {
     std::fs::write(&path, b"not a media file").unwrap();
     let outcome = probe(&test_config(), File::open(&path).unwrap());
     assert!(matches!(outcome, ProbeOutcome::Failed { .. }));
+}
+
+#[test]
+fn sandbox_that_cannot_start_is_one_warn_line() {
+    ensure_sandbox_exe();
+    log::set_logger(&SandboxLines).unwrap();
+    log::set_max_level(log::LevelFilter::Warn);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("garbage.bin");
+    std::fs::write(&path, b"not a media file").unwrap();
+    let mut config = test_config();
+    probe(&config, File::open(&path).unwrap());
+    assert!(SANDBOX_LINES.lock().unwrap().is_empty());
+
+    config.ffprobe_path = PathBuf::from("/nonexistent-kd-ffprobe");
+    for _ in 0..2 {
+        let outcome = probe(&config, File::open(&path).unwrap());
+        assert!(matches!(outcome, ProbeOutcome::Failed { .. }));
+    }
+    let lines = SANDBOX_LINES.lock().unwrap();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("No such file"), "{lines:?}");
 }

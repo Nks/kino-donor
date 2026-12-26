@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use jiff::{Timestamp, civil::Date, tz::TimeZone};
+use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
 
@@ -19,6 +20,10 @@ const FLUSH_INTERVAL: Duration = Duration::from_secs(60);
 const FLUSH_RETRY: Duration = Duration::from_secs(10);
 const FLUSH_BYTES: u64 = 1_000_000_000;
 const MAX_DAYS: usize = 64;
+const MINUTES_PER_DAY: u32 = 24 * 60;
+pub const PAUSE_FILE: &str = "paused";
+pub const BYTES_PER_GB: f64 = 1_000_000_000.0;
+const USAGE_FILE: &str = "usage.json";
 
 pub trait Clock: Send + Sync {
     fn now(&self) -> Timestamp;
@@ -99,7 +104,15 @@ pub fn parse_active_hours(raw: &str) -> Result<Vec<Window>, String> {
         let Some((start, end)) = item.split_once('-') else {
             return Err(format!("invalid active-hours window: {item}"));
         };
-        windows.push(Window::new(parse_clock(start)?, parse_clock(end)?));
+        let window = Window::new(parse_clock(start)?, parse_clock(end)?);
+        if window.start % MINUTES_PER_DAY == window.end % MINUTES_PER_DAY
+            && window != Window::new(0, MINUTES_PER_DAY)
+        {
+            return Err(format!(
+                "active-hours window {item} is empty; use 00:00-24:00 for the whole day"
+            ));
+        }
+        windows.push(window);
     }
     Ok(windows)
 }
@@ -133,13 +146,26 @@ pub struct UsageSnapshot {
     pub month_bytes: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PauseReason {
     Owner,
     DailyQuota,
     MonthlyQuota,
     OutsideHours,
     StateUnwritable,
+}
+
+impl PauseReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Owner => "owner",
+            Self::DailyQuota => "daily_quota",
+            Self::MonthlyQuota => "monthly_quota",
+            Self::OutsideHours => "outside_hours",
+            Self::StateUnwritable => "state_unwritable",
+        }
+    }
 }
 
 pub struct Usage {
@@ -169,7 +195,26 @@ impl Usage {
         Self::open_at(config, SystemClock)
     }
 
-    pub fn open_at(config: &Config, clock: impl Clock + 'static) -> io::Result<Self> {
+    pub fn peek(config: &Config) -> io::Result<(Self, Option<io::Error>)> {
+        let (days, error) = match read_days(&config.state_dir.join(USAGE_FILE)) {
+            Ok(days) => (days, None),
+            Err(error) => (BTreeMap::new(), Some(error)),
+        };
+        let unreadable = error
+            .as_ref()
+            .is_some_and(|error| error.kind() != io::ErrorKind::InvalidData);
+        let mut usage = Self::with_days(config, SystemClock, days, unreadable)?;
+        usage.memory_only = true;
+        usage.tick();
+        Ok((usage, error))
+    }
+
+    fn with_days(
+        config: &Config,
+        clock: impl Clock + 'static,
+        days: BTreeMap<String, u64>,
+        unreadable: bool,
+    ) -> io::Result<Self> {
         let windows = parse_active_hours(&config.active_hours)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         let zone_name = if config.tz.trim().is_empty() {
@@ -180,14 +225,10 @@ impl Usage {
         let timezone = TimeZone::get(zone_name)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
         let state_dir = config.state_dir.clone();
-        let usage_path = state_dir.join("usage.json");
-        let pause_path = state_dir.join("paused");
+        let usage_path = state_dir.join(USAGE_FILE);
+        let pause_path = state_dir.join(PAUSE_FILE);
         let start = clock.instant();
-        let (days, load_error) = match load_days(&usage_path, &state_dir.join("usage.json.bad")) {
-            Ok(days) => (days, None),
-            Err(error) => (BTreeMap::new(), Some(error)),
-        };
-        let usage = Self {
+        Ok(Self {
             daily_limit_gb: config.daily_limit_gb,
             monthly_limit_gb: config.monthly_limit_gb,
             windows,
@@ -201,11 +242,23 @@ impl Usage {
                 days,
                 unflushed: 0,
                 last_attempt: start,
-                flush_failed: load_error.is_some(),
+                flush_failed: unreadable,
             }),
             write_lock: Mutex::new(()),
-            memory_only: load_error.is_some(),
+            memory_only: unreadable,
+        })
+    }
+
+    pub fn open_at(config: &Config, clock: impl Clock + 'static) -> io::Result<Self> {
+        let loaded = load_days(
+            &config.state_dir.join(USAGE_FILE),
+            &config.state_dir.join("usage.json.bad"),
+        );
+        let (days, load_error) = match loaded {
+            Ok(days) => (days, None),
+            Err(error) => (BTreeMap::new(), Some(error)),
         };
+        let usage = Self::with_days(config, clock, days, load_error.is_some())?;
         if let Some(error) = load_error {
             if usage.has_limit() {
                 return Err(io::Error::other(format!(
@@ -356,6 +409,15 @@ impl Usage {
 }
 
 fn load_days(usage_path: &Path, bad_path: &Path) -> io::Result<BTreeMap<String, u64>> {
+    match read_days(usage_path) {
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+            damaged(usage_path, bad_path, &error.to_string())
+        }
+        result => result,
+    }
+}
+
+fn read_days(usage_path: &Path) -> io::Result<BTreeMap<String, u64>> {
     let data = match fs::read(usage_path) {
         Ok(data) => data,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -365,16 +427,20 @@ fn load_days(usage_path: &Path, bad_path: &Path) -> io::Result<BTreeMap<String, 
     };
     let mut days = match serde_json::from_slice::<BTreeMap<String, u64>>(&data) {
         Ok(days) => days,
-        Err(_) => return damaged(usage_path, bad_path, "invalid usage file"),
+        Err(_) => return Err(invalid_data("invalid usage file")),
     };
     let valid = days
         .keys()
         .all(|key| key.len() == 10 && key.parse::<Date>().is_ok());
     if !valid {
-        return damaged(usage_path, bad_path, "invalid usage dates");
+        return Err(invalid_data("invalid usage dates"));
     }
     prune(&mut days, None);
     Ok(days)
+}
+
+fn invalid_data(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
 fn damaged(usage_path: &Path, bad_path: &Path, message: &str) -> io::Result<BTreeMap<String, u64>> {
@@ -452,7 +518,7 @@ fn day_month_bytes(days: &BTreeMap<String, u64>, date: Date) -> (u64, u64) {
 }
 
 fn quota_reached(bytes: u64, limit: f64) -> bool {
-    limit > 0.0 && limit.is_finite() && bytes as f64 >= limit * 1_000_000_000.0
+    limit > 0.0 && limit.is_finite() && bytes as f64 >= limit * BYTES_PER_GB
 }
 
 fn reason_from_bits(bits: u8) -> Option<PauseReason> {

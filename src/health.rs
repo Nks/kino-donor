@@ -5,10 +5,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
+use crate::usage::PauseReason;
+
 pub const STATUS_FILE: &str = "status.json";
 
 const MAX_STATUS_BYTES: usize = 64 * 1024;
-const STALE_AFTER_SEC: u64 = 120;
+pub const STALE_AFTER_SEC: u64 = 120;
 const STARTUP_GRACE_SEC: u64 = 120;
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -19,7 +21,7 @@ pub struct Status {
     pub active_since: u64,
     pub last_heartbeat_ok: Option<u64>,
     pub interval_sec: u64,
-    pub blocked: Option<String>,
+    pub blocked: Option<PauseReason>,
     pub active_streams: u64,
     pub observed_mbps: f64,
     pub movies: u64,
@@ -97,10 +99,13 @@ pub fn verdict(status: &Status, now: u64) -> Result<(), String> {
     if status.blocked.is_some() {
         return Ok(());
     }
-    if now.saturating_sub(status.active_since) <= STARTUP_GRACE_SEC {
+    let latest = now.saturating_add(STALE_AFTER_SEC);
+    if status.active_since <= latest && now.saturating_sub(status.active_since) <= STARTUP_GRACE_SEC
+    {
         return Ok(());
     }
-    let Some(last_heartbeat_ok) = status.last_heartbeat_ok else {
+    let last_heartbeat_ok = status.last_heartbeat_ok.filter(|time| *time <= latest);
+    let Some(last_heartbeat_ok) = last_heartbeat_ok else {
         return Err("no successful heartbeat".to_owned());
     };
     let heartbeat_age = now.saturating_sub(last_heartbeat_ok);

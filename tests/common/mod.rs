@@ -57,7 +57,8 @@ pub fn make_config(cert: &TestCert, port: u16) -> Config {
             host: "127.0.0.1".to_owned(),
             port,
             base: String::new(),
-        },
+        }
+        .into(),
         token: Secret::from("pool-test-token"),
         allow_insecure_http: false,
         pledged_mbps: 300.0,

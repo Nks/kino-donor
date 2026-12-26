@@ -252,6 +252,44 @@ fn pledged_aliases_and_precedence_match_python() {
 }
 
 #[test]
+fn unusable_speed_limits_warn_about_the_default() {
+    for name in ["PLEDGED_MBPS", "RATE_LIMIT_MBPS", "MAX_MBPS"] {
+        for raw in [".5", "~50", "fast"] {
+            let (config, warnings) = parse_with_token(&[(name, raw)]).unwrap();
+            assert_eq!(config.pledged_mbps, 300.0);
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert!(warnings[0].contains(name) && warnings[0].contains("300"));
+        }
+    }
+    for raw in ["", "0", "50 mbps"] {
+        let (_, warnings) = parse_with_token(&[("PLEDGED_MBPS", raw)]).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+}
+
+#[test]
+fn active_hours_follow_the_usage_parser() {
+    for raw in [
+        "18:00-24:00",
+        "00:00-24:00",
+        "22:00-02:00, 09:00-10:00",
+        " ",
+    ] {
+        let (config, _) = parse_with_token(&[("ACTIVE_HOURS", raw)]).unwrap();
+        assert_eq!(config.active_hours, raw.trim());
+    }
+    for (raw, reason) in [
+        ("00:00-00:00", "empty"),
+        ("24:01-02:00", "24:01"),
+        ("09:00", "09:00"),
+    ] {
+        let error = parse_with_token(&[("ACTIVE_HOURS", raw)]).unwrap_err();
+        assert_eq!(error.variable, "ACTIVE_HOURS");
+        assert!(error.message.contains(reason), "{}", error.message);
+    }
+}
+
+#[test]
 fn all_pledged_vector_cases_pass() {
     let vectors: Vec<Value> = serde_json::from_str(include_str!("vectors/mbps.json")).unwrap();
     for vector in vectors {
