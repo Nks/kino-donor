@@ -76,7 +76,7 @@ run_donor() {
       --read-only \
       --cap-drop ALL \
       --security-opt no-new-privileges:true \
-      --tmpfs /tmp:size=64m,noexec,nosuid,nodev \
+      --tmpfs /tmp:size=96m,noexec,nosuid,nodev \
       --memory 256m \
       --memory-swap 256m \
       --cpus 2 \
@@ -127,11 +127,11 @@ fi
 
 if ! printf '%s\n' "$fs_listing" | awk '
 BEGIN {
-  n = split("kino-donor licenses licenses/MIT licenses/ffmpeg licenses/ffmpeg/COPYING.LGPLv2.1 licenses/ffmpeg/CONFIGURE licenses/ffmpeg/SOURCE licenses/ffmpeg/VERSION licenses/third-party.txt usr usr/local usr/local/bin usr/local/bin/ffmpeg usr/local/bin/ffprobe state tmp", expected, " ")
+  n = split("kino-donor licenses licenses/MIT licenses/ffmpeg licenses/ffmpeg/COPYING.LGPLv2.1 licenses/ffmpeg/CONFIGURE licenses/ffmpeg/SOURCE licenses/ffmpeg/VERSION licenses/third-party.txt licenses/crates licenses/musl licenses/musl/COPYRIGHT licenses/rust licenses/rust/COPYRIGHT-library.html usr usr/local usr/local/bin usr/local/bin/ffmpeg usr/local/bin/ffprobe state tmp", expected, " ")
   for (i = 1; i <= n; i++) wanted[expected[i]] = 1
   m = split(".dockerenv dev dev/console dev/pts dev/shm etc etc/hostname etc/hosts etc/mtab etc/resolv.conf proc sys", runtime_paths, " ")
   for (i = 1; i <= m; i++) runtime[runtime_paths[i]] = 1
-  n = split("kino-donor licenses/MIT licenses/ffmpeg/COPYING.LGPLv2.1 licenses/ffmpeg/CONFIGURE licenses/ffmpeg/SOURCE licenses/ffmpeg/VERSION licenses/third-party.txt usr/local/bin/ffmpeg usr/local/bin/ffprobe", file_paths, " ")
+  n = split("kino-donor licenses/MIT licenses/ffmpeg/COPYING.LGPLv2.1 licenses/ffmpeg/CONFIGURE licenses/ffmpeg/SOURCE licenses/ffmpeg/VERSION licenses/third-party.txt licenses/musl/COPYRIGHT licenses/rust/COPYRIGHT-library.html usr/local/bin/ffmpeg usr/local/bin/ffprobe", file_paths, " ")
   for (i = 1; i <= n; i++) file_wanted[file_paths[i]] = 1
   n = split("kino-donor usr/local/bin/ffmpeg usr/local/bin/ffprobe", binary_paths, " ")
   for (i = 1; i <= n; i++) binary_wanted[binary_paths[i]] = 1
@@ -164,7 +164,7 @@ BEGIN {
       printf "not executable: /%s\n", path
       bad = 1
     }
-  } else {
+  } else if (path !~ /^licenses\/crates\//) {
     printf "unexpected path: %s\n", $0
     bad = 1
   }
@@ -236,9 +236,16 @@ printf '%s\n' "$third_party" | awk -F '\t' 'NR > 1 && ($1 == "rustls" || $1 == "
 printf '%s\n' "$third_party" | awk -F '\t' '$1 == "rustls" { found = 1 } END { exit(found ? 0 : 1) }' || fail "third-party.txt does not list rustls"
 printf '%s\n' "$third_party" | awk -F '\t' '$1 == "serde" { found = 1 } END { exit(found ? 0 : 1) }' || fail "third-party.txt does not list serde"
 
+tar -xf "$export_file" -C "$tmp_dir" licenses || fail "could not extract /licenses"
+tail -n +2 "$tmp_dir/licenses/third-party.txt" | while read -r name version _; do
+  texts=$(find "$tmp_dir/licenses/crates/$name-$version" -type f -size +0) || texts=
+  [ -n "$texts" ] || fail "no licence text for $name $version"
+done || exit 1
+grep -q 'Rich Felker' "$tmp_dir/licenses/musl/COPYRIGHT" || fail "no licence text for musl"
+
 if ! docker_cmd run --rm --name "$writable_container" --network none \
     --read-only \
-    --tmpfs /tmp:size=64m,noexec,nosuid,nodev \
+    --tmpfs /tmp:size=96m,noexec,nosuid,nodev \
     --user 1000:1000 \
     --cap-drop ALL \
     --security-opt no-new-privileges:true \

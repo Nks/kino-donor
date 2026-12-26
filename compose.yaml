@@ -8,7 +8,7 @@ services:
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     tmpfs:
-      - /tmp:size=64m,noexec,nosuid,nodev
+      - /tmp:size=96m,noexec,nosuid,nodev
     mem_limit: 448m
     memswap_limit: 448m
     cpus: 2

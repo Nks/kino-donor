@@ -19,7 +19,7 @@ use kino_donor::fsroot::MediaRoot;
 use kino_donor::media::sandbox::set_test_sandbox_exe;
 use kino_donor::media::subs::{
     FailureMemory, MAX_SUB_TRACK_BYTES, SubsCtx, SubsError, SubsReply, cap_stderr, extract,
-    guess_lang, sweep_leftovers,
+    guess_lang, subtitle_timeout, sweep_leftovers,
 };
 use kino_donor::shutdown::Stop;
 use kino_donor::types::{Kind, SubTrack};
@@ -222,6 +222,47 @@ fn make_large_mkv(path: &Path) {
     assert!(status.success());
 }
 
+fn make_twelve_track_mkv(path: &Path) {
+    let inputs = tempfile::tempdir().unwrap();
+    let mut subtitle_inputs = Vec::new();
+    for index in 0..12 {
+        let ass = inputs.path().join(format!("input{index}.ass"));
+        write_ass(&ass);
+        if index == 0 {
+            let mut raw = std::fs::read(&ass).unwrap();
+            raw.extend_from_slice(
+                b"Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,",
+            );
+            raw.resize(raw.len() + 1536 * 1024, b'x');
+            raw.extend_from_slice(b"\n");
+            std::fs::write(&ass, raw).unwrap();
+        }
+        subtitle_inputs.push(ass);
+    }
+    let mut command = std::process::Command::new("ffmpeg");
+    command.args([
+        "-v",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc=duration=1:size=160x120:rate=10",
+    ]);
+    for input in &subtitle_inputs {
+        command.arg("-i").arg(input);
+    }
+    command.args(["-map", "0:v"]);
+    for index in 1..=12 {
+        command.arg("-map").arg(format!("{index}:s"));
+    }
+    let status = command
+        .args(["-c:v", "mpeg4", "-c:s", "copy", "-t", "1"])
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
 fn make_limited_mkv(path: &Path) {
     let inputs = tempfile::tempdir().unwrap();
     let large = inputs.path().join("large.srt");
@@ -407,6 +448,37 @@ fn embedded_mkv_and_mp4_tracks_are_extracted() {
     assert_eq!(embedded.len(), 1);
     assert_eq!(embedded[0].ext, ".srt");
     assert_eq!(embedded[0].lang, "en");
+    assert_temp_empty(scratch.path());
+}
+
+#[test]
+fn twelve_embedded_tracks_keep_a_track_larger_than_one_mib() {
+    let library = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let root_path = library.path().join("root");
+    std::fs::create_dir(&root_path).unwrap();
+    make_twelve_track_mkv(&root_path.join("movie.mkv"));
+    let root = MediaRoot::open(Kind::Movies, &root_path).unwrap();
+    let config = test_config(scratch.path());
+    let stop = Stop::new();
+    let failures = FailureMemory::new();
+    let is_excluded = |_: &str, _: bool| false;
+    let ctx = SubsCtx {
+        config: &config,
+        stop: &stop,
+        failures: &failures,
+        is_excluded: &is_excluded,
+    };
+
+    let reply = extract(&ctx, &root, "movie.mkv", MAX_SUB_TRACK_BYTES).unwrap();
+    assert!(reply.ok, "{reply:?}");
+    let embedded = reply
+        .tracks
+        .iter()
+        .filter(|track| track.source == "embedded")
+        .collect::<Vec<_>>();
+    assert_eq!(embedded.len(), 12);
+    assert!(embedded.iter().any(|track| track.data.len() > 1024 * 1024));
     assert_temp_empty(scratch.path());
 }
 
@@ -628,7 +700,7 @@ fn json_writer_coalesces_runs_and_chunks_base64() {
 }
 
 #[test]
-fn reply_tracks_are_capped_at_32() {
+fn all_small_sidecars_are_returned() {
     let library = tempfile::tempdir().unwrap();
     let scratch = tempfile::tempdir().unwrap();
     let root_path = library.path().join("root");
@@ -651,29 +723,30 @@ fn reply_tracks_are_capped_at_32() {
 
     let reply = extract(&ctx, &root, "movie.mp4", MAX_SUB_TRACK_BYTES).unwrap();
     assert!(reply.ok, "{reply:?}");
-    assert!(reply.partial);
-    assert_eq!(reply.tracks.len(), 32);
+    assert!(!reply.partial);
+    assert_eq!(reply.tracks.len(), 40);
     assert_temp_empty(scratch.path());
 }
 
 #[test]
-fn directory_listing_is_bounded() {
+fn directory_listing_has_no_entry_limit() {
     let library = tempfile::tempdir().unwrap();
     let scratch = tempfile::tempdir().unwrap();
     let root_path = library.path().join("root");
     std::fs::create_dir(&root_path).unwrap();
-    make_video(&root_path.join("movie.mp4"));
-    for index in 0..2_005 {
-        std::fs::write(root_path.join(format!("sidecar{index}.srt")), b"x").unwrap();
+    make_video(&root_path.join("Film.mp4"));
+    for index in 0..3_000 {
+        std::fs::write(root_path.join(format!("filler{index}.txt")), b"x").unwrap();
     }
+    write_srt(&root_path.join("Film.ru.srt"));
     let root = MediaRoot::open(Kind::Movies, &root_path).unwrap();
     let config = test_config(scratch.path());
     let stop = Stop::new();
     let failures = FailureMemory::new();
-    let excluded_calls = AtomicUsize::new(0);
+    let irrelevant_calls = AtomicUsize::new(0);
     let is_excluded = |rel: &str, _: bool| {
-        if rel.ends_with(".srt") {
-            excluded_calls.fetch_add(1, Ordering::Relaxed);
+        if rel.ends_with(".txt") {
+            irrelevant_calls.fetch_add(1, Ordering::Relaxed);
         }
         false
     };
@@ -684,9 +757,13 @@ fn directory_listing_is_bounded() {
         is_excluded: &is_excluded,
     };
 
-    let reply = extract(&ctx, &root, "movie.mp4", MAX_SUB_TRACK_BYTES).unwrap();
+    let reply = extract(&ctx, &root, "Film.mp4", MAX_SUB_TRACK_BYTES).unwrap();
     assert!(reply.ok, "{reply:?}");
-    assert!(excluded_calls.load(Ordering::Relaxed) <= 2_000);
+    assert_eq!(irrelevant_calls.load(Ordering::Relaxed), 0);
+    assert!(reply.tracks.iter().any(|track| {
+        track.source == "external" && track.title == "ru" && track.lang == "ru"
+    }));
+    assert_temp_empty(scratch.path());
 }
 
 #[test]
@@ -722,7 +799,36 @@ fn parent_folder_is_listed_once() {
 }
 
 #[test]
-fn relative_symlinks_outside_root_are_refused_and_count_as_siblings() {
+fn broken_video_link_is_not_a_sibling() {
+    let library = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let root_path = library.path().join("root");
+    std::fs::create_dir(&root_path).unwrap();
+    make_video(&root_path.join("film.mp4"));
+    write_srt(&root_path.join("english.srt"));
+    std::os::unix::fs::symlink("missing.mkv", root_path.join("Old.mkv")).unwrap();
+    let root = MediaRoot::open(Kind::Movies, &root_path).unwrap();
+    let config = test_config(scratch.path());
+    let stop = Stop::new();
+    let failures = FailureMemory::new();
+    let is_excluded = |_: &str, _: bool| false;
+    let ctx = SubsCtx {
+        config: &config,
+        stop: &stop,
+        failures: &failures,
+        is_excluded: &is_excluded,
+    };
+
+    let reply = extract(&ctx, &root, "film.mp4", MAX_SUB_TRACK_BYTES).unwrap();
+    assert!(reply.ok, "{reply:?}");
+    assert_eq!(reply.tracks.len(), 1);
+    assert_eq!(reply.tracks[0].title, "english");
+    assert_eq!(reply.tracks[0].lang, "en");
+    assert_temp_empty(scratch.path());
+}
+
+#[test]
+fn relative_symlinks_outside_root_are_refused_and_do_not_count_as_siblings() {
     let library = tempfile::tempdir().unwrap();
     let scratch = tempfile::tempdir().unwrap();
     let root_path = library.path().join("root");
@@ -755,7 +861,7 @@ fn relative_symlinks_outside_root_are_refused_and_count_as_siblings() {
         .iter()
         .map(|track| track.title.as_str())
         .collect::<Vec<_>>();
-    assert_eq!(titles, vec!["en"]);
+    assert_eq!(titles, vec!["en", "notes.en"]);
 }
 
 #[test]
@@ -957,6 +1063,16 @@ fn extraction_leaves_foreign_tmpdir_folder_untouched() {
     assert!(reply.ok, "{reply:?}");
     assert!(foreign.path().exists());
     assert_eq!(std::fs::read(foreign_file).unwrap(), b"x");
+}
+
+#[test]
+fn timeout_of_200_mb_file_is_not_below_90_seconds() {
+    let scratch = tempfile::tempdir().unwrap();
+    let config = test_config(scratch.path());
+    assert_eq!(
+        subtitle_timeout(&config, 200 * 1024 * 1024),
+        Duration::from_secs(90)
+    );
 }
 
 #[test]

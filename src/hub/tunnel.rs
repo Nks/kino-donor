@@ -10,13 +10,14 @@ use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, StreamOwned};
 use socket2::{Domain, Protocol, Socket, TcpKeepalive, Type};
 
-use crate::config::Config;
+use crate::config::{Config, HubUrl};
 
 const CONNECT_DEADLINE: Duration = Duration::from_secs(15);
-const TRANSFER_WRITE_TIMEOUT: Duration = Duration::from_secs(60);
+const TRANSFER_WRITE_TIMEOUT: Duration = Duration::from_secs(260);
 const MAX_HEAD_BYTES: usize = 16 * 1024;
 const MAX_HEADERS: usize = 64;
 const MAX_COMMAND_BYTES: usize = 8 * 1024;
+const INVALID_COMMAND_REPLY: &[u8] = b"{\"ok\": false, \"error\": \"invalid_command\"}\n";
 
 #[derive(Clone)]
 pub struct TlsSetup {
@@ -226,64 +227,73 @@ impl Tunnel {
     }
 
     fn read_command_inner(&mut self) -> io::Result<Vec<u8>> {
-        if let Some(position) = self.pending.iter().position(|byte| *byte == b'\n') {
-            let mut line: Vec<u8> = self.pending.drain(..=position).collect();
-            if line.last() == Some(&b'\n') {
-                line.pop();
-            }
-            if line.last() == Some(&b'\r') {
-                line.pop();
-            }
-            if line.len() > MAX_COMMAND_BYTES {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "command line too long",
-                ));
-            }
-            return Ok(line);
-        }
-        let mut line: Vec<u8> = self.pending.drain(..).collect();
-        if line.len() > MAX_COMMAND_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "command line too long",
-            ));
-        }
-        let mut chunk = vec![0u8; 4096];
+        let mut line = Vec::new();
+        let mut carriage_return = false;
         loop {
-            let count = self.stream.read(&mut chunk)?;
-            if count == 0 {
-                if line.is_empty() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "connection closed before command",
-                    ));
-                }
-                return Ok(line);
-            }
-            for (consumed, byte) in chunk.iter().take(count).enumerate() {
-                if *byte == b'\n' {
-                    self.pending.extend(
-                        chunk
-                            .iter()
-                            .skip(consumed + 1)
-                            .take(count - consumed - 1)
-                            .copied(),
-                    );
-                    if line.last() == Some(&b'\r') {
-                        line.pop();
+            if self.pending.is_empty() {
+                let read_len = MAX_COMMAND_BYTES
+                    .saturating_add(1)
+                    .saturating_sub(line.len())
+                    .min(4096);
+                let mut chunk = vec![0u8; read_len];
+                let count = self.stream.read(&mut chunk)?;
+                if count == 0 {
+                    if carriage_return {
+                        if line.len() == MAX_COMMAND_BYTES {
+                            self.reject_command()?;
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "command line too long",
+                            ));
+                        }
+                        line.push(b'\r');
+                    }
+                    if line.is_empty() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "connection closed before command",
+                        ));
                     }
                     return Ok(line);
                 }
-                line.push(*byte);
-                if line.len() > MAX_COMMAND_BYTES {
+                self.pending.extend(chunk.iter().take(count).copied());
+            }
+            let byte = self.pending.remove(0);
+            if byte == b'\n' {
+                if line.is_empty() {
+                    self.reject_command()?;
+                }
+                return Ok(line);
+            }
+            if carriage_return {
+                carriage_return = false;
+                if line.len() == MAX_COMMAND_BYTES {
+                    self.reject_command()?;
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "command line too long",
                     ));
                 }
+                line.push(b'\r');
             }
+            if byte == b'\r' {
+                carriage_return = true;
+                continue;
+            }
+            if line.len() == MAX_COMMAND_BYTES {
+                self.reject_command()?;
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "command line too long",
+                ));
+            }
+            line.push(byte);
         }
+    }
+
+    fn reject_command(&mut self) -> io::Result<()> {
+        self.stream.write_all(INVALID_COMMAND_REPLY)?;
+        self.stream.flush()
     }
 }
 
@@ -362,7 +372,8 @@ pub fn connect_with_timeouts(
     if remaining(deadline).is_none() {
         return Err(ConnectError::Timeout);
     }
-    let mut addresses = match (cfg.hub.host.as_str(), cfg.hub.port).to_socket_addrs() {
+    let hub: &HubUrl = &cfg.hub;
+    let mut addresses = match (hub.host.as_str(), hub.port).to_socket_addrs() {
         Ok(iter) => iter.collect::<Vec<_>>(),
         Err(error) => {
             return Err(ConnectError::Failed(format!(
@@ -380,7 +391,15 @@ pub fn connect_with_timeouts(
             break;
         };
         let share = connect_share(left, remaining_addresses);
-        let result = try_connect(cfg, tls, address, deadline, share, transfer_write_timeout);
+        let result = try_connect(
+            cfg,
+            hub,
+            tls,
+            address,
+            deadline,
+            share,
+            transfer_write_timeout,
+        );
         remaining_addresses = remaining_addresses.saturating_sub(1);
         match result {
             Ok(tunnel) => return Ok(tunnel),
@@ -414,6 +433,7 @@ fn connect_share(left: Duration, remaining: usize) -> Duration {
 
 fn try_connect(
     cfg: &Config,
+    hub: &HubUrl,
     tls: &TlsSetup,
     address: SocketAddr,
     deadline: Instant,
@@ -461,8 +481,8 @@ fn try_connect(
         socket: stream,
         rule: StreamRule::Until(deadline),
     };
-    let mut io = if cfg.hub.https {
-        let server_name = ServerName::try_from(cfg.hub.host.clone())
+    let mut io = if hub.https {
+        let server_name = ServerName::try_from(hub.host.clone())
             .map_err(|_| ConnectError::Failed("invalid hub server name".to_owned()))?;
         let mut connection = ClientConnection::new(tls.client_config(), server_name)
             .map_err(|error| ConnectError::Failed(error.to_string()))?;
@@ -482,7 +502,7 @@ fn try_connect(
     };
     let request = format!(
         "GET /bridge/tunnel HTTP/1.1\r\nHost: {}\r\nConnection: Upgrade\r\nUpgrade: vas3k-donor\r\nX-Donor-Token: {}\r\n\r\n",
-        cfg.hub.host,
+        hub.host,
         cfg.token.expose()
     );
     io.write_all(request.as_bytes())
