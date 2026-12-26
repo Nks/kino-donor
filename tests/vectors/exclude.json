@@ -31,5 +31,19 @@
 {"in":{"is_dir":false,"parts":["foo","bar","baz"],"raw":"foo/bar/"},"out":{"excluded":true,"patterns":["foo/bar/"]}},
 {"in":{"is_dir":false,"parts":["a","foo","bar","baz"],"raw":"foo/bar/"},"out":{"excluded":false,"patterns":["foo/bar/"]}},
 {"in":{"is_dir":false,"parts":["bar","baz"],"raw":"foo, /bar/"},"out":{"excluded":true,"patterns":["foo","/bar/"]}},
-{"in":{"is_dir":false,"parts":["foo"],"raw":""},"out":{"excluded":false,"patterns":[]}}
+{"in":{"is_dir":false,"parts":["foo"],"raw":""},"out":{"excluded":false,"patterns":[]}},
+{"in":{"is_dir":false,"parts":["a","b","file"],"raw":"/a*"},"out":{"excluded":true,"patterns":["/a*"]}},
+{"in":{"is_dir":false,"parts":["b","a","file"],"raw":"/a*"},"out":{"excluded":false,"patterns":["/a*"]}},
+{"in":{"is_dir":false,"parts":["nested","movie.mkv"],"raw":"*.mkv"},"out":{"excluded":true,"patterns":["*.mkv"]}},
+{"in":{"is_dir":false,"parts":["nested","movie.txt"],"raw":"*.mkv"},"out":{"excluded":false,"patterns":["*.mkv"]}},
+{"in":{"is_dir":false,"parts":["aXb","file"],"raw":"/a?b/file"},"out":{"excluded":true,"patterns":["/a?b/file"]}},
+{"in":{"is_dir":false,"parts":["x","aXb","file"],"raw":"/a?b/file"},"out":{"excluded":false,"patterns":["/a?b/file"]}},
+{"in":{"is_dir":false,"parts":["x","aXb","file"],"raw":"a?b"},"out":{"excluded":true,"patterns":["a?b"]}},
+{"in":{"is_dir":false,"parts":["boo","file"],"raw":"/[ab]oo/file"},"out":{"excluded":true,"patterns":["/[ab]oo/file"]}},
+{"in":{"is_dir":false,"parts":["x","boo","file"],"raw":"/[ab]oo/file"},"out":{"excluded":false,"patterns":["/[ab]oo/file"]}},
+{"in":{"is_dir":false,"parts":["x","boo","file"],"raw":"[ab]oo"},"out":{"excluded":true,"patterns":["[ab]oo"]}},
+{"in":{"is_dir":false,"parts":["x","coo","file"],"raw":"[ab]oo"},"out":{"excluded":false,"patterns":["[ab]oo"]}},
+{"in":{"is_dir":false,"parts":["foo"],"raw":"foo/"},"out":{"excluded":false,"patterns":["foo/"]}},
+{"in":{"is_dir":false,"parts":["a","foo"],"raw":"foo/"},"out":{"excluded":false,"patterns":["foo/"]}},
+{"in":{"is_dir":false,"parts":["foo","bar"],"raw":"foo/bar/"},"out":{"excluded":false,"patterns":["foo/bar/"]}}
 ]
