@@ -10,7 +10,7 @@ use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, StreamOwned};
 use socket2::{Domain, Protocol, Socket, TcpKeepalive, Type};
 
-use crate::config::Config;
+use crate::config::{Config, HubUrl};
 
 const CONNECT_DEADLINE: Duration = Duration::from_secs(15);
 const TRANSFER_WRITE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -362,7 +362,8 @@ pub fn connect_with_timeouts(
     if remaining(deadline).is_none() {
         return Err(ConnectError::Timeout);
     }
-    let mut addresses = match (cfg.hub.host.as_str(), cfg.hub.port).to_socket_addrs() {
+    let hub: &HubUrl = &cfg.hub;
+    let mut addresses = match (hub.host.as_str(), hub.port).to_socket_addrs() {
         Ok(iter) => iter.collect::<Vec<_>>(),
         Err(error) => {
             return Err(ConnectError::Failed(format!(
@@ -380,7 +381,15 @@ pub fn connect_with_timeouts(
             break;
         };
         let share = connect_share(left, remaining_addresses);
-        let result = try_connect(cfg, tls, address, deadline, share, transfer_write_timeout);
+        let result = try_connect(
+            cfg,
+            hub,
+            tls,
+            address,
+            deadline,
+            share,
+            transfer_write_timeout,
+        );
         remaining_addresses = remaining_addresses.saturating_sub(1);
         match result {
             Ok(tunnel) => return Ok(tunnel),
@@ -414,6 +423,7 @@ fn connect_share(left: Duration, remaining: usize) -> Duration {
 
 fn try_connect(
     cfg: &Config,
+    hub: &HubUrl,
     tls: &TlsSetup,
     address: SocketAddr,
     deadline: Instant,
@@ -461,8 +471,8 @@ fn try_connect(
         socket: stream,
         rule: StreamRule::Until(deadline),
     };
-    let mut io = if cfg.hub.https {
-        let server_name = ServerName::try_from(cfg.hub.host.clone())
+    let mut io = if hub.https {
+        let server_name = ServerName::try_from(hub.host.clone())
             .map_err(|_| ConnectError::Failed("invalid hub server name".to_owned()))?;
         let mut connection = ClientConnection::new(tls.client_config(), server_name)
             .map_err(|error| ConnectError::Failed(error.to_string()))?;
@@ -482,7 +492,7 @@ fn try_connect(
     };
     let request = format!(
         "GET /bridge/tunnel HTTP/1.1\r\nHost: {}\r\nConnection: Upgrade\r\nUpgrade: vas3k-donor\r\nX-Donor-Token: {}\r\n\r\n",
-        cfg.hub.host,
+        hub.host,
         cfg.token.expose()
     );
     io.write_all(request.as_bytes())

@@ -4,7 +4,7 @@ use std::io::{self, Cursor, Read};
 use std::time::{Duration, Instant};
 
 use crate::catalog::state::Publish;
-use crate::config::Config;
+use crate::config::{BUILT_IN_HUB_URL, Config, HubAddress};
 use crate::hub::tunnel::TlsSetup;
 
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(8);
@@ -16,7 +16,9 @@ const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 static HUB_URL_SUGGESTION_LOGGED: std::sync::Once = std::sync::Once::new();
 
 pub struct HubClient {
-    base: String,
+    hub: HubAddress,
+    replaced_roots: bool,
+    switch_refused: std::sync::Once,
     token: String,
     health_agent: ureq::Agent,
     heartbeat_agent: ureq::Agent,
@@ -26,7 +28,7 @@ impl fmt::Debug for HubClient {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("HubClient")
-            .field("base", &self.base)
+            .field("base", &self.hub.base)
             .finish_non_exhaustive()
     }
 }
@@ -34,7 +36,9 @@ impl fmt::Debug for HubClient {
 impl HubClient {
     pub fn new(cfg: &Config, tls: &TlsSetup) -> Self {
         Self {
-            base: cfg.hub.base.clone(),
+            hub: cfg.hub.clone(),
+            replaced_roots: tls.ca_certificates().is_some(),
+            switch_refused: std::sync::Once::new(),
             token: cfg.token.expose().to_owned(),
             health_agent: build_agent(tls, HEALTH_TIMEOUT, Some(HEALTH_TIMEOUT)),
             heartbeat_agent: build_agent(tls, HEARTBEAT_TIMEOUT, None),
@@ -48,7 +52,7 @@ impl HubClient {
 
     pub fn rtt_ms(&self) -> Result<f64, HubError> {
         let started = Instant::now();
-        let url = format!("{}/bridge/health", self.base);
+        let url = format!("{}/bridge/health", self.hub.base);
         let response = self
             .health_agent
             .get(&url)
@@ -103,7 +107,7 @@ impl HubClient {
             .chain(file_reader)
             .chain(Cursor::new(suffix));
         let body = ureq::SendBody::from_owned_reader(reader);
-        let url = format!("{}/bridge/api/heartbeat", self.base);
+        let url = format!("{}/bridge/api/heartbeat", self.hub.base);
         let response = self
             .heartbeat_agent
             .post(&url)
@@ -131,13 +135,26 @@ impl HubClient {
             .and_then(|value| value.get("hub_url"))
             .and_then(serde_json::Value::as_str)
         {
-            if suggestion.trim_end_matches('/') != self.base {
-                HUB_URL_SUGGESTION_LOGGED.call_once(|| {
-                    log::debug!("ignoring hub_url suggestion");
-                });
-            }
+            self.follow_suggestion(suggestion.trim_end_matches('/'));
         }
         Ok(HeartbeatReply { paused })
+    }
+
+    fn follow_suggestion(&self, suggestion: &str) {
+        if suggestion == self.hub.base {
+            return;
+        }
+        if suggestion != BUILT_IN_HUB_URL {
+            HUB_URL_SUGGESTION_LOGGED.call_once(|| {
+                log::debug!("ignoring hub_url suggestion");
+            });
+        } else if self.replaced_roots {
+            self.switch_refused.call_once(|| {
+                log::info!("Not switching HUB_URL -> {BUILT_IN_HUB_URL}: HUB_CA_FILE is set");
+            });
+        } else if self.hub.switch_to_built_in() {
+            log::info!("Switching HUB_URL -> {BUILT_IN_HUB_URL}");
+        }
     }
 
     fn map_error(&self, error: ureq::Error) -> HubError {

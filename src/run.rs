@@ -561,6 +561,9 @@ fn policy(config: &Config) -> Policy {
     if config.hub.port != 53 {
         connect_ports.push(53);
     }
+    if config.hub_ca_file.is_none() && !connect_ports.contains(&443) {
+        connect_ports.push(443);
+    }
     Policy {
         read,
         execute: vec![
@@ -691,5 +694,37 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     match mutex.lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    fn connect_ports(hub_url: &str, ca_file: Option<&str>) -> Vec<u16> {
+        let (config, _) = Config::from_lookup(&|name| match name {
+            "HUB_URL" => Some(hub_url.into()),
+            "DONOR_TOKEN" => Some("test-token".into()),
+            "HUB_CA_FILE" => ca_file.map(Into::into),
+            _ => None,
+        })
+        .unwrap();
+        policy(&config).connect_ports
+    }
+
+    #[test]
+    fn policy_leaves_the_way_open_to_the_built_in_hub() {
+        assert_eq!(connect_ports("https://hub.example", None), [443, 53]);
+        assert_eq!(
+            connect_ports("https://hub.example:8443", None),
+            [8443, 53, 443]
+        );
+        assert_eq!(connect_ports("https://hub.example:53", None), [53, 443]);
+        assert_eq!(
+            connect_ports("https://hub.example:8443", Some("/ca.pem")),
+            [8443, 53]
+        );
     }
 }
