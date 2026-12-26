@@ -63,97 +63,96 @@ pub fn load_with_timeout(path: &Path, timeout: Duration) -> Option<ProviderIndex
         }
     }
 
-    if let Ok(mut statement) = connection.prepare(TAGGINGS) {
-        if let Ok(mut rows) = statement.query([]) {
-            loop {
-                let row = match rows.next() {
-                    Ok(Some(row)) => row,
-                    Ok(None) => break,
-                    Err(_) => return None,
-                };
-                let id = match database::integer(row, 0) {
-                    IntegerValue::Value(value) => value,
-                    _ => continue,
-                };
-                let tag = match database::text(row, 1) {
-                    TextValue::Value(value) => value,
-                    _ => continue,
-                };
-                let parsed = parse_guid_ids(&tag);
-                if parsed.is_empty() {
-                    continue;
-                }
-                overlay(item_guids.entry(id).or_default(), parsed);
+    if let Ok(mut statement) = connection.prepare(TAGGINGS)
+        && let Ok(mut rows) = statement.query([])
+    {
+        loop {
+            let row = match rows.next() {
+                Ok(Some(row)) => row,
+                Ok(None) => break,
+                Err(_) => return None,
+            };
+            let id = match database::integer(row, 0) {
+                IntegerValue::Value(value) => value,
+                _ => continue,
+            };
+            let tag = match database::text(row, 1) {
+                TextValue::Value(value) => value,
+                _ => continue,
+            };
+            let parsed = parse_guid_ids(&tag);
+            if parsed.is_empty() {
+                continue;
             }
+            overlay(item_guids.entry(id).or_default(), parsed);
         }
     }
 
     let mut loaded_with_size = false;
     let mut loaded_parts = false;
-    if let Ok(mut statement) = connection.prepare(MEDIA_PARTS_WITH_SIZE) {
-        if let Ok(mut rows) = statement.query([]) {
-            loaded_with_size = true;
-            loaded_parts = true;
-            loop {
-                let row = match rows.next() {
-                    Ok(Some(row)) => row,
-                    Ok(None) => break,
-                    Err(_) => return None,
-                };
-                let file = match database::text(row, 0) {
-                    TextValue::Value(value) => value,
-                    _ => continue,
-                };
-                let size = match database::integer(row, 1) {
-                    IntegerValue::Null => None,
-                    IntegerValue::Value(value) => database::positive_size(value),
-                    IntegerValue::Skip => continue,
-                };
-                let target = match database::integer(row, 2) {
-                    IntegerValue::Value(value) => value,
-                    _ => continue,
-                };
-                add_media_part(
-                    &mut index,
-                    &item_guids,
-                    &parent_map,
-                    &mtype_map,
-                    &file,
-                    size,
-                    target,
-                );
-            }
+    if let Ok(mut statement) = connection.prepare(MEDIA_PARTS_WITH_SIZE)
+        && let Ok(mut rows) = statement.query([])
+    {
+        loaded_with_size = true;
+        loaded_parts = true;
+        loop {
+            let row = match rows.next() {
+                Ok(Some(row)) => row,
+                Ok(None) => break,
+                Err(_) => return None,
+            };
+            let file = match database::text(row, 0) {
+                TextValue::Value(value) => value,
+                _ => continue,
+            };
+            let size = match database::integer(row, 1) {
+                IntegerValue::Null => None,
+                IntegerValue::Value(value) => database::positive_size(value),
+                IntegerValue::Skip => continue,
+            };
+            let target = match database::integer(row, 2) {
+                IntegerValue::Value(value) => value,
+                _ => continue,
+            };
+            add_media_part(
+                &mut index,
+                &item_guids,
+                &parent_map,
+                &mtype_map,
+                &file,
+                size,
+                target,
+            );
         }
     }
-    if !loaded_with_size {
-        if let Ok(mut statement) = connection.prepare(MEDIA_PARTS_WITHOUT_SIZE) {
-            if let Ok(mut rows) = statement.query([]) {
-                loaded_parts = true;
-                loop {
-                    let row = match rows.next() {
-                        Ok(Some(row)) => row,
-                        Ok(None) => break,
-                        Err(_) => return None,
-                    };
-                    let file = match database::text(row, 0) {
-                        TextValue::Value(value) => value,
-                        _ => continue,
-                    };
-                    let target = match database::integer(row, 1) {
-                        IntegerValue::Value(value) => value,
-                        _ => continue,
-                    };
-                    add_media_part(
-                        &mut index,
-                        &item_guids,
-                        &parent_map,
-                        &mtype_map,
-                        &file,
-                        None,
-                        target,
-                    );
-                }
-            }
+    if !loaded_with_size
+        && let Ok(mut statement) = connection.prepare(MEDIA_PARTS_WITHOUT_SIZE)
+        && let Ok(mut rows) = statement.query([])
+    {
+        loaded_parts = true;
+        loop {
+            let row = match rows.next() {
+                Ok(Some(row)) => row,
+                Ok(None) => break,
+                Err(_) => return None,
+            };
+            let file = match database::text(row, 0) {
+                TextValue::Value(value) => value,
+                _ => continue,
+            };
+            let target = match database::integer(row, 1) {
+                IntegerValue::Value(value) => value,
+                _ => continue,
+            };
+            add_media_part(
+                &mut index,
+                &item_guids,
+                &parent_map,
+                &mtype_map,
+                &file,
+                None,
+                target,
+            );
         }
     }
     if !loaded_parts {

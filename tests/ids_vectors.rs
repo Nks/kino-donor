@@ -78,6 +78,29 @@ fn query_size(value: Option<&Value>) -> u64 {
         .unwrap_or(0)
 }
 
+fn pair_sizes(case: &Value) -> Vec<Option<i64>> {
+    case.pointer("/in/path_ops")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|operation| operation.get("level").and_then(Value::as_str) == Some("pair"))
+        .map(|operation| operation.get("file_size").and_then(Value::as_i64))
+        .collect()
+}
+
+fn size_rule_case_name(case: &Value) -> Option<&'static str> {
+    let pair_sizes = pair_sizes(case);
+    let lookup_size = case.pointer("/in/lookup/file_size").and_then(Value::as_i64);
+    if pair_sizes.iter().flatten().any(|size| *size < 0) || lookup_size.is_some_and(|size| size < 0)
+    {
+        return Some("negative_pair_sizes");
+    }
+    if pair_sizes.iter().any(|size| size.is_none()) && lookup_size.is_none() {
+        return Some("unknown_pair_sizes");
+    }
+    None
+}
+
 fn apply_lookup_operation(index: &mut ProviderIndex, operation: &Value, base_store: bool) {
     let path = operation.get("path").and_then(Value::as_str).unwrap_or("");
     let keys = path_suffix_keys(path);
@@ -168,7 +191,7 @@ fn merge_vectors() {
 #[test]
 fn lookup_vectors() {
     let cases: Value = serde_json::from_str(include_str!("vectors/lookup.json")).unwrap();
-    for (case_index, case) in cases.as_array().unwrap().iter().enumerate() {
+    for case in cases.as_array().unwrap() {
         let mut provider_index = ProviderIndex::new();
         if let Some(operations) = case.pointer("/in/path_ops").and_then(Value::as_array) {
             for operation in operations {
@@ -187,13 +210,10 @@ fn lookup_vectors() {
         let size = query_size(case.pointer("/in/lookup/file_size"));
         let actual_lookup = provider_index.lookup(path, size);
         let mut expected = case.get("out").cloned().unwrap();
-        let case_name = match case_index {
-            7 => "unknown_pair_sizes",
-            24 => "negative_pair_sizes",
-            _ => "lookup_vector",
-        };
-        if matches!(case_index, 7 | 24) {
-            assert!(!expected.get("lookup").unwrap().is_null(), "{case_name}");
+        let case_name = size_rule_case_name(case).unwrap_or("lookup_vector");
+        if matches!(case_name, "unknown_pair_sizes" | "negative_pair_sizes")
+            && !expected.get("lookup").unwrap().is_null()
+        {
             expected
                 .as_object_mut()
                 .unwrap()

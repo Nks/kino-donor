@@ -21,6 +21,7 @@ mod database {
     pub const MAX_VALUE_BYTES: usize = 4 * 1024;
     pub const LOAD_TIMEOUT: Duration = Duration::from_secs(30);
     const SQLITE_LENGTH_LIMIT: i32 = 1024 * 1024;
+    const SQLITE_READONLY_CANTINIT: i32 = 1544;
 
     pub enum TextValue {
         Null,
@@ -74,8 +75,7 @@ mod database {
     }
 
     fn open_path(path: &Path, timeout: Duration) -> rusqlite::Result<Connection> {
-        let mut connection =
-            Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let mut connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         configure(&mut connection, timeout)?;
         Ok(connection)
     }
@@ -100,7 +100,14 @@ mod database {
     }
 
     fn cannot_open(error: &rusqlite::Error) -> bool {
+        let wal_cannot_initialize = match error {
+            rusqlite::Error::SqliteFailure(error, _) => {
+                error.extended_code.get() == SQLITE_READONLY_CANTINIT
+            }
+            _ => false,
+        };
         error.sqlite_error_code() == Some(rusqlite::ErrorCode::CannotOpen)
+            || wal_cannot_initialize
             || error.to_string().contains("cannot open")
     }
 
@@ -140,9 +147,9 @@ mod tests {
 
     use std::time::Duration;
 
+    use rusqlite::Connection;
     use rusqlite::config::DbConfig;
     use rusqlite::limits::Limit;
-    use rusqlite::Connection;
 
     use super::database;
 
@@ -157,7 +164,11 @@ mod tests {
     #[test]
     fn defensive_db_config_is_enabled() {
         let (_temp, connection) = open_connection();
-        assert!(connection.db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE).unwrap());
+        assert!(
+            connection
+                .db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE)
+                .unwrap()
+        );
     }
 
     #[test]

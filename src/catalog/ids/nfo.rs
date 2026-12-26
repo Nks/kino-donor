@@ -44,8 +44,7 @@ static NARRATIVE_REGEX: LazyLock<Option<Regex>> = LazyLock::new(|| {
 
 macro_rules! regex {
     ($pattern:literal) => {{
-        static CELL: LazyLock<Option<Regex>> =
-            LazyLock::new(|| Regex::new($pattern).ok());
+        static CELL: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new($pattern).ok());
         (&*CELL).as_ref()
     }};
 }
@@ -72,20 +71,14 @@ pub fn parse(text: &str) -> ProviderIds {
         };
         let value = raw.as_str().trim().to_lowercase();
         match tag {
-            "imdbid" => {
-                if valid_imdb(&value) && out.imdb.is_none() {
-                    out.imdb = Some(value);
-                }
+            "imdbid" if valid_imdb(&value) && out.imdb.is_none() => {
+                out.imdb = Some(value);
             }
-            "tmdbid" => {
-                if valid_numeric(&value) && out.tmdb.is_none() {
-                    out.tmdb = Some(value);
-                }
+            "tmdbid" if valid_numeric(&value) && out.tmdb.is_none() => {
+                out.tmdb = Some(value);
             }
-            "tvdbid" => {
-                if valid_numeric(&value) && out.tvdb.is_none() {
-                    out.tvdb = Some(value);
-                }
+            "tvdbid" if valid_numeric(&value) && out.tvdb.is_none() => {
+                out.tvdb = Some(value);
             }
             _ => {}
         }
@@ -102,20 +95,14 @@ pub fn parse(text: &str) -> ProviderIds {
             let key = key.as_str().to_lowercase();
             let value = raw.as_str().trim().to_lowercase();
             match key.as_str() {
-                "imdb" => {
-                    if valid_imdb(&value) && out.imdb.is_none() {
-                        out.imdb = Some(value);
-                    }
+                "imdb" if valid_imdb(&value) && out.imdb.is_none() => {
+                    out.imdb = Some(value);
                 }
-                "tmdb" => {
-                    if valid_numeric(&value) && out.tmdb.is_none() {
-                        out.tmdb = Some(value);
-                    }
+                "tmdb" if valid_numeric(&value) && out.tmdb.is_none() => {
+                    out.tmdb = Some(value);
                 }
-                "tvdb" => {
-                    if valid_numeric(&value) && out.tvdb.is_none() {
-                        out.tvdb = Some(value);
-                    }
+                "tvdb" if valid_numeric(&value) && out.tvdb.is_none() => {
+                    out.tvdb = Some(value);
                 }
                 _ => {}
             }
@@ -230,37 +217,36 @@ fn parse_guid(text: &str, urls_only: bool) -> ProviderIds {
     } else {
         all_imdb_regex()
     };
-    if let Some(regex) = imdb_regex {
-        if let Some(captures) = regex.captures(text) {
-            if let Some(raw) = captures.get(1).or_else(|| captures.get(2)) {
-                let raw = raw.as_str().to_lowercase();
-                out.imdb = Some(if raw.starts_with("tt") {
-                    raw
-                } else {
-                    format!("tt{raw}")
-                });
-            }
-        }
+    if let Some(regex) = imdb_regex
+        && let Some(captures) = regex.captures(text)
+        && let Some(raw) = captures.get(1).or_else(|| captures.get(2))
+    {
+        let raw = raw.as_str().to_lowercase();
+        out.imdb = Some(if raw.starts_with("tt") {
+            raw
+        } else {
+            format!("tt{raw}")
+        });
     }
     let tmdb_regex = if urls_only {
         urls_tmdb_regex()
     } else {
         all_tmdb_regex()
     };
-    if let Some(regex) = tmdb_regex {
-        if let Some(value) = regex.captures(text).and_then(|captures| captures.get(1)) {
-            out.tmdb = Some(value.as_str().to_owned());
-        }
+    if let Some(regex) = tmdb_regex
+        && let Some(value) = regex.captures(text).and_then(|captures| captures.get(1))
+    {
+        out.tmdb = Some(value.as_str().to_owned());
     }
     let tvdb_regex = if urls_only {
         urls_tvdb_regex()
     } else {
         all_tvdb_regex()
     };
-    if let Some(regex) = tvdb_regex {
-        if let Some(value) = regex.captures(text).and_then(|captures| captures.get(1)) {
-            out.tvdb = Some(value.as_str().to_owned());
-        }
+    if let Some(regex) = tvdb_regex
+        && let Some(value) = regex.captures(text).and_then(|captures| captures.get(1))
+    {
+        out.tvdb = Some(value.as_str().to_owned());
     }
     out
 }
@@ -377,19 +363,27 @@ fn decode_utf8_ignore(bytes: &[u8]) -> String {
 }
 
 fn all_imdb_regex() -> Option<&'static Regex> {
-    regex!(r"(?i)(?:imdb://|com\.plexapp\.agents\.imdb://|imdb\.com/title/)(tt\d{7,8}|\d{7,8})\b|\b(tt\d{7,8})\b")
+    regex!(
+        r"(?i)(?:imdb://|com\.plexapp\.agents\.imdb://|imdb\.com/title/)(tt\d{7,8}|\d{7,8})\b|\b(tt\d{7,8})\b"
+    )
 }
 
 fn urls_imdb_regex() -> Option<&'static Regex> {
-    regex!(r"(?i)(?:https?://(?:www\.)?imdb\.com/title/|imdb://|com\.plexapp\.agents\.imdb://)(tt\d{7,8}|\d{7,8})\b")
+    regex!(
+        r"(?i)(?:https?://(?:www\.)?imdb\.com/title/|imdb://|com\.plexapp\.agents\.imdb://)(tt\d{7,8}|\d{7,8})\b"
+    )
 }
 
 fn all_tmdb_regex() -> Option<&'static Regex> {
-    regex!(r"(?i)(?:tmdb://|com\.plexapp\.agents\.themoviedb://|themoviedb\.org/(?:movie|tv)/)(\d{1,10})\b")
+    regex!(
+        r"(?i)(?:tmdb://|com\.plexapp\.agents\.themoviedb://|themoviedb\.org/(?:movie|tv)/)(\d{1,10})\b"
+    )
 }
 
 fn urls_tmdb_regex() -> Option<&'static Regex> {
-    regex!(r"(?i)(?:https?://(?:www\.)?themoviedb\.org/(?:movie|tv)/|tmdb://|com\.plexapp\.agents\.themoviedb://)(\d{1,10})\b")
+    regex!(
+        r"(?i)(?:https?://(?:www\.)?themoviedb\.org/(?:movie|tv)/|tmdb://|com\.plexapp\.agents\.themoviedb://)(\d{1,10})\b"
+    )
 }
 
 fn all_tvdb_regex() -> Option<&'static Regex> {
@@ -397,5 +391,7 @@ fn all_tvdb_regex() -> Option<&'static Regex> {
 }
 
 fn urls_tvdb_regex() -> Option<&'static Regex> {
-    regex!(r"(?i)(?:https?://(?:www\.)?thetvdb\.com/\S*?id=|tvdb://|com\.plexapp\.agents\.thetvdb://)(\d{1,10})\b")
+    regex!(
+        r"(?i)(?:https?://(?:www\.)?thetvdb\.com/\S*?id=|tvdb://|com\.plexapp\.agents\.thetvdb://)(\d{1,10})\b"
+    )
 }
