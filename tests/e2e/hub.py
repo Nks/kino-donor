@@ -54,6 +54,28 @@ def redact_object(value, token: str):
     return value
 
 
+def token_outside_donor_header(value, token: str, header_map: bool = False) -> bool:
+    if not token:
+        return False
+    if isinstance(value, dict):
+        for key, item in value.items():
+            key_text = str(key)
+            key_low = key_text.lower()
+            if header_map and key_low == "x-donor-token":
+                continue
+            if token in key_text:
+                return True
+            child_header_map = key_low == "headers" and isinstance(item, dict)
+            if token_outside_donor_header(item, token, child_header_map):
+                return True
+        return False
+    if isinstance(value, (list, tuple)):
+        return any(token_outside_donor_header(item, token) for item in value)
+    if isinstance(value, str):
+        return token in value
+    return False
+
+
 class RequestLog:
     def __init__(self, path: Path, token: str) -> None:
         self.path = path
@@ -61,13 +83,19 @@ class RequestLog:
         self.lock = threading.Lock()
         self.recent = deque(maxlen=1500)
         self.count = 0
+        self.token_leaks = 0
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.path.touch(exist_ok=True)
 
     def add(self, entry: dict) -> None:
+        leaked = token_outside_donor_header(entry, self.token)
         safe = redact_object(entry, self.token)
         with self.lock:
             self.count += 1
+            if leaked:
+                self.token_leaks += 1
+                safe = dict(safe)
+                safe["token_outside_donor_header"] = True
             self.recent.append(safe)
             line = json.dumps(safe, sort_keys=True, separators=(",", ":"), default=str) + "\n"
             try:
@@ -85,17 +113,22 @@ class RequestLog:
         with self.lock:
             return self.count
 
+    def token_leak_count(self) -> int:
+        with self.lock:
+            return self.token_leaks
+
     def token_occurrences(self) -> int:
         if not self.token:
             return 0
         needle = self.token.encode("utf-8")
         total = 0
-        try:
-            with self.path.open("rb") as handle:
-                for line in handle:
-                    total += line.count(needle)
-        except OSError:
-            return -1
+        with self.lock:
+            try:
+                with self.path.open("rb") as handle:
+                    for line in handle:
+                        total += line.count(needle)
+            except OSError:
+                return -1
         return total
 
 
@@ -133,7 +166,7 @@ class HubState:
         self.condition = threading.Condition(self.lock)
         self.tunnels: dict[int, Tunnel] = {}
         self.next_tunnel = 1
-        self.paused = False
+        self.tunnel_count = 0
         self.heartbeat_count = 0
         self.catalog_items: list[dict] = []
         self.scan_completed = False
@@ -150,6 +183,7 @@ class HubState:
         with self.condition:
             tunnel = Tunnel(self.next_tunnel, sock, rfile)
             self.next_tunnel += 1
+            self.tunnel_count += 1
             self.tunnels[tunnel.identifier] = tunnel
             self.condition.notify_all()
             return tunnel
@@ -192,7 +226,7 @@ class HubState:
     def note_heartbeat(self, payload: dict) -> None:
         with self.lock:
             self.heartbeat_count += 1
-            self.scan_completed = not bool(payload.get("scanning", False))
+            self.scan_completed = payload.get("scanning") is False
             if isinstance(payload.get("items"), list):
                 self.catalog_items = copy.deepcopy(payload["items"])
             self.last_heartbeat = {
@@ -202,14 +236,6 @@ class HubState:
                 "items": len(payload["items"]) if isinstance(payload.get("items"), list) else None,
                 "rtt_ms": payload.get("rtt_ms"),
             }
-
-    def set_paused(self, paused: bool) -> None:
-        with self.lock:
-            self.paused = bool(paused)
-
-    def is_paused(self) -> bool:
-        with self.lock:
-            return self.paused
 
     def snapshot(self) -> dict:
         with self.lock:
@@ -223,10 +249,10 @@ class HubState:
             ]
             return {
                 "heartbeat_count": self.heartbeat_count,
+                "tunnel_count": self.tunnel_count,
                 "catalog_items": copy.deepcopy(self.catalog_items),
                 "scan_completed": self.scan_completed,
                 "last_heartbeat": copy.deepcopy(self.last_heartbeat),
-                "paused": self.paused,
                 "idle_tunnels": sum(t.state == "idle" for t in self.tunnels.values()),
                 "active_tunnels": sum(t.state == "active" for t in self.tunnels.values()),
                 "tunnels": tunnels,
@@ -398,9 +424,12 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             return
         if path == "/e2e/audit":
             occurrences = self.hub.records.token_occurrences()
+            leaks = self.hub.records.token_leak_count()
             self.record(200)
             self.send_json(200, {
                 "token_occurrences": occurrences,
+                "token_outside_donor_header": leaks > 0,
+                "token_leaks": leaks,
                 "request_records": self.hub.records.request_count(),
             })
             return
@@ -413,9 +442,6 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             return
         if path == "/e2e/command" or path == "/e2e/keepalive":
             self.handle_command()
-            return
-        if path == "/e2e/paused":
-            self.handle_paused()
             return
         self.send_error(404)
 
@@ -444,21 +470,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             return
         self.hub.note_heartbeat(payload)
         self.record(200, body=payload, extra={"token_ok": True})
-        self.send_json(200, {"ok": True, "paused": self.hub.is_paused()})
-
-    def handle_paused(self) -> None:
-        try:
-            raw = self.read_body(MAX_COMMAND_BYTES)
-            payload = json.loads(raw)
-        except (ValueError, OverflowError, UnicodeDecodeError):
-            self.send_error(400)
-            return
-        if not isinstance(payload, dict) or not isinstance(payload.get("paused"), bool):
-            self.send_error(400)
-            return
-        self.hub.set_paused(payload["paused"])
-        self.record(200, body=payload)
-        self.send_json(200, {"ok": True, "paused": self.hub.is_paused()})
+        self.send_json(200, {"ok": True, "paused": False})
 
     def handle_tunnel(self) -> None:
         supplied = self.headers.get("X-Donor-Token", "")
@@ -526,6 +538,14 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             self.send_json(503, {"ok": False, "error": "no_idle_tunnel"})
             self.close_connection = True
             return
+        with self.hub.lock:
+            heartbeat_count = self.hub.heartbeat_count
+            last_heartbeat = self.hub.last_heartbeat
+            scanning = (
+                last_heartbeat.get("scanning")
+                if isinstance(last_heartbeat, dict)
+                else None
+            )
         self.record(200, body=command, extra={"tunnel": tunnel.identifier})
         tunnel.io_lock.acquire()
         response_started = False
@@ -543,6 +563,14 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                 parsed = None
             self.send_response(200)
             self.send_header("Content-Type", "application/octet-stream")
+            if scanning is True:
+                scanning_header = "true"
+            elif scanning is False:
+                scanning_header = "false"
+            else:
+                scanning_header = "unknown"
+            self.send_header("X-E2E-Scanning", scanning_header)
+            self.send_header("X-E2E-Heartbeat-Count", str(heartbeat_count))
             self.send_header("Connection", "close")
             self.end_headers()
             response_started = True
