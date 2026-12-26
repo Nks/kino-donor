@@ -1,21 +1,30 @@
-#[derive(Debug)]
+use std::collections::BTreeSet;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Token {
     Literal(char),
     Any,
     Star,
     Class(Class),
+    Never,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Class {
     negated: bool,
     items: Vec<ClassItem>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ClassItem {
     Char(char),
     Range(char, char),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClassAtom {
+    Literal(char),
+    Separator,
 }
 
 impl Class {
@@ -28,53 +37,244 @@ impl Class {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Pattern {
+    tokens: Vec<Token>,
+}
+
+impl Pattern {
+    pub fn new(pat: &str) -> Self {
+        Self {
+            tokens: parse_pattern(pat),
+        }
+    }
+
+    pub fn matches(&self, name: &str) -> bool {
+        let name_chars: Vec<char> = name.chars().collect();
+        let mut states = BTreeSet::new();
+        states.insert(0);
+        let mut states = epsilon_closure(&self.tokens, states);
+        for value in name_chars {
+            let mut next = BTreeSet::new();
+            for index in &states {
+                let Some(token) = self.tokens.get(*index) else {
+                    continue;
+                };
+                match token {
+                    Token::Star => {
+                        next.insert(*index);
+                    }
+                    Token::Never => {}
+                    _ => {
+                        if token_matches(token, value) {
+                            next.insert((*index).saturating_add(1));
+                        }
+                    }
+                }
+            }
+            if next.is_empty() {
+                return false;
+            }
+            states = epsilon_closure(&self.tokens, next);
+        }
+        states.contains(&self.tokens.len())
+    }
+}
+
+fn epsilon_closure(tokens: &[Token], mut states: BTreeSet<usize>) -> BTreeSet<usize> {
+    let mut pending: Vec<usize> = states.iter().copied().collect();
+    while let Some(index) = pending.pop() {
+        if matches!(tokens.get(index), Some(Token::Star)) {
+            let next = index.saturating_add(1);
+            if states.insert(next) {
+                pending.push(next);
+            }
+        }
+    }
+    states
+}
+
 fn char_at(chars: &[char], index: usize) -> Option<char> {
     chars.get(index).copied()
 }
 
-fn parse_class(chars: &[char], start: usize) -> Option<(Class, usize)> {
-    let mut cursor = start;
-    if char_at(chars, cursor) == Some('!') {
-        cursor += 1;
+fn atom_at(atoms: &[ClassAtom], index: usize) -> Option<ClassAtom> {
+    atoms.get(index).copied()
+}
+
+fn slice_chars(chars: &[char], start: usize, end: usize) -> Vec<char> {
+    match chars.get(start..end) {
+        Some(slice) => slice.to_vec(),
+        None => Vec::new(),
     }
-    if char_at(chars, cursor) == Some(']') {
-        cursor += 1;
-    }
-    while cursor < chars.len() && char_at(chars, cursor) != Some(']') {
-        cursor += 1;
-    }
-    if cursor >= chars.len() {
-        return None;
-    }
-    let content = chars.get(start..cursor)?;
-    let (negated, skip) = if content.first() == Some(&'!') {
-        (true, 1)
-    } else {
-        (false, 0)
-    };
-    let body: Vec<char> = content.iter().copied().skip(skip).collect();
-    let mut items = Vec::new();
-    let mut index = 0;
-    while index < body.len() {
-        let first = char_at(&body, index)?;
-        let has_range = index + 2 < body.len()
-            && char_at(&body, index + 1) == Some('-')
-            && first != '-'
-            && char_at(&body, index + 2) != Some('-');
-        if has_range {
-            let last = char_at(&body, index + 2)?;
-            items.push(ClassItem::Range(first, last));
-            index += 3;
-        } else {
-            items.push(ClassItem::Char(first));
-            index += 1;
+}
+
+fn next_closing_brackets(chars: &[char]) -> Vec<Option<usize>> {
+    let mut result = vec![None; chars.len().saturating_add(1)];
+    let mut next = None;
+    for index in (0..chars.len()).rev() {
+        if char_at(chars, index) == Some(']') {
+            next = Some(index);
+        }
+        if let Some(slot) = result.get_mut(index) {
+            *slot = next;
         }
     }
-    Some((Class { negated, items }, cursor + 1))
+    result
+}
+
+fn find_hyphen(chars: &[char], mut start: usize, end: usize) -> Option<usize> {
+    while start < end {
+        if char_at(chars, start) == Some('-') {
+            return Some(start);
+        }
+        start = start.saturating_add(1);
+    }
+    None
+}
+
+fn split_chunks(chars: &[char], start: usize, end: usize) -> Vec<Vec<char>> {
+    let mut chunks = Vec::new();
+    let mut i = start;
+    let mut k = if char_at(chars, start) == Some('!') {
+        start.saturating_add(2)
+    } else {
+        start.saturating_add(1)
+    };
+    loop {
+        let Some(hyphen) = find_hyphen(chars, k, end) else {
+            break;
+        };
+        chunks.push(slice_chars(chars, i, hyphen));
+        i = hyphen.saturating_add(1);
+        k = hyphen.saturating_add(3);
+    }
+    let chunk = slice_chars(chars, i, end);
+    if chunk.is_empty() {
+        if let Some(last) = chunks.last_mut() {
+            last.push('-');
+        } else {
+            chunks.push(vec!['-']);
+        }
+    } else {
+        chunks.push(chunk);
+    }
+    chunks
+}
+
+fn remove_empty_ranges(chunks: &mut Vec<Vec<char>>) {
+    let mut k = chunks.len().saturating_sub(1);
+    while k > 0 {
+        let previous = k - 1;
+        let reversed = match (
+            chunks.get(previous).and_then(|chunk| chunk.last()),
+            chunks.get(k).and_then(|chunk| chunk.first()),
+        ) {
+            (Some(left), Some(right)) => *left > *right,
+            _ => false,
+        };
+        if reversed {
+            let mut left = chunks.remove(previous);
+            let right = chunks.remove(previous);
+            left.truncate(left.len().saturating_sub(1));
+            left.extend(right.into_iter().skip(1));
+            chunks.insert(previous, left);
+        }
+        k -= 1;
+    }
+}
+
+fn chunks_to_atoms(chunks: &[Vec<char>]) -> Vec<ClassAtom> {
+    let mut atoms = Vec::new();
+    for (index, chunk) in chunks.iter().enumerate() {
+        if index > 0 {
+            atoms.push(ClassAtom::Separator);
+        }
+        atoms.extend(chunk.iter().copied().map(ClassAtom::Literal));
+    }
+    atoms
+}
+
+fn parse_class_items(atoms: &[ClassAtom]) -> Vec<ClassItem> {
+    let mut items = Vec::new();
+    let mut cursor = 0;
+    while cursor < atoms.len() {
+        let Some(atom) = atom_at(atoms, cursor) else {
+            break;
+        };
+        cursor = cursor.saturating_add(1);
+        let first = match atom {
+            ClassAtom::Literal(value) => value,
+            ClassAtom::Separator => '-',
+        };
+        if atom_at(atoms, cursor) == Some(ClassAtom::Separator) {
+            cursor = cursor.saturating_add(1);
+            let Some(second) = atom_at(atoms, cursor) else {
+                items.push(ClassItem::Char(first));
+                items.push(ClassItem::Char('-'));
+                break;
+            };
+            cursor = cursor.saturating_add(1);
+            let second = match second {
+                ClassAtom::Literal(value) => value,
+                ClassAtom::Separator => '-',
+            };
+            items.push(ClassItem::Range(first, second));
+        } else {
+            items.push(ClassItem::Char(first));
+        }
+    }
+    items
+}
+
+fn class_token(atoms: Vec<ClassAtom>) -> Token {
+    if atoms.is_empty() {
+        return Token::Never;
+    }
+    if matches!(atoms.as_slice(), [ClassAtom::Literal('!')]) {
+        return Token::Any;
+    }
+    let negated = matches!(atoms.first(), Some(ClassAtom::Literal('!')));
+    let body: Vec<ClassAtom> = if negated {
+        atoms.iter().skip(1).copied().collect()
+    } else {
+        atoms
+    };
+    Token::Class(Class {
+        negated,
+        items: parse_class_items(&body),
+    })
+}
+
+fn parse_class(chars: &[char], start: usize, closing: &[Option<usize>]) -> Option<(Token, usize)> {
+    let mut cursor = start;
+    if char_at(chars, cursor) == Some('!') {
+        cursor = cursor.saturating_add(1);
+    }
+    if char_at(chars, cursor) == Some(']') {
+        cursor = cursor.saturating_add(1);
+    }
+    let end = closing.get(cursor).copied().flatten()?;
+    let has_hyphen = match chars.get(start..end) {
+        Some(slice) => slice.contains(&'-'),
+        None => false,
+    };
+    let atoms = if has_hyphen {
+        let mut chunks = split_chunks(chars, start, end);
+        remove_empty_ranges(&mut chunks);
+        chunks_to_atoms(&chunks)
+    } else {
+        slice_chars(chars, start, end)
+            .into_iter()
+            .map(ClassAtom::Literal)
+            .collect()
+    };
+    Some((class_token(atoms), end.saturating_add(1)))
 }
 
 fn parse_pattern(pat: &str) -> Vec<Token> {
     let chars: Vec<char> = pat.chars().collect();
+    let closing = next_closing_brackets(&chars);
     let mut tokens = Vec::new();
     let mut index = 0;
     while index < chars.len() {
@@ -86,24 +286,25 @@ fn parse_pattern(pat: &str) -> Vec<Token> {
                 if !matches!(tokens.last(), Some(Token::Star)) {
                     tokens.push(Token::Star);
                 }
-                index += 1;
+                index = index.saturating_add(1);
             }
             '?' => {
                 tokens.push(Token::Any);
-                index += 1;
+                index = index.saturating_add(1);
             }
             '[' => {
-                if let Some((class, next)) = parse_class(&chars, index + 1) {
-                    tokens.push(Token::Class(class));
+                if let Some((token, next)) = parse_class(&chars, index.saturating_add(1), &closing)
+                {
+                    tokens.push(token);
                     index = next;
                 } else {
                     tokens.push(Token::Literal('['));
-                    index += 1;
+                    index = index.saturating_add(1);
                 }
             }
             _ => {
                 tokens.push(Token::Literal(current));
-                index += 1;
+                index = index.saturating_add(1);
             }
         }
     }
@@ -114,48 +315,11 @@ fn token_matches(token: &Token, value: char) -> bool {
     match token {
         Token::Literal(expected) => *expected == value,
         Token::Any => true,
-        Token::Star => false,
+        Token::Star | Token::Never => false,
         Token::Class(class) => class.matches(value),
     }
 }
 
 pub fn fnmatchcase(name: &str, pat: &str) -> bool {
-    let name_chars: Vec<char> = name.chars().collect();
-    let tokens = parse_pattern(pat);
-    let mut name_index = 0;
-    let mut token_index = 0;
-    let mut star: Option<(usize, usize)> = None;
-    while name_index < name_chars.len() {
-        let Some(value) = char_at(&name_chars, name_index) else {
-            break;
-        };
-        if let Some(token) = tokens.get(token_index) {
-            if matches!(token, Token::Star) {
-                star = Some((token_index + 1, name_index));
-                token_index += 1;
-                continue;
-            }
-            if token_matches(token, value) {
-                name_index += 1;
-                token_index += 1;
-                continue;
-            }
-        }
-        let Some((star_token, star_name)) = star else {
-            return false;
-        };
-        let Some(next_name) = star_name.checked_add(1) else {
-            return false;
-        };
-        if next_name > name_chars.len() {
-            return false;
-        }
-        token_index = star_token;
-        name_index = next_name;
-        star = Some((star_token, next_name));
-    }
-    while matches!(tokens.get(token_index), Some(Token::Star)) {
-        token_index += 1;
-    }
-    tokens.get(token_index).is_none()
+    Pattern::new(pat).matches(name)
 }
