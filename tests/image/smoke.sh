@@ -20,6 +20,7 @@ inspect_container="kino-donor-pack-smoke-inspect-$run_id"
 secret_container="kino-donor-pack-smoke-secret-$run_id"
 helper_container="kino-donor-pack-smoke-helper-container-$run_id"
 writable_container="kino-donor-pack-smoke-writable-$run_id"
+media_container="kino-donor-pack-smoke-media-$run_id"
 tmp_dir=
 
 docker_cmd() {
@@ -27,7 +28,7 @@ docker_cmd() {
 }
 
 cleanup() {
-  for name in "$version_container" "$config_container" "$sandbox_container" "$inspect_container" "$secret_container" "$helper_container" "$writable_container"; do
+  for name in "$version_container" "$config_container" "$sandbox_container" "$inspect_container" "$secret_container" "$helper_container" "$writable_container" "$media_container"; do
     docker_cmd rm -f "$name" >/dev/null 2>&1 || true
   done
   for volume in "$state_volume" "$write_state_volume" "$secret_volume" "$helper_volume"; do
@@ -68,6 +69,27 @@ if ! helper_loader=$(docker_cmd run --rm --name "$helper_container" --network no
   fail "could not create the helper binary"
 fi
 
+# One mpeg4 frame and one srt cue, written by ffmpeg with +bitexact.
+docker_cmd run --rm -i --name "$helper_container" --network none \
+  --mount "type=volume,source=$helper_volume,target=/helper" \
+  --entrypoint /bin/sh \
+  alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf \
+  -c 'base64 -d > /helper/film.mkv' <<'FILM' || fail "could not create the test film"
+GkXfo6NChoEBQveBAULygQRC84EIQoKIbWF0cm9za2FCh4EEQoWBAhhTgGcBAAAAAAACrBFNm3TA
+v4Stp66GTbuLU6uEFUmpZlOsgaFNu4tTq4QWVK5rU6yBzE27jFOrhBJUw2dTrIIBkk27jFOrhBxT
+u2tTrIICgOwBAAAAAAAAUwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFUmpZqa/hFqKZDUq17GD
+D0JATYCETGF2ZldBhExhdmZEiYhAj0AAAAAAABZUrmtAwL+EAkZEOq4BAAAAAAAAedeBAXPFiAAA
+AAAAAAABnIEAIrWcg3VuZIiBAIaPVl9NUEVHNC9JU08vQVNQg4EBI+ODhDuaygDgkLCBILqBIJqB
+AlWwhFW5gQFV7oEA7AEAAAAAAAACAABjop4AAAGwAQAAAbWJEwAAAQAAAAEgAMSNiAANAQQEFEOu
+AQAAAAAAAC/XgQJzxYgAAAAAAAAAApyBACK1nINlbmeIgQCGi1NfVEVYVC9VVEY4g4ERVe6BABJU
+w2dAor+E7/Aps3NzzGPAi2PFiAAAAAAAAAABZ8iXRaOHRU5DT0RFUkSHikxhdmMgbXBlZzRnyKFF
+o4hEVVJBVElPTkSHkzAwOjAwOjAxLjAwMDAwMDAwMABzc8pjwItjxYgAAAAAAAAAAmfIlUWjh0VO
+Q09ERVJEh4hMYXZjIHNydGfIoUWjiERVUkFUSU9ORIeTMDA6MDA6MDEuMDAwMDAwMDAwAB9DtnXB
+v4RZvQPe54EAo6KBAACAAAABswAQBwAAAbYWBRgj238bbfsAAMJGCPbfxtt+oJKhjIIAAABLRC1T
+TU9LRZuCA+gcU7trp7+ERd/Ai7ufs4EAt4r3gQHxggI68IEJt473gQLxggI68IEtsoID6A==
+FILM
+
 run_donor() {
   name=$1
   shift
@@ -76,7 +98,7 @@ run_donor() {
       --read-only \
       --cap-drop ALL \
       --security-opt no-new-privileges:true \
-      --tmpfs /tmp:size=64m,noexec,nosuid,nodev \
+      --tmpfs /tmp:size=96m,noexec,nosuid,nodev \
       --memory 256m \
       --memory-swap 256m \
       --cpus 2 \
@@ -100,6 +122,44 @@ run_donor "$config_container" check-config
 run_donor "$sandbox_container" sandbox-exec --memory-mb 512 --cpu-seconds 20 --file-size-bytes 6291456 --nofile 64 -- /kino-donor version
 docker_cmd run --rm --network none --entrypoint /usr/local/bin/ffmpeg "$image" -hide_banner -version >/dev/null || fail "ffmpeg -version failed in final image"
 docker_cmd run --rm --network none --entrypoint /usr/local/bin/ffprobe "$image" -hide_banner -version >/dev/null || fail "ffprobe -version failed in final image"
+
+# The shipped static programs inside the cage of the shipped agent.
+if ! media_output=$(docker_cmd run --rm --name "$media_container" \
+    --network none \
+    --read-only \
+    --cap-drop ALL \
+    --security-opt no-new-privileges:true \
+    --tmpfs /tmp:size=96m,noexec,nosuid,nodev \
+    --memory 448m \
+    --memory-swap 448m \
+    --cpus 2 \
+    --pids-limit 128 \
+    --mount "type=volume,source=$helper_volume,target=/helper,readonly" \
+    --entrypoint "/helper/lib/$helper_loader" \
+    "$image" --library-path /helper/lib /helper/busybox sh -c '
+      set -eu
+      cage="/kino-donor sandbox-exec --memory-mb 320 --cpu-seconds 20 --file-size-bytes 7340032 --nofile 64 --landlock auto"
+      busybox="$1 --library-path /helper/lib /helper/busybox"
+      $cage -- /usr/local/bin/ffprobe -v error -protocol_whitelist fd -fd 0 -i fd: \
+        -show_entries stream=codec_name -of json < /helper/film.mkv
+      $busybox mkdir /tmp/out
+      $cage --out-dir /tmp/out -- /usr/local/bin/ffmpeg -y -nostdin -hide_banner -v error \
+        -protocol_whitelist fd,file -fd 0 -i fd: \
+        -map 0:1 -c:s srt -fs 6291456 /tmp/out/s0.srt < /helper/film.mkv
+      $busybox cat /tmp/out/s0.srt
+    ' sh "/helper/lib/$helper_loader" 2>&1); then
+  printf '%s\n' "$media_output" >&2
+  fail "the media tools failed inside the cage"
+fi
+for expected in '"codec_name": "mpeg4"' '"codec_name": "subrip"' KD-SMOKE; do
+  case $media_output in
+    *"$expected"*) ;;
+    *)
+      printf '%s\n' "$media_output" >&2
+      fail "the caged media tools did not report $expected"
+      ;;
+  esac
+done
 
 if ! image_user=$(docker_cmd image inspect --format '{{.Config.User}}' "$image"); then
   fail "could not inspect the image user"
@@ -127,11 +187,11 @@ fi
 
 if ! printf '%s\n' "$fs_listing" | awk '
 BEGIN {
-  n = split("kino-donor licenses licenses/MIT licenses/ffmpeg licenses/ffmpeg/COPYING.LGPLv2.1 licenses/ffmpeg/CONFIGURE licenses/ffmpeg/SOURCE licenses/ffmpeg/VERSION licenses/third-party.txt usr usr/local usr/local/bin usr/local/bin/ffmpeg usr/local/bin/ffprobe state tmp", expected, " ")
+  n = split("kino-donor licenses licenses/MIT licenses/ffmpeg licenses/ffmpeg/COPYING.LGPLv2.1 licenses/ffmpeg/CONFIGURE licenses/ffmpeg/SOURCE licenses/ffmpeg/VERSION licenses/third-party.txt licenses/crates licenses/musl licenses/musl/COPYRIGHT licenses/rust licenses/rust/COPYRIGHT-library.html usr usr/local usr/local/bin usr/local/bin/ffmpeg usr/local/bin/ffprobe state tmp", expected, " ")
   for (i = 1; i <= n; i++) wanted[expected[i]] = 1
   m = split(".dockerenv dev dev/console dev/pts dev/shm etc etc/hostname etc/hosts etc/mtab etc/resolv.conf proc sys", runtime_paths, " ")
   for (i = 1; i <= m; i++) runtime[runtime_paths[i]] = 1
-  n = split("kino-donor licenses/MIT licenses/ffmpeg/COPYING.LGPLv2.1 licenses/ffmpeg/CONFIGURE licenses/ffmpeg/SOURCE licenses/ffmpeg/VERSION licenses/third-party.txt usr/local/bin/ffmpeg usr/local/bin/ffprobe", file_paths, " ")
+  n = split("kino-donor licenses/MIT licenses/ffmpeg/COPYING.LGPLv2.1 licenses/ffmpeg/CONFIGURE licenses/ffmpeg/SOURCE licenses/ffmpeg/VERSION licenses/third-party.txt licenses/musl/COPYRIGHT licenses/rust/COPYRIGHT-library.html usr/local/bin/ffmpeg usr/local/bin/ffprobe", file_paths, " ")
   for (i = 1; i <= n; i++) file_wanted[file_paths[i]] = 1
   n = split("kino-donor usr/local/bin/ffmpeg usr/local/bin/ffprobe", binary_paths, " ")
   for (i = 1; i <= n; i++) binary_wanted[binary_paths[i]] = 1
@@ -164,7 +224,7 @@ BEGIN {
       printf "not executable: /%s\n", path
       bad = 1
     }
-  } else {
+  } else if (path !~ /^licenses\/crates\//) {
     printf "unexpected path: %s\n", $0
     bad = 1
   }
@@ -236,9 +296,16 @@ printf '%s\n' "$third_party" | awk -F '\t' 'NR > 1 && ($1 == "rustls" || $1 == "
 printf '%s\n' "$third_party" | awk -F '\t' '$1 == "rustls" { found = 1 } END { exit(found ? 0 : 1) }' || fail "third-party.txt does not list rustls"
 printf '%s\n' "$third_party" | awk -F '\t' '$1 == "serde" { found = 1 } END { exit(found ? 0 : 1) }' || fail "third-party.txt does not list serde"
 
+tar -xf "$export_file" -C "$tmp_dir" licenses || fail "could not extract /licenses"
+tail -n +2 "$tmp_dir/licenses/third-party.txt" | while read -r name version _; do
+  texts=$(find "$tmp_dir/licenses/crates/$name-$version" -type f -size +0) || texts=
+  [ -n "$texts" ] || fail "no licence text for $name $version"
+done || exit 1
+grep -q 'Rich Felker' "$tmp_dir/licenses/musl/COPYRIGHT" || fail "no licence text for musl"
+
 if ! docker_cmd run --rm --name "$writable_container" --network none \
     --read-only \
-    --tmpfs /tmp:size=64m,noexec,nosuid,nodev \
+    --tmpfs /tmp:size=96m,noexec,nosuid,nodev \
     --user 1000:1000 \
     --cap-drop ALL \
     --security-opt no-new-privileges:true \

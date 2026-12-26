@@ -78,6 +78,7 @@ jobs:
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
           platforms: linux/amd64
+          driver-opts: image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
       - name: Log in to GHCR
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
@@ -92,8 +93,18 @@ jobs:
           platforms: linux/amd64
           # Push a name-only repository reference by digest; no mutable tag is created.
           outputs: type=image,name=${{ needs.prepare.outputs.image }},push=true,push-by-digest=true
-          sbom: true
+          labels: org.opencontainers.image.version=${{ needs.prepare.outputs.version }}
+          # The scanner reads Cargo.lock only when this cataloger is selected.
+          sbom: generator=docker/buildkit-syft-scanner:1.13.0@sha256:a190379321cf51fba8c284a1834555b55e7bf58d577d574db23370461defc430,SELECT_CATALOGERS=+rust-cargo-lock-cataloger
           provenance: mode=max
+      - name: Check that the SBOM lists the crates
+        env:
+          IMAGE_NAME: ${{ needs.prepare.outputs.image }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          docker buildx imagetools inspect "$IMAGE_NAME@$DIGEST" --format '{{ json .SBOM }}' |
+            jq -e 'any(.. | objects; .name == "rustls")' > /dev/null
 
   build_arm64:
     needs: prepare
@@ -113,6 +124,7 @@ jobs:
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
           platforms: linux/arm64
+          driver-opts: image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
       - name: Log in to GHCR
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
@@ -127,8 +139,18 @@ jobs:
           platforms: linux/arm64
           # Push a name-only repository reference by digest; no mutable tag is created.
           outputs: type=image,name=${{ needs.prepare.outputs.image }},push=true,push-by-digest=true
-          sbom: true
+          labels: org.opencontainers.image.version=${{ needs.prepare.outputs.version }}
+          # The scanner reads Cargo.lock only when this cataloger is selected.
+          sbom: generator=docker/buildkit-syft-scanner:1.13.0@sha256:a190379321cf51fba8c284a1834555b55e7bf58d577d574db23370461defc430,SELECT_CATALOGERS=+rust-cargo-lock-cataloger
           provenance: mode=max
+      - name: Check that the SBOM lists the crates
+        env:
+          IMAGE_NAME: ${{ needs.prepare.outputs.image }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          docker buildx imagetools inspect "$IMAGE_NAME@$DIGEST" --format '{{ json .SBOM }}' |
+            jq -e 'any(.. | objects; .name == "rustls")' > /dev/null
 
   merge_release:
     needs:
@@ -149,6 +171,8 @@ jobs:
           fetch-depth: 0
       - name: Set up Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
       - name: Log in to GHCR
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
@@ -176,6 +200,31 @@ jobs:
               exit 1
             fi
           done
+          metadata="$RUNNER_TEMP/imagetools.json"
+          docker buildx imagetools create \
+            --tag "$IMAGE_NAME:$VERSION" \
+            --metadata-file "$metadata" \
+            "$IMAGE_NAME@$AMD64_DIGEST" \
+            "$IMAGE_NAME@$ARM64_DIGEST"
+          digest="$(jq -r '.["containerimage.descriptor"].digest // empty' "$metadata")"
+          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            printf 'Could not determine the merged manifest digest\n' >&2
+            exit 1
+          fi
+          printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+      - name: Sign merged image digest with keyless cosign
+        env:
+          IMAGE_NAME: ${{ needs.prepare.outputs.image }}
+          DIGEST: ${{ steps.manifest.outputs.digest }}
+        run: cosign sign --yes --recursive --oidc-provider github-actions "$IMAGE_NAME@$DIGEST"
+      # Last registry step: a floating tag never points at an unsigned image.
+      - name: Move floating tags
+        env:
+          IMAGE_NAME: ${{ needs.prepare.outputs.image }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          DIGEST: ${{ steps.manifest.outputs.digest }}
+        run: |
+          set -euo pipefail
           major_minor="${VERSION%.*}"
           major="${VERSION%%.*}"
           highest_minor=1
@@ -199,7 +248,7 @@ jobs:
               highest_minor=0
             fi
           done < <(git tag --list 'v*.*.*' --sort=-v:refname)
-          tags=(--tag "$IMAGE_NAME:$VERSION")
+          tags=()
           if [[ "$highest_minor" == 1 ]]; then
             tags+=(--tag "$IMAGE_NAME:$major_minor")
           fi
@@ -209,23 +258,9 @@ jobs:
           if [[ "$highest_latest" == 1 ]]; then
             tags+=(--tag "$IMAGE_NAME:latest")
           fi
-          metadata="$RUNNER_TEMP/imagetools.json"
-          docker buildx imagetools create \
-            "${tags[@]}" \
-            --metadata-file "$metadata" \
-            "$IMAGE_NAME@$AMD64_DIGEST" \
-            "$IMAGE_NAME@$ARM64_DIGEST"
-          digest="$(jq -r '.["containerimage.descriptor"].digest // empty' "$metadata")"
-          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-            printf 'Could not determine the merged manifest digest\n' >&2
-            exit 1
+          if [[ "${#tags[@]}" -gt 0 ]]; then
+            docker buildx imagetools create "${tags[@]}" "$IMAGE_NAME@$DIGEST"
           fi
-          printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
-      - name: Sign merged image digest with keyless cosign
-        env:
-          IMAGE_NAME: ${{ needs.prepare.outputs.image }}
-          DIGEST: ${{ steps.manifest.outputs.digest }}
-        run: cosign sign --yes --oidc-provider github-actions "$IMAGE_NAME@$DIGEST"
       - name: Create GitHub release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -239,7 +274,7 @@ jobs:
           notes="$RUNNER_TEMP/release-notes.md"
           {
             printf "Image digest: \`%s@%s\`\n\n" "$IMAGE_NAME" "$DIGEST"
-            printf "Verify the signature with cosign v4.1.4:\n\n\`\`\`sh\n"
+            printf "Verify the signature with cosign:\n\n\`\`\`sh\n"
             printf "cosign verify --certificate-identity '%s' --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' '%s@%s'\n" "$identity" "$IMAGE_NAME" "$DIGEST"
             printf "\`\`\`\n"
           } > "$notes"

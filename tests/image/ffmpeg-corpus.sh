@@ -28,6 +28,7 @@ grep -q -- '--disable-nonfree' ffmpeg-version.txt || fail "ffmpeg not built --di
 for bin in "$KINO_FFMPEG" "$KINO_FFPROBE"; do
   if readelf -l "$bin" | grep -q 'INTERP'; then fail "$bin has an INTERP segment"; fi
   if readelf -d "$bin" | grep -q 'NEEDED'; then fail "$bin has a NEEDED entry"; fi
+  readelf -h "$bin" | grep -q 'Type:.*DYN' || fail "$bin is not position independent"
 done
 
 check_protocols() {

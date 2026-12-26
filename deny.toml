@@ -13,7 +13,6 @@ allow = [
     "MIT",
     "Unicode-3.0",
     "Unlicense",
-    "Zlib",
 ]
 # webpki-roots uses CDLA-Permissive-2.0; winx uses Apache-2.0 WITH LLVM-exception; rustls uses MIT/Apache-2.0.
 

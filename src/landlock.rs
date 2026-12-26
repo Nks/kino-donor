@@ -8,6 +8,8 @@ use landlock::{
     RulesetCreatedAttr, RulesetStatus, Scope,
 };
 
+pub use crate::config::LandlockMode;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Policy {
     pub read: Vec<PathBuf>,
@@ -15,14 +17,6 @@ pub struct Policy {
     pub write: Vec<PathBuf>,
     pub write_files: Vec<PathBuf>,
     pub connect_ports: Vec<u16>,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum LandlockMode {
-    #[default]
-    Auto,
-    Off,
-    Require,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

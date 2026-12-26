@@ -1,3 +1,5 @@
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -5,8 +7,10 @@ use crate::catalog::state::Publish;
 use crate::health::Status;
 use crate::hub::http::{Heartbeat, HeartbeatReply, HubError};
 use crate::shutdown::Stop;
+use crate::usage::PauseReason;
 
 const DEFAULT_RTT_MS: f64 = 20.0;
+const FAILURE_SPREAD: f64 = 0.2;
 const WAIT_SLICE: Duration = Duration::from_secs(1);
 const BLOCKED_WAIT_SLICE: Duration = Duration::from_millis(50);
 
@@ -41,7 +45,7 @@ pub type SendHandler =
     dyn Fn(&Heartbeat, Option<&Publish>) -> Result<HeartbeatReply, HubError> + Send + Sync;
 pub type RttHandler = dyn Fn() -> Result<f64, HubError> + Send + Sync;
 pub type PublishHandler = dyn Fn() -> Option<Publish> + Send + Sync;
-pub type BlockedHandler = dyn Fn() -> Option<String> + Send + Sync;
+pub type BlockedHandler = dyn Fn() -> Option<PauseReason> + Send + Sync;
 pub type TickHandler = dyn Fn() + Send + Sync;
 pub type StreamsHandler = dyn Fn() -> usize + Send + Sync;
 pub type CountsHandler = dyn Fn() -> (usize, usize) + Send + Sync;
@@ -49,6 +53,7 @@ pub type ObservedHandler = dyn Fn() -> Option<f64> + Send + Sync;
 pub type RejectedHandler = dyn Fn(u16) + Send + Sync;
 pub type WakeHandler = dyn Fn(Duration) -> bool + Send + Sync;
 pub type StatusHandler = dyn Fn(&Status) + Send + Sync;
+pub type RandomHandler = dyn Fn() -> f64 + Send + Sync;
 
 #[derive(Debug)]
 pub struct SharedHeartbeat {
@@ -104,6 +109,7 @@ pub struct HeartbeatCtx<'a> {
     pub stop: &'a Stop,
     pub wake: &'a WakeHandler,
     pub status_writer: &'a StatusHandler,
+    pub random: &'a RandomHandler,
     pub shared: &'a SharedHeartbeat,
     pub settings: HeartbeatSettings,
     pub started_at: u64,
@@ -183,7 +189,7 @@ impl CatalogSend {
 }
 
 struct HousekeepingState {
-    blocked: Option<String>,
+    blocked: Option<PauseReason>,
     active_since: u64,
     started_at: u64,
     next_usage_tick: Instant,
@@ -209,7 +215,7 @@ impl HousekeepingState {
             active_since: self.active_since,
             last_heartbeat_ok: ctx.shared.last_heartbeat_ok(),
             interval_sec: ctx.settings.heartbeat_interval.as_secs(),
-            blocked: self.blocked.clone(),
+            blocked: self.blocked,
             active_streams: count_u64((ctx.active_streams)()),
             observed_mbps: observed_mbps(ctx).unwrap_or(0.0),
             movies: count_u64(movies),
@@ -342,10 +348,8 @@ fn perform_beat(ctx: &HeartbeatCtx<'_>, state: &mut BeatState) {
     if ctx.stop.is_set() {
         return;
     }
-    let current = (ctx.publish)();
-    if current.is_some() {
-        ctx.shared.finish_scan();
-    }
+    let scanning = ctx.shared.scanning();
+    let current = if scanning { None } else { (ctx.publish)() };
     let observed = observed_mbps(ctx);
     let now = Instant::now();
     let sent = state.catalog.snapshot_for_heartbeat(
@@ -356,7 +360,7 @@ fn perform_beat(ctx: &HeartbeatCtx<'_>, state: &mut BeatState) {
     let heartbeat = Heartbeat {
         pledged_mbps: ctx.settings.pledged_mbps,
         rtt_ms: state.last_rtt_ms,
-        scanning: ctx.shared.scanning(),
+        scanning,
         observed_mbps: observed,
     };
     if ctx.stop.is_set() {
@@ -389,7 +393,9 @@ fn perform_beat(ctx: &HeartbeatCtx<'_>, state: &mut BeatState) {
                 (ctx.auth_rejected)(code);
             }
             log::warn!("Heartbeat failed: {error}");
-            state.next_heartbeat = later(finished, period(ctx.settings.heartbeat_interval));
+            let interval = period(ctx.settings.heartbeat_interval);
+            let spread = FAILURE_SPREAD * (ctx.random)().clamp(0.0, 1.0);
+            state.next_heartbeat = later(finished, interval + interval.mul_f64(spread));
         }
     }
 }
@@ -459,6 +465,11 @@ fn observed_mbps(ctx: &HeartbeatCtx<'_>) -> Option<f64> {
 
 fn round_mbps(x: f64) -> f64 {
     format!("{x:.2}").parse().unwrap_or(x)
+}
+
+pub fn random_fraction() -> f64 {
+    let value = RandomState::new().build_hasher().finish();
+    (value >> 11) as f64 / 9_007_199_254_740_992.0
 }
 
 fn unix_now() -> u64 {

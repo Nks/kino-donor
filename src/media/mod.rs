@@ -12,6 +12,7 @@ const BASE64_RAW_CHUNK_BYTES: usize = BASE64_CHUNK_BYTES / 4 * 3;
 pub mod probe;
 pub mod sandbox;
 pub mod subs;
+pub mod syscalls;
 
 impl SubsReply {
     pub fn write_json(&self, out: &mut impl Write) -> io::Result<()> {
@@ -123,16 +124,4 @@ fn unicode_escape(code: u32) -> String {
     let high = 0xd800 + (value >> 10);
     let low = 0xdc00 + (value & 0x3ff);
     format!("\\u{high:04x}\\u{low:04x}")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::subs::output_limit;
-
-    #[test]
-    fn output_limits_share_temp_budget() {
-        assert_eq!(output_limit(1), 6 * 1024 * 1024);
-        assert_eq!(output_limit(5), 3_984_588);
-        assert_eq!(output_limit(12), 1024 * 1024);
-    }
 }
