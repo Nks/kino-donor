@@ -7,6 +7,8 @@ use std::time::Duration;
 use log::LevelFilter;
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::usage::parse_active_hours;
+
 const DEFAULT_MBPS: f64 = 300.0;
 const MAX_DURATION_SECONDS: f64 = 366.0 * 24.0 * 60.0 * 60.0;
 
@@ -231,9 +233,8 @@ impl Config {
         let monthly_limit_gb = parser.nonnegative_float("MONTHLY_LIMIT_GB", 0.0)?;
         let active_hours = parser.string("ACTIVE_HOURS")?.unwrap_or_default();
         let active_hours = active_hours.trim().to_owned();
-        if !valid_active_hours(&active_hours) {
-            return Err(config_error("ACTIVE_HOURS", "invalid active hours"));
-        }
+        parse_active_hours(&active_hours)
+            .map_err(|message| config_error("ACTIVE_HOURS", &message))?;
         let tz = parser.string("TZ")?.unwrap_or_else(|| "UTC".to_owned());
         let tz = tz.trim().to_owned();
         if !valid_tz(&tz) {
@@ -865,43 +866,6 @@ fn valid_tz(value: &str) -> bool {
         return false;
     }
     jiff::tz::TimeZone::get(value).is_ok()
-}
-
-fn valid_active_hours(value: &str) -> bool {
-    if value.is_empty() {
-        return true;
-    }
-    value.split(',').all(|entry| {
-        let entry = entry.trim();
-        let Some((start, end)) = entry.split_once('-') else {
-            return false;
-        };
-        if end.contains('-') {
-            return false;
-        }
-        valid_clock(start.trim()) && valid_clock(end.trim())
-    })
-}
-
-fn valid_clock(value: &str) -> bool {
-    let mut parts = value.split(':');
-    let (Some(hour), Some(minute), None) = (parts.next(), parts.next(), parts.next()) else {
-        return false;
-    };
-    if hour.len() != 2
-        || minute.len() != 2
-        || !hour.bytes().all(|byte| byte.is_ascii_digit())
-        || !minute.bytes().all(|byte| byte.is_ascii_digit())
-    {
-        return false;
-    }
-    let Ok(hour) = hour.parse::<u32>() else {
-        return false;
-    };
-    let Ok(minute) = minute.parse::<u32>() else {
-        return false;
-    };
-    hour < 24 && minute < 60
 }
 
 fn render_bool(value: bool) -> &'static str {

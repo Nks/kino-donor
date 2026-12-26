@@ -19,6 +19,7 @@ const FLUSH_INTERVAL: Duration = Duration::from_secs(60);
 const FLUSH_RETRY: Duration = Duration::from_secs(10);
 const FLUSH_BYTES: u64 = 1_000_000_000;
 const MAX_DAYS: usize = 64;
+const MINUTES_PER_DAY: u32 = 24 * 60;
 
 pub trait Clock: Send + Sync {
     fn now(&self) -> Timestamp;
@@ -99,7 +100,15 @@ pub fn parse_active_hours(raw: &str) -> Result<Vec<Window>, String> {
         let Some((start, end)) = item.split_once('-') else {
             return Err(format!("invalid active-hours window: {item}"));
         };
-        windows.push(Window::new(parse_clock(start)?, parse_clock(end)?));
+        let window = Window::new(parse_clock(start)?, parse_clock(end)?);
+        if window.start % MINUTES_PER_DAY == window.end % MINUTES_PER_DAY
+            && window != Window::new(0, MINUTES_PER_DAY)
+        {
+            return Err(format!(
+                "active-hours window {item} is empty; use 00:00-24:00 for the whole day"
+            ));
+        }
+        windows.push(window);
     }
     Ok(windows)
 }

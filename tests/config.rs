@@ -268,6 +268,28 @@ fn unusable_speed_limits_warn_about_the_default() {
 }
 
 #[test]
+fn active_hours_follow_the_usage_parser() {
+    for raw in [
+        "18:00-24:00",
+        "00:00-24:00",
+        "22:00-02:00, 09:00-10:00",
+        " ",
+    ] {
+        let (config, _) = parse_with_token(&[("ACTIVE_HOURS", raw)]).unwrap();
+        assert_eq!(config.active_hours, raw.trim());
+    }
+    for (raw, reason) in [
+        ("00:00-00:00", "empty"),
+        ("24:01-02:00", "24:01"),
+        ("09:00", "09:00"),
+    ] {
+        let error = parse_with_token(&[("ACTIVE_HOURS", raw)]).unwrap_err();
+        assert_eq!(error.variable, "ACTIVE_HOURS");
+        assert!(error.message.contains(reason), "{}", error.message);
+    }
+}
+
+#[test]
 fn all_pledged_vector_cases_pass() {
     let vectors: Vec<Value> = serde_json::from_str(include_str!("vectors/mbps.json")).unwrap();
     for vector in vectors {

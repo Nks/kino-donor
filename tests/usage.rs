@@ -312,6 +312,17 @@ fn malformed_active_hours_are_rejected() {
 }
 
 #[test]
+fn empty_active_hours_windows_are_rejected() {
+    for raw in ["00:00-00:00", "09:00-09:00", "24:00-24:00", "24:00-00:00"] {
+        let error = parse_active_hours(raw).unwrap_err();
+        assert!(error.contains(raw) && error.contains("empty"), "{error}");
+    }
+    let windows = parse_active_hours("00:00-24:00, 24:00-01:00").unwrap();
+    assert!((0..24 * 60).all(|minute| windows[0].contains(minute)));
+    assert!(windows[1].contains(59) && !windows[1].contains(60));
+}
+
+#[test]
 fn open_writes_the_usage_file_once() {
     let directory = tempdir().expect("temporary directory");
     let config = config(directory.path(), &[]);
