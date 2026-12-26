@@ -565,11 +565,11 @@ impl<'a> Parser<'a> {
             value = minimum;
             self.warnings.push(format!("{name} clamped to {value}"));
         }
-        if let Some(maximum) = maximum {
-            if value > maximum {
-                value = maximum;
-                self.warnings.push(format!("{name} clamped to {value}"));
-            }
+        if let Some(maximum) = maximum
+            && value > maximum
+        {
+            value = maximum;
+            self.warnings.push(format!("{name} clamped to {value}"));
         }
         Ok(value)
     }
@@ -581,10 +581,7 @@ impl<'a> Parser<'a> {
         minimum: usize,
         maximum: Option<usize>,
     ) -> Result<usize, ConfigError> {
-        let maximum = match maximum {
-            Some(maximum) => maximum,
-            None => usize::MAX,
-        };
+        let maximum = maximum.unwrap_or(usize::MAX);
         let value = self.integer(
             name,
             default as i128,
@@ -601,10 +598,7 @@ impl<'a> Parser<'a> {
         minimum: u64,
         maximum: Option<u64>,
     ) -> Result<u64, ConfigError> {
-        let maximum = match maximum {
-            Some(maximum) => maximum,
-            None => u64::MAX,
-        };
+        let maximum = maximum.unwrap_or(u64::MAX);
         let value = self.integer(
             name,
             default as i128,
@@ -910,11 +904,11 @@ fn parse_hub_url(raw: &str, allow_http: bool) -> Result<HubUrl, ConfigError> {
     if explicit_port {
         base.push_str(&format!(":{port}"));
     }
-    if let Some(path) = path {
-        if !path.is_empty() {
-            base.push('/');
-            base.push_str(path);
-        }
+    if let Some(path) = path
+        && !path.is_empty()
+    {
+        base.push('/');
+        base.push_str(path);
     }
     let base = base.trim_end_matches('/').to_owned();
     Ok(HubUrl {
