@@ -1,18 +1,15 @@
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use cap_std::fs::{Dir, OpenOptions, OpenOptionsExt};
 use rustix::fs::OFlags;
-use serde::de::{DeserializeOwned, IgnoredAny, SeqAccess, Visitor};
-use serde::{Deserialize, Deserializer as _, Serialize};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::catalog::index::{Entry, Index};
@@ -23,6 +20,9 @@ pub const PUBLISH_FILE: &str = "publish.v1.json";
 pub const PUBLISH_META_FILE: &str = "publish.v1.meta";
 pub const DIRS_FILE: &str = "dirs.v1.jsonl";
 pub const JOURNAL_FILE: &str = "journal.v1.jsonl";
+
+const MAX_LINE: usize = 64 * 1024;
+const MAX_META: u64 = 4 * 1024;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -48,7 +48,7 @@ pub struct Publish {
 pub struct StateDir {
     pub path: PathBuf,
     dir: Arc<Dir>,
-    catalog_validated: Arc<AtomicBool>,
+    shared: Arc<Mutex<Shared>>,
 }
 
 impl fmt::Debug for StateDir {
@@ -60,10 +60,9 @@ impl fmt::Debug for StateDir {
     }
 }
 
-impl From<&StateDir> for StateDir {
-    fn from(value: &StateDir) -> Self {
-        value.clone()
-    }
+struct Shared {
+    catalog: Option<File>,
+    publish: Option<Publish>,
 }
 
 impl StateDir {
@@ -73,12 +72,20 @@ impl StateDir {
         let state = Self {
             path: path.to_path_buf(),
             dir: Arc::new(dir),
-            catalog_validated: Arc::new(AtomicBool::new(false)),
+            shared: Arc::new(Mutex::new(Shared {
+                catalog: None,
+                publish: None,
+            })),
         };
+        remove_temp_leftovers(&state)?;
         let (probe_name, probe_file) = create_temp(&state, "write-test")?;
         drop(probe_file);
         state.dir.remove_file(&probe_name)?;
         state.sync_dir()?;
+        {
+            let mut shared = lock(&state.shared);
+            shared.catalog = open_read(&state, CATALOG_FILE).ok();
+        }
         Ok(state)
     }
 
@@ -90,28 +97,30 @@ impl StateDir {
         CatalogWriter::new(self)
     }
 
-    pub fn catalog_writer(&self) -> io::Result<CatalogWriter> {
-        self.writer()
-    }
-
     pub fn journal(&self, flush_every: usize) -> io::Result<Journal> {
         Journal::new(self, flush_every)
     }
 
-    pub fn dirs(&self) -> Dirs {
-        Dirs::new(self)
-    }
-
-    pub fn save_dirs<I>(&self, entries: I) -> io::Result<()>
+    pub fn save_dirs<I, P>(&self, entries: I) -> io::Result<()>
     where
-        I: IntoIterator,
-        I::Item: IntoDirEntry,
+        I: IntoIterator<Item = (P, i64)>,
+        P: AsRef<str>,
     {
-        self.dirs().save(entries)
+        let mut output = AtomicWriter::create(self, DIRS_FILE)?;
+        for (path, mtime_ns) in entries {
+            let line = DirEntry {
+                path: path.as_ref().to_owned(),
+                mtime_ns,
+            };
+            let mut bytes = serde_json::to_vec(&line).map_err(json_error)?;
+            bytes.push(b'\n');
+            output.write_all(&bytes)?;
+        }
+        output.finish()
     }
 
     pub fn load_dirs(&self) -> HashMap<String, i64> {
-        self.dirs().load()
+        read_dirs(self).unwrap_or_default()
     }
 
     pub fn load_journal(&self) -> JournalMap {
@@ -119,40 +128,55 @@ impl StateDir {
     }
 
     pub fn load_index(&self) -> Option<Index> {
+        let mut shared = lock(&self.shared);
         let (index, exists) = match self.scan_catalog() {
             Ok(value) => value,
             Err(_) => return None,
         };
         if !exists {
+            shared.catalog = None;
+            shared.publish = None;
             return None;
         }
-        self.set_catalog_validated(false);
-        if self.rebuild_publish().is_err() {
-            return None;
+        if let Some(publish) = self.valid_publish() {
+            shared.publish = Some(publish);
+            shared.catalog = open_read(self, CATALOG_FILE).ok();
+            return Some(index);
         }
-        Some(index)
+        match self.rebuild_publish(&mut shared) {
+            Ok(_) => Some(index),
+            Err(_) => {
+                shared.publish = None;
+                shared.catalog = open_read(self, CATALOG_FILE).ok();
+                Some(index)
+            }
+        }
     }
 
     pub fn publish(&self) -> Option<Publish> {
-        if !self.catalog_validated() && self.catalog_exists() {
-            return self.rebuild_publish().ok();
-        }
-        match self.valid_publish() {
-            Ok(Some(publish)) => Some(publish),
-            _ => self.rebuild_publish().ok(),
-        }
+        let shared = lock(&self.shared);
+        shared.catalog.as_ref()?;
+        shared.publish.clone()
     }
 
     pub fn read_record(&self, offset: u64) -> io::Result<Record> {
-        let mut file = open_read(self, CATALOG_FILE)?;
+        let mut shared = lock(&self.shared);
+        let file = match shared.catalog.as_mut() {
+            Some(file) => file,
+            None => {
+                return Err(io::Error::new(io::ErrorKind::NotFound, "record not found"));
+            }
+        };
         file.seek(SeekFrom::Start(offset))?;
-        let mut reader = BufReader::new(file);
-        let mut line = Vec::new();
-        let count = reader.read_until(b'\n', &mut line)?;
-        if count == 0 {
-            return Err(io::Error::new(io::ErrorKind::NotFound, "record not found"));
+        let mut reader = BufReader::new(&mut *file);
+        match read_capped_line(&mut reader, MAX_LINE)? {
+            CappedLine::End => Err(io::Error::new(io::ErrorKind::NotFound, "record not found")),
+            CappedLine::Oversized(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "record line too long",
+            )),
+            CappedLine::Line(line) => serde_json::from_slice(&line).map_err(json_error),
         }
-        serde_json::from_slice(&line).map_err(json_error)
     }
 
     fn scan_catalog(&self) -> io::Result<(Index, bool)> {
@@ -167,13 +191,18 @@ impl StateDir {
         let mut index = Index::new();
         let mut offset = 0_u64;
         loop {
-            let mut line = Vec::new();
-            let count = reader.read_until(b'\n', &mut line)?;
-            if count == 0 {
-                break;
-            }
+            let line = match read_capped_line(&mut reader, MAX_LINE)? {
+                CappedLine::End => break,
+                CappedLine::Oversized(consumed) => {
+                    offset = offset
+                        .checked_add(consumed)
+                        .ok_or_else(|| io::Error::other("catalog offset overflow"))?;
+                    continue;
+                }
+                CappedLine::Line(line) => line,
+            };
             let record_offset = offset;
-            let line_len = u64::try_from(count)
+            let line_len = u64::try_from(line.len())
                 .map_err(|_| io::Error::other("catalog line length overflow"))?;
             offset = offset
                 .checked_add(line_len)
@@ -191,38 +220,42 @@ impl StateDir {
         Ok((index, true))
     }
 
-    fn valid_publish(&self) -> io::Result<Option<Publish>> {
-        let meta: PublishMeta = read_json_file(self, PUBLISH_META_FILE)?;
-        let file = open_read(self, PUBLISH_FILE)?;
-        let metadata = file.metadata()?;
-        if metadata.len() != meta.len {
-            return Ok(None);
+    fn valid_publish(&self) -> Option<Publish> {
+        let catalog_file = open_read(self, CATALOG_FILE).ok()?;
+        let catalog_modified = catalog_file.metadata().ok()?.modified().ok()?;
+        let meta_file = open_read(self, PUBLISH_META_FILE).ok()?;
+        let meta_modified = meta_file.metadata().ok()?.modified().ok()?;
+        let meta = read_publish_meta_from(meta_file).ok()?;
+        let publish_file = open_read(self, PUBLISH_FILE).ok()?;
+        let publish_metadata = publish_file.metadata().ok()?;
+        if publish_metadata.len() != meta.len {
+            return None;
         }
-        let (items, sha256, len) = inspect_publish(file)?;
-        if len != meta.len || sha256.as_str() != meta.sha256.as_str() || items != meta.items {
-            return Ok(None);
+        let publish_modified = publish_metadata.modified().ok()?;
+        if catalog_modified > publish_modified || catalog_modified > meta_modified {
+            return None;
         }
-        Ok(Some(Publish {
+        Some(Publish {
             path: self.path.join(PUBLISH_FILE),
             len: meta.len,
             sha256: meta.sha256,
             items: meta.items,
-        }))
+        })
     }
 
-    fn rebuild_publish(&self) -> io::Result<Publish> {
-        self.set_catalog_validated(false);
+    fn rebuild_publish(&self, shared: &mut Shared) -> io::Result<Publish> {
         let file = open_read(self, CATALOG_FILE)?;
         let mut reader = BufReader::new(file);
         let mut output = PublishOutput::create(self)?;
         loop {
-            let mut line = Vec::new();
-            let count = reader.read_until(b'\n', &mut line)?;
-            if count == 0 {
-                break;
-            }
-            if let Ok(record) = serde_json::from_slice::<Record>(&line) {
-                output.push(&record)?;
+            match read_capped_line(&mut reader, MAX_LINE)? {
+                CappedLine::End => break,
+                CappedLine::Oversized(_) => {}
+                CappedLine::Line(line) => {
+                    if let Ok(record) = serde_json::from_slice::<Record>(&line) {
+                        output.push(&record)?;
+                    }
+                }
             }
         }
         let (writer, publish) = output.finish()?;
@@ -234,24 +267,10 @@ impl StateDir {
         };
         let bytes = serde_json::to_vec(&meta).map_err(json_error)?;
         write_atomic(self, PUBLISH_META_FILE, &bytes)?;
-        self.set_catalog_validated(true);
+        let catalog_file = open_read(self, CATALOG_FILE)?;
+        shared.catalog = Some(catalog_file);
+        shared.publish = Some(publish.clone());
         Ok(publish)
-    }
-
-    fn catalog_exists(&self) -> bool {
-        match open_read(self, CATALOG_FILE) {
-            Ok(_) => true,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-            Err(_) => true,
-        }
-    }
-
-    fn catalog_validated(&self) -> bool {
-        self.catalog_validated.load(Ordering::Acquire)
-    }
-
-    fn set_catalog_validated(&self, value: bool) {
-        self.catalog_validated.store(value, Ordering::Release);
     }
 
     fn sync_dir(&self) -> io::Result<()> {
@@ -260,11 +279,74 @@ impl StateDir {
     }
 }
 
+enum CappedLine {
+    End,
+    Line(Vec<u8>),
+    Oversized(u64),
+}
+
+fn read_capped_line<R: BufRead>(reader: &mut R, limit: usize) -> io::Result<CappedLine> {
+    let mut line = Vec::new();
+    let mut oversized = false;
+    let mut consumed = 0_u64;
+    loop {
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            if oversized {
+                return Ok(CappedLine::Oversized(consumed));
+            }
+            if line.is_empty() {
+                return Ok(CappedLine::End);
+            }
+            return Ok(CappedLine::Line(line));
+        }
+        let newline = buf.iter().position(|byte| *byte == b'\n');
+        let take_len = match newline {
+            Some(position) => position + 1,
+            None => buf.len(),
+        };
+        let chunk = match buf.get(..take_len) {
+            Some(chunk) => chunk,
+            None => return Err(io::Error::other("invalid buffered length")),
+        };
+        consumed = consumed
+            .checked_add(
+                u64::try_from(chunk.len())
+                    .map_err(|_| io::Error::other("capped line length overflow"))?,
+            )
+            .ok_or_else(|| io::Error::other("capped line length overflow"))?;
+        if !oversized {
+            if line.len() + chunk.len() > limit {
+                oversized = true;
+                line.clear();
+            } else {
+                line.extend_from_slice(chunk);
+            }
+        }
+        reader.consume(take_len);
+        if newline.is_some() {
+            if oversized {
+                return Ok(CappedLine::Oversized(consumed));
+            }
+            return Ok(CappedLine::Line(line));
+        }
+    }
+}
+
 struct AtomicWriter {
     state: StateDir,
     final_name: &'static str,
     temp_name: String,
     file: BufWriter<File>,
+    committed: bool,
+}
+
+impl Drop for AtomicWriter {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = self.state.dir.remove_file(&self.temp_name);
+        }
+    }
 }
 
 impl AtomicWriter {
@@ -275,6 +357,7 @@ impl AtomicWriter {
             final_name,
             temp_name,
             file: BufWriter::new(file),
+            committed: false,
         })
     }
 
@@ -287,6 +370,7 @@ impl AtomicWriter {
         self.file.get_ref().sync_all()?;
         let dir = self.state.dir.as_ref();
         dir.rename(&self.temp_name, dir, self.final_name)?;
+        self.committed = true;
         self.state.sync_dir()
     }
 }
@@ -367,15 +451,11 @@ pub struct CatalogWriter {
 }
 
 impl CatalogWriter {
-    pub fn new<S>(state: S) -> io::Result<Self>
-    where
-        S: Into<StateDir>,
-    {
-        let state = state.into();
-        let catalog = AtomicWriter::create(&state, CATALOG_FILE)?;
-        let publish = PublishOutput::create(&state)?;
+    pub fn new(state: &StateDir) -> io::Result<Self> {
+        let catalog = AtomicWriter::create(state, CATALOG_FILE)?;
+        let publish = PublishOutput::create(state)?;
         Ok(Self {
-            state,
+            state: state.clone(),
             catalog,
             publish,
             index: Index::new(),
@@ -433,8 +513,8 @@ impl CatalogWriter {
             offset: _,
             failed: _,
         } = self;
-        state.set_catalog_validated(false);
         let (publish_writer, publish) = publish.finish()?;
+        let mut shared = lock(&state.shared);
         catalog.finish()?;
         publish_writer.finish()?;
         let meta = PublishMeta {
@@ -444,7 +524,9 @@ impl CatalogWriter {
         };
         let bytes = serde_json::to_vec(&meta).map_err(json_error)?;
         write_atomic(&state, PUBLISH_META_FILE, &bytes)?;
-        state.set_catalog_validated(true);
+        let catalog_file = open_read(&state, CATALOG_FILE)?;
+        shared.catalog = Some(catalog_file);
+        shared.publish = Some(publish.clone());
         Ok((index, publish))
     }
 }
@@ -466,15 +548,11 @@ struct JournalInner {
 }
 
 impl Journal {
-    pub fn new<S>(state: S, flush_every: usize) -> io::Result<Self>
-    where
-        S: Into<StateDir>,
-    {
-        let state = state.into();
-        let file = open_append(&state, JOURNAL_FILE)?;
+    pub fn new(state: &StateDir, flush_every: usize) -> io::Result<Self> {
+        let file = open_append(state, JOURNAL_FILE)?;
         state.sync_dir()?;
         Ok(Self {
-            state,
+            state: state.clone(),
             flush_every: flush_every.max(1),
             inner: Mutex::new(JournalInner {
                 file: Some(file),
@@ -496,6 +574,7 @@ impl Journal {
                 .file
                 .as_mut()
                 .ok_or_else(|| io::Error::other("journal is not open"))?;
+            ensure_newline(file)?;
             file.write_all(&bytes)?;
             if next_since_flush >= self.flush_every {
                 file.sync_all()?;
@@ -513,12 +592,8 @@ impl Journal {
     }
 
     pub fn load(&self) -> JournalMap {
-        self.try_load().unwrap_or_default()
-    }
-
-    pub fn try_load(&self) -> io::Result<JournalMap> {
         let _inner = lock(&self.inner);
-        read_journal(&self.state)
+        read_journal(&self.state).unwrap_or_default()
     }
 
     pub fn clear(&self) -> io::Result<()> {
@@ -539,120 +614,10 @@ pub struct DirEntry {
     pub mtime_ns: i64,
 }
 
-pub trait IntoDirEntry {
-    fn into_dir_entry(self) -> (String, i64);
-}
-
-impl IntoDirEntry for DirEntry {
-    fn into_dir_entry(self) -> (String, i64) {
-        (self.path, self.mtime_ns)
-    }
-}
-
-impl IntoDirEntry for &DirEntry {
-    fn into_dir_entry(self) -> (String, i64) {
-        (self.path.clone(), self.mtime_ns)
-    }
-}
-
-impl<P> IntoDirEntry for (P, i64)
-where
-    P: AsRef<str>,
-{
-    fn into_dir_entry(self) -> (String, i64) {
-        (self.0.as_ref().to_owned(), self.1)
-    }
-}
-
-impl<P> IntoDirEntry for (P, &i64)
-where
-    P: AsRef<str>,
-{
-    fn into_dir_entry(self) -> (String, i64) {
-        (self.0.as_ref().to_owned(), *self.1)
-    }
-}
-
-impl<P> IntoDirEntry for &(P, i64)
-where
-    P: AsRef<str>,
-{
-    fn into_dir_entry(self) -> (String, i64) {
-        (self.0.as_ref().to_owned(), self.1)
-    }
-}
-
-impl<P> IntoDirEntry for &(P, &i64)
-where
-    P: AsRef<str>,
-{
-    fn into_dir_entry(self) -> (String, i64) {
-        (self.0.as_ref().to_owned(), *self.1)
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct Dirs {
-    state: StateDir,
-}
-
-impl Dirs {
-    pub fn new<S>(state: S) -> Self
-    where
-        S: Into<StateDir>,
-    {
-        Self {
-            state: state.into(),
-        }
-    }
-
-    pub fn save<I>(&self, entries: I) -> io::Result<()>
-    where
-        I: IntoIterator,
-        I::Item: IntoDirEntry,
-    {
-        let mut output = AtomicWriter::create(&self.state, DIRS_FILE)?;
-        for entry in entries {
-            let (path, mtime_ns) = entry.into_dir_entry();
-            let line = DirLine::Entry(DirEntry { path, mtime_ns });
-            let mut bytes = serde_json::to_vec(&line).map_err(json_error)?;
-            bytes.push(b'\n');
-            output.write_all(&bytes)?;
-        }
-        output.finish()
-    }
-
-    pub fn load(&self) -> HashMap<String, i64> {
-        self.try_load().unwrap_or_default()
-    }
-
-    pub fn try_load(&self) -> io::Result<HashMap<String, i64>> {
-        read_dirs(&self.state)
-    }
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(untagged)]
-enum DirLine {
-    Entry(DirEntry),
-    Pair(String, i64),
-}
-
-#[derive(Debug, Deserialize)]
-struct JournalLine {
-    kind: Kind,
-    path: String,
-    size: u64,
-    mtime_ns: i64,
-    probe: ProbeOutcome,
-}
-
 #[derive(Debug, Serialize, Deserialize)]
 struct PublishMeta {
-    #[serde(alias = "length")]
     len: u64,
     sha256: String,
-    #[serde(alias = "item_count")]
     items: usize,
 }
 
@@ -740,12 +705,27 @@ fn open_read(state: &StateDir, name: &str) -> io::Result<File> {
 
 fn open_append(state: &StateDir, name: &str) -> io::Result<File> {
     let mut options = OpenOptions::new();
-    options.append(true).create(true);
+    options.read(true).append(true).create(true);
     options.mode(0o600);
     options.custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32);
-    let file = into_std_file(state.dir.open_with(name, &options)?)?;
+    let mut file = into_std_file(state.dir.open_with(name, &options)?)?;
     set_private(&file)?;
+    ensure_newline(&mut file)?;
     Ok(file)
+}
+
+fn ensure_newline(file: &mut File) -> io::Result<()> {
+    let len = file.metadata()?.len();
+    if len == 0 {
+        return Ok(());
+    }
+    file.seek(SeekFrom::Start(len - 1))?;
+    let mut byte = [0_u8; 1];
+    file.read_exact(&mut byte)?;
+    if byte.first() != Some(&b'\n') {
+        file.write_all(b"\n")?;
+    }
+    Ok(())
 }
 
 fn into_std_file(file: cap_std::fs::File) -> io::Result<File> {
@@ -768,12 +748,10 @@ fn write_atomic(state: &StateDir, final_name: &'static str, bytes: &[u8]) -> io:
     output.finish()
 }
 
-fn read_json_file<T>(state: &StateDir, name: &str) -> io::Result<T>
-where
-    T: DeserializeOwned,
-{
-    let file = open_read(state, name)?;
-    serde_json::from_reader(file).map_err(json_error)
+fn read_publish_meta_from(file: File) -> io::Result<PublishMeta> {
+    let mut bytes = Vec::new();
+    file.take(MAX_META).read_to_end(&mut bytes)?;
+    serde_json::from_slice(&bytes).map_err(json_error)
 }
 
 fn read_journal(state: &StateDir) -> io::Result<JournalMap> {
@@ -785,16 +763,17 @@ fn read_journal(state: &StateDir) -> io::Result<JournalMap> {
     let mut reader = BufReader::new(file);
     let mut result = HashMap::new();
     loop {
-        let mut line = Vec::new();
-        let count = reader.read_until(b'\n', &mut line)?;
-        if count == 0 {
-            break;
-        }
-        if let Ok(record) = serde_json::from_slice::<JournalLine>(&line) {
-            result.insert(
-                (record.kind, record.path, record.size, record.mtime_ns),
-                record.probe,
-            );
+        match read_capped_line(&mut reader, MAX_LINE)? {
+            CappedLine::End => break,
+            CappedLine::Oversized(_) => {}
+            CappedLine::Line(line) => {
+                if let Ok(record) = serde_json::from_slice::<Record>(&line) {
+                    result.insert(
+                        (record.kind, record.path, record.size, record.mtime_ns),
+                        record.probe,
+                    );
+                }
+            }
         }
     }
     Ok(result)
@@ -809,94 +788,47 @@ fn read_dirs(state: &StateDir) -> io::Result<HashMap<String, i64>> {
     let mut reader = BufReader::new(file);
     let mut result = HashMap::new();
     loop {
-        let mut line = Vec::new();
-        let count = reader.read_until(b'\n', &mut line)?;
-        if count == 0 {
-            break;
-        }
-        if let Ok(DirLine::Entry(entry)) = serde_json::from_slice::<DirLine>(&line) {
-            result.insert(entry.path, entry.mtime_ns);
-        } else if let Ok(DirLine::Pair(path, mtime_ns)) = serde_json::from_slice::<DirLine>(&line) {
-            result.insert(path, mtime_ns);
+        match read_capped_line(&mut reader, MAX_LINE)? {
+            CappedLine::End => break,
+            CappedLine::Oversized(_) => {}
+            CappedLine::Line(line) => {
+                if let Ok(entry) = serde_json::from_slice::<DirEntry>(&line) {
+                    result.insert(entry.path, entry.mtime_ns);
+                }
+            }
         }
     }
     Ok(result)
 }
 
-struct HashState {
-    hash: Sha256,
-    len: u64,
-}
-
-struct HashReader<R> {
-    inner: R,
-    state: Rc<RefCell<HashState>>,
-}
-
-impl<R> Read for HashReader<R>
-where
-    R: Read,
-{
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        let count = self.inner.read(buffer)?;
-        if count != 0 {
-            let chunk = buffer
-                .get(..count)
-                .ok_or_else(|| io::Error::other("invalid read length"))?;
-            let addition =
-                u64::try_from(count).map_err(|_| io::Error::other("read length overflow"))?;
-            let mut state = self.state.borrow_mut();
-            state.hash.update(chunk);
-            state.len = state
-                .len
-                .checked_add(addition)
-                .ok_or_else(|| io::Error::other("publish length overflow"))?;
-        }
-        Ok(count)
-    }
-}
-
-struct ItemCounter;
-
-impl<'de> Visitor<'de> for ItemCounter {
-    type Value = usize;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("a JSON array")
-    }
-
-    fn visit_seq<A>(self, mut sequence: A) -> Result<usize, A::Error>
-    where
-        A: SeqAccess<'de>,
-    {
-        let mut count = 0_usize;
-        while sequence.next_element::<IgnoredAny>()?.is_some() {
-            count = count.checked_add(1).ok_or_else(|| {
-                <A::Error as serde::de::Error>::custom("publish item count overflow")
-            })?;
-        }
-        Ok(count)
-    }
-}
-
-fn inspect_publish(file: File) -> io::Result<(usize, String, u64)> {
-    let state = Rc::new(RefCell::new(HashState {
-        hash: Sha256::new(),
-        len: 0,
-    }));
-    let reader = HashReader {
-        inner: file,
-        state: Rc::clone(&state),
+fn remove_temp_leftovers(state: &StateDir) -> io::Result<()> {
+    let names: Vec<String> = match std::fs::read_dir(&state.path) {
+        Ok(entries) => entries
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect(),
+        Err(error) => return Err(error),
     };
-    let mut deserializer = serde_json::Deserializer::from_reader(reader);
-    let items = deserializer
-        .deserialize_seq(ItemCounter)
-        .map_err(json_error)?;
-    deserializer.end().map_err(json_error)?;
-    drop(deserializer);
-    let mut state = state.borrow_mut();
-    let digest = std::mem::replace(&mut state.hash, Sha256::new()).finalize();
-    Ok((items, hex_digest(&digest), state.len))
+    for name in names {
+        if is_temp_name(&name) {
+            let _ = state.dir.remove_file(&name);
+        }
+    }
+    Ok(())
+}
+
+fn is_temp_name(name: &str) -> bool {
+    const FINALS: [&str; 5] = [
+        CATALOG_FILE,
+        PUBLISH_FILE,
+        PUBLISH_META_FILE,
+        DIRS_FILE,
+        "write-test",
+    ];
+    FINALS.iter().any(|final_name| {
+        let prefix = format!(".{final_name}.");
+        name.starts_with(&prefix) && name.ends_with(".tmp")
+    })
 }
 
 fn hex_digest(bytes: &[u8]) -> String {
