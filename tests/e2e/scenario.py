@@ -486,6 +486,31 @@ def pause(args) -> int:
     return checks.status()
 
 
+def serve(args) -> int:
+    return restart_check(args, "range served")
+
+
+def extract(args) -> int:
+    client = HubClient(args.hub, args.ca)
+    client.command({"op": "extract_subs", "kind": "movies", "path": "slow.mkv"}, timeout=120)
+    return 0
+
+
+def version(args) -> int:
+    checks = Checks()
+    client = HubClient(args.hub, args.ca)
+
+    def check():
+        state = wait_for(client, lambda state: state.get("last_heartbeat"), 45)
+        sent = state["last_heartbeat"].get("agent_version")
+        if sent != f"{args.agent_version}-rust":
+            return f"heartbeat says {sent!r}, the program says {args.agent_version!r}"
+        return None
+
+    run_check(checks, "rust version in the heartbeat", check)
+    return checks.status()
+
+
 def early(args) -> int:
     checks = Checks()
     manifest = load_manifest(args.manifest)
@@ -602,6 +627,8 @@ def stats(args) -> int:
                 valid = False
         elif args.expect in ("serving", "not_connected"):
             valid = state == args.expect and not reasons
+        elif args.expect in ("outside_hours", "returning"):
+            valid = state == "offline" and reasons == [args.expect]
         elif args.expect == "owner":
             valid = state == "owner" or (
                 state in ("paused", "offline") and reason == "owner"
@@ -818,6 +845,7 @@ def main() -> int:
     parser.add_argument("command", choices=(
         "initial", "restart", "pause", "resume", "early", "readonly", "quota",
         "ready", "soak", "stats", "log", "unseen", "token", "transfer",
+        "serve", "extract", "version",
     ))
     parser.add_argument("--hub", default="https://hub:8443")
     parser.add_argument("--ca", default="/certs/ca.crt")
@@ -833,9 +861,11 @@ def main() -> int:
     parser.add_argument("--stats-json", default="")
     parser.add_argument("--expect", choices=(
         "running", "serving", "not_connected", "owner", "daily_quota",
+        "outside_hours", "returning",
     ), default="running")
     parser.add_argument("--name", default="rust stats")
     parser.add_argument("--output", default="")
+    parser.add_argument("--agent-version", default="")
     parser.add_argument("--quota-limit", type=int, default=100000000)
     parser.add_argument("--prior-day-bytes-file", default="")
     args = parser.parse_args()
@@ -870,6 +900,12 @@ def main() -> int:
             return token(args)
         if args.command == "transfer":
             return transfer(args)
+        if args.command == "serve":
+            return serve(args)
+        if args.command == "extract":
+            return extract(args)
+        if args.command == "version":
+            return version(args)
         return soak(args)
     except Exception as exc:
         print(f"FAIL {args.command}: {safe_detail(exc)}", flush=True)
