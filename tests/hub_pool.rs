@@ -16,7 +16,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use kino_donor::config::{Config, HubUrl, Secret};
+use kino_donor::config::{Config, HubUrl, LandlockMode, LogFormat, Secret};
 use kino_donor::hub::pool::{
     BoolCallback, PoolHandle, PoolPhase, PoolState, Supervisor, SupervisorCtx, TunnelHandler,
 };
@@ -27,6 +27,8 @@ const MODE_HOLD: u8 = 0;
 const MODE_DROP: u8 = 1;
 const MODE_AUTH: u8 = 2;
 const MODE_COMMAND: u8 = 3;
+const MODE_CLOSE: u8 = 4;
+const MODE_STALL: u8 = 5;
 
 #[test]
 fn pool_state_counts_a_batch_as_one_failure_and_probes_once() {
@@ -213,7 +215,7 @@ fn make_config(cert: &TestCert, port: u16) -> Config {
         log_level: log::LevelFilter::Info,
         state_dir: PathBuf::from("/state"),
         tmpdir: PathBuf::from("/tmp"),
-        log_format: "text".to_owned(),
+        log_format: LogFormat::Text,
         ffmpeg_path: PathBuf::from("/usr/local/bin/ffmpeg"),
         ffprobe_path: PathBuf::from("/usr/local/bin/ffprobe"),
         probe_timeout: Duration::from_secs(20),
@@ -222,9 +224,14 @@ fn make_config(cert: &TestCert, port: u16) -> Config {
         scan_yield_to_streams: true,
         root_missing_grace: Duration::from_secs(21600),
         hub_ca_file: Some(cert.ca_file.clone()),
-        landlock: "auto".to_owned(),
+        landlock: LandlockMode::Auto,
         allow_root: false,
         child_memory_limit_mb: 512,
+        daily_limit_gb: 0.0,
+        monthly_limit_gb: 0.0,
+        active_hours: String::new(),
+        tz: String::new(),
+        access_log: true,
     }
 }
 
@@ -366,6 +373,11 @@ fn handle_connection(
         lock(&shared.sockets).remove(&id);
         return;
     }
+    if mode == MODE_STALL {
+        std::thread::sleep(Duration::from_secs(5));
+        lock(&shared.sockets).remove(&id);
+        return;
+    }
     if mode == MODE_AUTH {
         let _ = tls.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n");
         let _ = tls.flush();
@@ -377,6 +389,11 @@ fn handle_connection(
             let _ = tls.write_all(b"{\"op\":\"ping\"}\n");
         }
         let _ = tls.flush();
+        if mode == MODE_CLOSE {
+            let _ = raw.shutdown(std::net::Shutdown::Both);
+            lock(&shared.sockets).remove(&id);
+            return;
+        }
         drain(&mut tls);
     }
     lock(&shared.sockets).remove(&id);
@@ -420,7 +437,7 @@ fn start_pool(config: Config, blocked: BoolCallback, handler: TunnelHandler) -> 
     let tls = TlsSetup::new(&config).unwrap();
     let stop = Stop::new();
     let ctx = SupervisorCtx::new(
-        config,
+        Arc::new(config),
         tls,
         stop.clone(),
         Arc::new(|| true),
@@ -472,12 +489,104 @@ fn hub_restart_restores_full_pool_with_short_base() {
 }
 
 #[test]
+fn hub_short_lived_tunnels_back_off_reconnects() {
+    let cert = make_cert();
+    let hub = MockHub::start(&cert, MODE_CLOSE);
+    let mut config = make_config(&cert, hub.port);
+    config.pool_size = 1;
+    config.pool_backoff_base = Duration::from_secs(1);
+    config.pool_backoff_max = Duration::from_secs(1);
+    let _pool = start_pool(config, never_blocked(), no_handler());
+    assert!(wait_until(
+        || hub.connections() >= 1,
+        Duration::from_secs(5)
+    ));
+    let initial = hub.connections();
+    std::thread::sleep(Duration::from_secs(3));
+    let reconnected = hub.connections().saturating_sub(initial);
+    assert!(
+        reconnected <= 12,
+        "short-lived tunnels reconnected {reconnected} times in 3 s"
+    );
+}
+
+#[test]
+fn hub_auth_rejection_leaves_idle_tunnels_open() {
+    let cert = make_cert();
+    let hub = MockHub::start(&cert, MODE_HOLD);
+    let mut config = make_config(&cert, hub.port);
+    config.pool_size = 1;
+    config.auth_revoked_retry = Duration::from_secs(60);
+    let pool = start_pool(config, never_blocked(), no_handler());
+    assert!(wait_until(
+        || pool.handle.idle() == 1 && hub.active_sockets() == 1,
+        Duration::from_secs(5)
+    ));
+    pool.handle.auth_rejected(401);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(pool.handle.idle(), 1);
+    assert_eq!(hub.active_sockets(), 1);
+}
+
+#[test]
+fn hub_active_excludes_connecting_tunnels() {
+    let cert = make_cert();
+    let hub = MockHub::start(&cert, MODE_STALL);
+    let mut config = make_config(&cert, hub.port);
+    config.pool_size = 1;
+    let pool = start_pool(config, never_blocked(), no_handler());
+    assert!(wait_until(
+        || pool.handle.workers() == 1 && hub.connections() >= 1,
+        Duration::from_secs(5)
+    ));
+    assert_eq!(pool.handle.active(), 0);
+}
+
+#[test]
+fn hub_wait_stopped_waits_for_supervisor_and_workers() {
+    let cert = make_cert();
+    let hub = MockHub::start(&cert, MODE_COMMAND);
+    let mut config = make_config(&cert, hub.port);
+    config.pool_size = 1;
+    let gate = Arc::new(CommandGate::new());
+    let handler: TunnelHandler = {
+        let gate = Arc::clone(&gate);
+        Arc::new(move |_, _| {
+            let mut state = lock(&gate.state);
+            state.active += 1;
+            state.maximum = state.maximum.max(state.active);
+            gate.changed.notify_all();
+            while !state.release {
+                let (next, _) = gate
+                    .changed
+                    .wait_timeout(state, Duration::from_secs(5))
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                state = next;
+            }
+            state.active = state.active.saturating_sub(1);
+        })
+    };
+    let pool = start_pool(config, never_blocked(), handler);
+    assert!(wait_until(
+        || pool.handle.active() == 1,
+        Duration::from_secs(5)
+    ));
+    pool.stop.request();
+    pool.handle.notify();
+    let stopped_while_active = pool.handle.wait_stopped(Duration::from_millis(100));
+    gate.release();
+    assert!(!stopped_while_active);
+    assert!(pool.handle.wait_stopped(Duration::from_secs(5)));
+    assert_eq!(pool.handle.workers(), 0);
+}
+
+#[test]
 fn hub_auth_rejection_pauses_connects_until_auth_ok() {
     let cert = make_cert();
     let hub = MockHub::start(&cert, MODE_AUTH);
     let mut config = make_config(&cert, hub.port);
     config.pool_size = 2;
-    config.auth_revoked_retry = Duration::from_millis(800);
+    config.auth_revoked_retry = Duration::from_secs(60);
     let pool = start_pool(config, never_blocked(), no_handler());
     assert!(wait_until(
         || hub.connections() >= 1,
@@ -561,6 +670,10 @@ impl CommandGate {
         lock(&self.state).maximum
     }
 
+    fn active(&self) -> usize {
+        lock(&self.state).active
+    }
+
     fn release(&self) {
         let mut state = lock(&self.state);
         state.release = true;
@@ -596,8 +709,21 @@ fn commands_on_every_tunnel_respect_worker_cap() {
     };
     let pool = start_pool(config, never_blocked(), handler);
     assert!(wait_until(|| gate.maximum() == 7, Duration::from_secs(5)));
-    assert!(gate.maximum() <= 7);
-    assert!(pool.handle.workers() <= 7);
+    let handlers = gate.active();
+    let active = pool.handle.active();
+    let workers = pool.handle.workers();
+    let connections = hub.connections();
+    std::thread::sleep(Duration::from_millis(500));
+    let settled_handlers = gate.active();
+    let settled_active = pool.handle.active();
+    let settled_workers = pool.handle.workers();
+    let settled_connections = hub.connections();
+    assert_eq!(settled_handlers, handlers);
+    assert_eq!(settled_active, active);
+    assert_eq!(settled_workers, workers);
+    assert_eq!(settled_connections, connections);
+    assert!(handlers <= 7);
+    assert!(workers <= 7);
     gate.release();
 }
 
