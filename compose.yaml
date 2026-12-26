@@ -1,0 +1,60 @@
+services:
+  kino-donor:
+    image: ghcr.io/nks/kino-donor:3
+    restart: unless-stopped
+    user: "1000:1000"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid,nodev
+    mem_limit: 256m
+    memswap_limit: 256m
+    cpus: 2
+    pids_limit: 128
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+    environment:
+      DONOR_TOKEN_FILE: /run/secrets/donor_token
+      MOVIES_DIR: /media/movies
+      TV_DIR: /media/tv
+      # Pledged bandwidth in Mbps; 0 disables rate limiting.
+      PLEDGED_MBPS: "${PLEDGED_MBPS:-300}"
+      # Maximum number of concurrent range transfers.
+      MAX_ACTIVE_TRANSFERS: "${MAX_ACTIVE_TRANSFERS:-8}"
+      # Daily usage cap in GB; 0 or empty means unlimited.
+      DAILY_LIMIT_GB: "${DAILY_LIMIT_GB:-0}"
+      # Monthly usage cap in GB; 0 or empty means unlimited.
+      MONTHLY_LIMIT_GB: "${MONTHLY_LIMIT_GB:-0}"
+      # Comma-separated active hours, for example 01:00-18:00; empty means always.
+      ACTIVE_HOURS: "${ACTIVE_HOURS:-}"
+      # IANA time zone used for usage windows.
+      TZ: "${TZ:-UTC}"
+    secrets:
+      - donor_token
+    volumes:
+      - type: bind
+        source: "${MOVIES_HOST_DIR:-./media/movies}"
+        target: /media/movies
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${TV_HOST_DIR:-./media/tv}"
+        target: /media/tv
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: volume
+        source: kino-state
+        target: /state
+
+volumes:
+  kino-state:
+
+secrets:
+  donor_token:
+    file: ./donor_token.txt
