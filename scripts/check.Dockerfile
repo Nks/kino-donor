@@ -1,4 +1,4 @@
-FROM rust:1.88.0-alpine3.21
+FROM rust:1.100.0-alpine@sha256:8d0e82abfdf9a38071e07cabc5afba4ddbe077631a80e4e742a760c38beadc33
 RUN apk add --no-cache musl-dev gcc ffmpeg python3 \
     && rustup component add rustfmt clippy \
     && mkdir -p /src /cargo /target \

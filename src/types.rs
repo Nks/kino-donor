@@ -81,5 +81,5 @@ pub struct SubTrack {
     pub forced: bool,
     pub default: bool,
     pub source: &'static str,
-    pub data_b64: String,
+    pub data: Vec<u8>,
 }

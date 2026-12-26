@@ -1,9 +1,4 @@
 # syntax=docker/dockerfile:1
-#
-# ffmpeg stage: static, minimal ffmpeg/ffprobe for linux/amd64 and
-# linux/arm64. The only parsers of untrusted media in the container.
-# ffprobe/ffmpeg read input from stdin through the fd: protocol
-# (-fd 0 -i fd: -protocol_whitelist fd) and nothing else.
 
 FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS ffmpeg
 
@@ -23,12 +18,10 @@ RUN curl -fsSL -o ffmpeg.tar.xz "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VER
 
 WORKDIR /build/ffmpeg-${FFMPEG_VERSION}
 
-# Static PIE where the toolchain allows it; musl 1.2.6 supports it, so the
-# probe succeeds and -pie/-fPIE are used. Falls back to plain static.
 RUN if printf 'int main(void){return 0;}\n' > /tmp/sp.c && gcc -static-pie -O2 -o /tmp/sp /tmp/sp.c 2>/dev/null; then \
-      PIE_CFLAG="-fPIE"; PIE_LDFLAGS="-pie"; \
+      PIE_CFLAG="-fPIE"; PIE_LDFLAGS="-static-pie"; \
     else \
-      PIE_CFLAG=""; PIE_LDFLAGS=""; \
+      PIE_CFLAG=""; PIE_LDFLAGS="-static"; \
     fi; \
     ./configure \
       --prefix=/usr/local \
@@ -41,14 +34,13 @@ RUN if printf 'int main(void){return 0;}\n' > /tmp/sp.c && gcc -static-pie -O2 -
       --disable-ffplay \
       --disable-avdevice \
       --disable-x86asm \
-      --enable-static \
       --disable-shared \
       --enable-zlib \
-      --enable-protocol=fd,file,pipe \
-      --enable-demuxer=matroska,mov,avi,mpegts,srt,ass,webvtt \
-      --enable-parser=h264,hevc,av1,vp9,vp8,mpeg4video,mpegvideo,vc1 \
-      --enable-decoder=h264,hevc,av1,vp9,vp8,mpeg4,mpeg2video,vc1,aac,mp3float,pcm_s16le,pcm_s16be,pcm_u8,vorbis,opus,flac,ac3,eac3,dca,subrip,ass,ssa,webvtt,movtext,text \
-      --enable-encoder=srt,ass,ssa,webvtt,movtext,text \
+      --enable-protocol=fd,file \
+      --enable-demuxer=matroska,mov,avi,mpegts \
+      --enable-parser=h264,hevc,av1,vp9,vp8,mpeg4video,mpegvideo,aac,mpegaudio,ac3,dca \
+      --enable-decoder=movtext,text,subrip,srt \
+      --enable-encoder=subrip,srt \
       --enable-muxer=srt,ass,webvtt \
       --extra-cflags="-O2 -D_FORTIFY_SOURCE=2 -fstack-protector-strong ${PIE_CFLAG}" \
       --extra-ldflags="-Wl,-z,relro,-z,now ${PIE_LDFLAGS}" \
@@ -65,11 +57,9 @@ RUN if printf 'int main(void){return 0;}\n' > /tmp/sp.c && gcc -static-pie -O2 -
  && /usr/local/bin/ffmpeg -hide_banner -version > /usr/local/share/licenses/ffmpeg/VERSION \
  && /usr/local/bin/ffmpeg -hide_banner -version | awk '/^configuration:/ { sub(/^configuration: /, ""); print "Configure command: ./configure " $0 }' > /usr/local/share/licenses/ffmpeg/CONFIGURE
 
-# Build-time corpus test: Alpine's full ffmpeg generates a corpus, the
-# binaries built above probe and extract it through the fd: protocol.
 FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS ffmpeg-test
 
-RUN apk add --no-cache ffmpeg mkvtoolnix coreutils
+RUN apk add --no-cache ffmpeg mkvtoolnix coreutils binutils
 
 COPY --from=ffmpeg /usr/local/bin/ffmpeg /usr/local/bin/ffprobe /opt/kino/
 COPY tests/image/ffmpeg-corpus.sh /tests/ffmpeg-corpus.sh
@@ -91,19 +81,22 @@ COPY . /src
 
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
-    --mount=type=cache,target=/target,sharing=locked \
     cargo build --release --locked \
  && cp /target/release/kino-donor /kino-donor \
  && chmod 0755 /kino-donor \
  && mkdir -p /licenses \
  && if [ -f /src/LICENSE ]; then cp /src/LICENSE /licenses/MIT; fi \
- && cargo metadata --format-version 1 --locked > /cargo-metadata.json \
+ && host=$(rustc -vV | awk '/^host:/ { print $2 }') \
+ && cargo tree -e normal,no-proc-macro --target "$host" --locked --prefix none > /cargo-tree.txt \
+ && cargo metadata --format-version 1 --locked --filter-platform "$host" > /cargo-metadata.json \
  && printf 'name\tversion\tlicense\n' > /licenses/third-party.txt \
- && jq -r '.packages[] | select(.name != "kino-donor") | [.name, .version, (.license // "NOASSERTION")] | @tsv' /cargo-metadata.json | sort >> /licenses/third-party.txt
+ && jq -r --rawfile tree /cargo-tree.txt '[$tree | split("\n")[] | select(length > 0) | capture("^(?<name>[^ ]+) v(?<version>[^ ]+)")] as $wanted | .packages[] | select(.name != "kino-donor") | select(. as $package | any($wanted[]; .name == $package.name and .version == $package.version)) | [.name, .version, (.license // "NOASSERTION")] | @tsv' /cargo-metadata.json > /licenses/third-party.body \
+ && sort /licenses/third-party.body >> /licenses/third-party.txt \
+ && rm /licenses/third-party.body
 
 FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS rootfs
 
-RUN install -d -m 1777 /state /tmp && chmod 1777 /state /tmp
+RUN install -d -m 1777 /out/state /out/tmp
 
 FROM scratch
 
@@ -116,16 +109,7 @@ COPY --from=rust /kino-donor /kino-donor
 COPY --from=ffmpeg /usr/local/bin/ffmpeg /usr/local/bin/ffprobe /usr/local/bin/
 COPY --from=ffmpeg /usr/local/share/licenses/ffmpeg/ /licenses/ffmpeg/
 COPY --from=rust /licenses/ /licenses/
-COPY --from=rootfs /state /state
-COPY --from=rootfs /tmp /tmp
-
-# BusyBox and musl are bind-mounted only for this build step; neither is
-# copied into the final image. COPY cannot preserve these directory modes.
-SHELL ["/tmp/busybox", "sh", "-c"]
-RUN --mount=type=bind,from=rootfs,source=/bin/busybox,target=/tmp/busybox \
-    --mount=type=bind,from=rootfs,source=/lib,target=/lib \
-    /tmp/busybox mkdir -p /state /tmp && \
-    /tmp/busybox chmod 1777 /state /tmp
+COPY --from=rootfs /out/ /
 
 USER 65532:65532
 ENTRYPOINT ["/kino-donor"]

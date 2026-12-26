@@ -133,5 +133,5 @@ manifest = {
 PY
 
 if [ -d /state ]; then
-    chown -R 65532:65532 /state
+    chown -R 1000:1000 /state
 fi

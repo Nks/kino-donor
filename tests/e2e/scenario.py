@@ -47,6 +47,12 @@ class Checks:
         return 1 if self.failed else 0
 
 
+class HubHTTPError(RuntimeError):
+    def __init__(self, status: int) -> None:
+        self.status = status
+        super().__init__(f"hub returned HTTP {status}")
+
+
 class HubClient:
     def __init__(self, hub: str, ca_file: str) -> None:
         parsed = urllib.parse.urlsplit(hub)
@@ -82,12 +88,12 @@ class HubClient:
             connection.close()
 
     def command(self, command: dict, timeout: float = 90.0, capture: bool = False,
-                allow_partial: bool = False) -> dict:
-        connection, response = self.open("POST", "/e2e/command", command, timeout)
+                allow_partial: bool = False, path: str = "/e2e/command") -> dict:
+        connection, response = self.open("POST", path, command, timeout)
         try:
             if response.status != 200:
                 response.read(65536)
-                raise RuntimeError(f"hub returned HTTP {response.status}")
+                raise HubHTTPError(response.status)
             line = response.readline(MAX_REPLY_BYTES + 1)
             if not line or len(line) > MAX_REPLY_BYTES or not line.endswith(b"\n"):
                 raise RuntimeError("invalid reply line")
@@ -97,8 +103,19 @@ class HubClient:
                 raise RuntimeError("invalid reply JSON") from exc
             if not isinstance(reply, dict):
                 raise RuntimeError("reply is not an object")
-            result = {"reply": reply, "bytes": 0, "sha256": hashlib.sha256(b"").hexdigest(),
-                      "complete": True, "data": b""}
+            try:
+                heartbeat_count = int(response.getheader("X-E2E-Heartbeat-Count", "0"))
+            except (TypeError, ValueError):
+                heartbeat_count = 0
+            result = {
+                "reply": reply,
+                "bytes": 0,
+                "sha256": hashlib.sha256(b"").hexdigest(),
+                "complete": True,
+                "data": b"",
+                "scanning": response.getheader("X-E2E-Scanning") == "true",
+                "heartbeat_count": heartbeat_count,
+            }
             is_range_data = (
                 command.get("op") == "range" and reply.get("ok") is True
             )
@@ -197,6 +214,48 @@ def wait_idle(client: HubClient, count: int, timeout: float = 45.0) -> dict:
     return wait_for(client, lambda state: state.get("idle_tunnels", 0) >= count, timeout)
 
 
+def offline_problem(client: HubClient) -> str | None:
+    before = wait_for(
+        client,
+        lambda state: state.get("idle_tunnels") == 0
+        and state.get("active_tunnels") == 0,
+        45,
+    )
+    if (
+        not isinstance(before.get("heartbeat_count"), int)
+        or before["heartbeat_count"] <= 0
+    ):
+        return "no heartbeat was recorded before going offline"
+    if not isinstance(before.get("tunnel_count"), int):
+        return "hub did not report a tunnel count"
+
+    def unchanged(current: dict) -> str | None:
+        if current.get("heartbeat_count") != before.get("heartbeat_count"):
+            return "heartbeat continued while offline"
+        if current.get("tunnel_count") != before.get("tunnel_count"):
+            return "a new tunnel opened while offline"
+        if current.get("idle_tunnels") != 0 or current.get("active_tunnels") != 0:
+            return "a tunnel remained open while offline"
+        return None
+
+    for _ in range(12):
+        time.sleep(1)
+        problem = unchanged(client.json("GET", "/e2e/state", timeout=5))
+        if problem:
+            return problem
+
+    try:
+        client.command({"op": "ping"}, timeout=20)
+    except HubHTTPError as exc:
+        if exc.status != 503:
+            return f"unexpected offline command status: {exc.status}"
+    except Exception as exc:
+        return f"offline command failed unexpectedly: {safe_detail(exc)}"
+    else:
+        return "offline agent accepted a new command"
+    return unchanged(client.json("GET", "/e2e/state", timeout=5))
+
+
 def range_for(item: dict, start: int, end: int) -> dict:
     return {
         "op": "range",
@@ -284,9 +343,6 @@ def initial(args) -> int:
     full_command = range_for(film, 0, int(film["size"]) - 1)
     partial_command = range_for(film, int(partial["start"]), int(partial["end"]))
 
-    def unavailable():
-        return "catalog unavailable"
-
     if state is None:
         for name in (
             "tunnel keep-alive", "range full", "range partial", "range past end",
@@ -297,7 +353,7 @@ def initial(args) -> int:
         return checks.status()
 
     def ping_check():
-        result = client.command({"op": "ping"}, timeout=30)
+        result = client.command({"op": "ping"}, timeout=30, path="/e2e/keepalive")
         reply = result["reply"]
         if reply.get("ok") is True and reply.get("pong") is True:
             return None
@@ -416,13 +472,7 @@ def pause(args) -> int:
     client = HubClient(args.hub, args.ca)
 
     def check():
-        time.sleep(2)
-        before = client.json("GET", "/e2e/state", timeout=5)
-        time.sleep(12)
-        after = client.json("GET", "/e2e/state", timeout=5)
-        if after.get("heartbeat_count") != before.get("heartbeat_count"):
-            return "heartbeat continued while paused"
-        return None
+        return offline_problem(client)
 
     run_check(checks, "rust pause", check)
     return checks.status()
@@ -435,9 +485,17 @@ def early(args) -> int:
     film = item_for(manifest, "movies", "film.mkv")
     partial = manifest["partial"]
 
+    def scanning_heartbeat(state: dict) -> bool:
+        last = state.get("last_heartbeat")
+        return (
+            state.get("heartbeat_count", 0) > 0
+            and isinstance(last, dict)
+            and last.get("scanning") is True
+            and state.get("idle_tunnels", 0) >= 1
+        )
+
     def check():
-        state = wait_for(client, lambda value: value.get("idle_tunnels", 0) >= 1, 45)
-        scan_was_complete = bool(state.get("scan_completed"))
+        wait_for(client, scanning_heartbeat, 75)
         result = client.command(
             range_for(film, int(partial["start"]), int(partial["end"])), timeout=60
         )
@@ -446,12 +504,16 @@ def early(args) -> int:
         )
         if problem:
             return problem
-        if scan_was_complete:
-            return "first scan completed before the persisted catalog served a range"
+        if result.get("heartbeat_count", 0) <= 0 or result.get("scanning") is not True:
+            return "range was not answered while the last heartbeat said scanning: true"
         return None
 
     run_check(checks, "rust restart serves before first scan", check)
     return checks.status()
+
+
+def readonly(args) -> int:
+    return restart_check(args, "rust read-only range")
 
 
 def quota(args) -> int:
@@ -462,6 +524,18 @@ def quota(args) -> int:
 
     def check():
         wait_idle(client, 1, timeout=60)
+        if not args.prior_day_bytes_file:
+            return "prior daily usage was not supplied"
+        raw_prior = Path(args.prior_day_bytes_file).read_text(encoding="ascii").strip()
+        if not re.fullmatch(r"[0-9]+", raw_prior):
+            return "prior daily usage is not an unsigned integer"
+        prior = int(raw_prior)
+        limit = args.quota_limit
+        if limit <= 0:
+            return "daily quota limit must be positive"
+        remaining = limit - prior
+        if remaining <= 0:
+            return "daily quota was already exhausted before the transfer"
         result = client.command(
             range_for(large, 0, int(large["size"]) - 1),
             timeout=150,
@@ -472,10 +546,113 @@ def quota(args) -> int:
             return f"large range refused: {reply}"
         if result.get("complete") or result.get("bytes", 0) >= int(large["size"]):
             return "200 MB transfer was not cut by the daily limit"
-        return None
+        tolerance = 2 * 1024 * 1024
+        transferred = result.get("bytes", 0)
+        if transferred < max(0, remaining - tolerance) or transferred > remaining + tolerance:
+            return (
+                f"quota cut at {transferred} bytes; expected near "
+                f"{remaining} bytes after earlier traffic"
+            )
+        return offline_problem(client)
 
     run_check(checks, "rust daily quota cuts transfer", check)
     return checks.status()
+
+
+def stats(args) -> int:
+    checks = Checks()
+    try:
+        payload = json.loads(args.stats_json)
+        if not isinstance(payload, dict):
+            raise ValueError("stats JSON is not an object")
+        usage = payload.get("usage")
+        if not isinstance(usage, dict):
+            usage = payload
+        day_bytes = usage.get("day_bytes", payload.get("day_bytes"))
+        if (
+            isinstance(day_bytes, bool)
+            or not isinstance(day_bytes, int)
+            or day_bytes < 0
+        ):
+            raise ValueError("stats day_bytes is not an unsigned integer")
+        state = payload.get("state", usage.get("state"))
+        reason = payload.get(
+            "reason",
+            payload.get(
+                "pause_reason",
+                usage.get("reason", usage.get("pause_reason")),
+            ),
+        )
+        if args.expect == "running":
+            valid = state in ("serving", "running") and reason in (
+                None, "", "none", "serving", "running"
+            )
+            if payload.get("paused") is True:
+                valid = False
+        elif args.expect == "owner":
+            valid = state == "owner" or (
+                state in ("paused", "offline") and reason == "owner"
+            )
+            if payload.get("paused") is False:
+                valid = False
+        elif args.expect == "daily_quota":
+            valid = state == "daily_quota" or (
+                state in ("paused", "offline") and reason == "daily_quota"
+            )
+            if payload.get("paused") is False:
+                valid = False
+        else:
+            raise ValueError(f"unknown expected stats state: {args.expect}")
+        if not valid:
+            raise ValueError(
+                f"expected {args.expect}, got state={state!r} reason={reason!r}"
+            )
+        if args.output:
+            Path(args.output).write_text(f"{day_bytes}\n", encoding="ascii")
+    except Exception as exc:
+        checks.fail(args.name, exc)
+    else:
+        checks.ok(args.name)
+    return checks.status()
+
+
+def token(args) -> int:
+    client = HubClient(args.hub, args.ca)
+    try:
+        audit = client.json("GET", "/e2e/audit")
+        if audit.get("token_outside_donor_header") is not False:
+            raise RuntimeError("hub flagged a token outside X-Donor-Token")
+        if audit.get("token_occurrences") != 0:
+            raise RuntimeError("redacted request log still contains the token")
+        records = client.json("GET", "/e2e/records")
+        entries = records.get("records")
+        if not isinstance(entries, list):
+            raise RuntimeError("hub returned an invalid request record list")
+        if any(
+            isinstance(entry, dict) and entry.get("token_outside_donor_header")
+            for entry in entries
+        ):
+            raise RuntimeError("a request record is flagged for token leakage")
+    except Exception as exc:
+        print(f"FAIL token request records: {safe_detail(exc)}", flush=True)
+        return 1
+    return 0
+
+
+def transfer(args) -> int:
+    manifest = load_manifest(args.manifest)
+    client = HubClient(args.hub, args.ca)
+    large = item_for(manifest, "movies", "large.mkv")
+    wait_idle(client, 1, timeout=45)
+    fixtures = Path(args.fixtures)
+    (fixtures / "sigterm-transfer-started").write_text("started\n", encoding="ascii")
+    try:
+        client.command(
+            range_for(large, 0, int(large["size"]) - 1), timeout=180
+        )
+    except Exception:
+        pass
+    return 0
 
 
 def ready(args) -> int:
@@ -483,7 +660,18 @@ def ready(args) -> int:
     client = HubClient(args.hub, args.ca)
     try:
         wait_catalog(client, manifest)
-        wait_idle(client, 1)
+        if args.live:
+            marker = Path(args.fixtures) / "sigterm-transfer-started"
+            if not marker.is_file():
+                raise RuntimeError("live transfer did not start")
+            wait_for(
+                client,
+                lambda state: state.get("active_tunnels", 0) >= 1
+                and state.get("idle_tunnels", 0) >= 1,
+                45,
+            )
+        else:
+            wait_idle(client, 1)
     except Exception as exc:
         print(f"FAIL ready: {safe_detail(exc)}", flush=True)
         return 1
@@ -532,7 +720,7 @@ def soak(args) -> int:
                     stats["errors"] += 1
             time.sleep(0.02)
 
-    workers = [threading.Thread(target=worker, daemon=True) for _ in range(args.streams)]
+    workers = [threading.Thread(target=worker, daemon=False) for _ in range(args.streams)]
     for thread in workers:
         thread.start()
     try:
@@ -542,26 +730,41 @@ def soak(args) -> int:
     finally:
         stop.set()
         for thread in workers:
-            thread.join(timeout=5)
+            thread.join()
         write_progress(progress_path)
         write_progress(done_path)
     with lock:
         errors = stats["errors"]
-    if errors:
-        print(f"soak load errors: {errors}", flush=True)
+        requests = stats["requests"]
+        transferred = stats["bytes"]
+    if errors or requests <= 0 or transferred <= 0:
+        print(
+            f"soak load incomplete: requests={requests} bytes={transferred} errors={errors}",
+            flush=True,
+        )
         return 1
     return 0
 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=("initial", "restart", "pause", "resume", "early", "quota", "ready", "soak"))
+    parser.add_argument("command", choices=(
+        "initial", "restart", "pause", "resume", "early", "readonly", "quota",
+        "ready", "soak", "stats", "token", "transfer",
+    ))
     parser.add_argument("--hub", default="https://hub:8443")
     parser.add_argument("--ca", default="/certs/ca.crt")
     parser.add_argument("--manifest", default="/fixtures/manifest.json")
     parser.add_argument("--fixtures", default="/fixtures")
     parser.add_argument("--duration", type=float, default=300.0)
     parser.add_argument("--streams", type=int, default=8)
+    parser.add_argument("--live", action="store_true")
+    parser.add_argument("--stats-json", default="")
+    parser.add_argument("--expect", choices=("running", "owner", "daily_quota"), default="running")
+    parser.add_argument("--name", default="rust stats")
+    parser.add_argument("--output", default="")
+    parser.add_argument("--quota-limit", type=int, default=100000000)
+    parser.add_argument("--prior-day-bytes-file", default="")
     args = parser.parse_args()
     try:
         if args.command == "initial":
@@ -574,10 +777,18 @@ def main() -> int:
             return resume(args)
         if args.command == "early":
             return early(args)
+        if args.command == "readonly":
+            return readonly(args)
         if args.command == "quota":
             return quota(args)
         if args.command == "ready":
             return ready(args)
+        if args.command == "stats":
+            return stats(args)
+        if args.command == "token":
+            return token(args)
+        if args.command == "transfer":
+            return transfer(args)
         return soak(args)
     except Exception as exc:
         print(f"FAIL {args.command}: {safe_detail(exc)}", flush=True)

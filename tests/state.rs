@@ -9,9 +9,14 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread;
 
 use kino_donor::catalog::state::{
-    CATALOG_FILE, CatalogWriter, JOURNAL_FILE, Journal, PUBLISH_FILE, Record, StateDir,
+    CATALOG_FILE, CatalogWriter, JOURNAL_FILE, Journal, PUBLISH_FILE, PUBLISH_META_FILE, Record,
+    StateDir,
 };
 use kino_donor::types::{Kind, ProbeMeta, ProbeOutcome, ProviderIds};
 use serde_json::Value;
@@ -48,6 +53,45 @@ fn record(index: usize) -> Record {
             tvdb: None,
         },
     }
+}
+
+fn short_record(path: &str) -> Record {
+    Record {
+        kind: Kind::Movies,
+        path: path.to_owned(),
+        size: 42,
+        mtime_ns: 7,
+        probe: ProbeOutcome::Failed { at_unix: 99 },
+        ids: ProviderIds::default(),
+    }
+}
+
+fn long_record(path: &str) -> Record {
+    Record {
+        kind: Kind::Movies,
+        path: path.to_owned(),
+        size: 42,
+        mtime_ns: 7,
+        probe: ProbeOutcome::Ok(ProbeMeta {
+            br: 12.0,
+            res: "1080p".to_owned(),
+            w: 1920,
+            h: 1080,
+            dur: 12.0,
+            tags: "x".repeat(400),
+        }),
+        ids: ProviderIds::default(),
+    }
+}
+
+fn temp_files_present(path: &Path) -> bool {
+    fs::read_dir(path)
+        .unwrap()
+        .filter_map(Result::ok)
+        .any(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            name.starts_with('.') && name.ends_with(".tmp")
+        })
 }
 
 fn open_state() -> (tempfile::TempDir, StateDir) {
@@ -197,9 +241,18 @@ fn journal_and_dirs_survive_restart_and_clear() {
     let entries = vec![("one".to_owned(), 10_i64), ("two".to_owned(), 20_i64)];
     state.save_dirs(&entries).unwrap();
     assert_eq!(state.load_dirs().get("one"), Some(&10));
+    state.save_dirs(entries.clone()).unwrap();
+    assert_eq!(state.load_dirs().get("one"), Some(&10));
     let map = HashMap::from([("three".to_owned(), 30_i64)]);
     state.save_dirs(&map).unwrap();
     assert_eq!(state.load_dirs(), map);
+    state.save_dirs(map.clone()).unwrap();
+    assert_eq!(state.load_dirs(), map);
+    let borrowed = vec![("four", 40_i64)];
+    state.save_dirs(&borrowed).unwrap();
+    assert_eq!(state.load_dirs().get("four"), Some(&40));
+    state.save_dirs(borrowed).unwrap();
+    assert_eq!(state.load_dirs().get("four"), Some(&40));
 }
 
 #[test]
@@ -244,4 +297,359 @@ fn rename_replaces_symlinks_and_files_are_private() {
     let metadata = fs::symlink_metadata(state.path.join(CATALOG_FILE)).unwrap();
     assert!(metadata.file_type().is_file());
     assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+}
+
+#[test]
+fn publish_without_catalog_is_none() {
+    let (_temp, state) = open_state();
+    assert_eq!(state.publish(), None);
+    assert!(state.load_index().is_none());
+
+    let mut writer = CatalogWriter::new(&state).unwrap();
+    writer.push(&record(0)).unwrap();
+    writer.finish().unwrap();
+    assert!(state.publish().is_some());
+
+    fs::remove_file(state.path.join(CATALOG_FILE)).unwrap();
+    let restarted = StateDir::open(&state.path).unwrap();
+    assert!(restarted.load_index().is_none());
+    assert_eq!(restarted.publish(), None);
+}
+
+#[test]
+fn publish_returns_held_publish_without_rereading_file() {
+    let (_temp, state) = open_state();
+    let mut writer = CatalogWriter::new(&state).unwrap();
+    writer.push(&record(0)).unwrap();
+    writer.finish().unwrap();
+
+    let restarted = StateDir::open(&state.path).unwrap();
+    assert_eq!(restarted.load_index().unwrap().len(), 1);
+    let held = restarted.publish().unwrap();
+    fs::remove_file(state.path.join(PUBLISH_FILE)).unwrap();
+    assert_eq!(restarted.publish(), Some(held));
+}
+
+#[test]
+fn failed_publish_rename_clears_shared_publish() {
+    let (_temp, state) = open_state();
+    let mut writer = CatalogWriter::new(&state).unwrap();
+    writer.push(&record(0)).unwrap();
+    writer.finish().unwrap();
+    assert!(state.publish().is_some());
+
+    fs::remove_file(state.path.join(PUBLISH_FILE)).unwrap();
+    fs::create_dir(state.path.join(PUBLISH_FILE)).unwrap();
+    let mut writer = CatalogWriter::new(&state).unwrap();
+    writer.push(&record(1)).unwrap();
+    assert!(writer.finish().is_err());
+    assert_eq!(state.publish(), None);
+}
+
+#[test]
+fn failed_meta_write_never_returns_old_publish() {
+    let (_temp, state) = open_state();
+    let mut writer = CatalogWriter::new(&state).unwrap();
+    writer.push(&record(0)).unwrap();
+    writer.finish().unwrap();
+    assert!(state.publish().is_some());
+
+    fs::remove_file(state.path.join(PUBLISH_META_FILE)).unwrap();
+    fs::create_dir(state.path.join(PUBLISH_META_FILE)).unwrap();
+    let mut writer = CatalogWriter::new(&state).unwrap();
+    writer.push(&record(1)).unwrap();
+    writer.push(&record(2)).unwrap();
+    assert!(writer.finish().is_err());
+
+    match state.publish() {
+        None => {}
+        Some(publish) => {
+            let bytes = fs::read(publish.path).unwrap();
+            assert_eq!(publish.len, bytes.len() as u64);
+            let value: Value = serde_json::from_slice(&bytes).unwrap();
+            let items = value.as_array().unwrap();
+            assert_eq!(publish.items, items.len());
+            assert!(
+                items
+                    .iter()
+                    .any(|item| item["rel_path"] == "folder/file-2.mkv")
+            );
+        }
+    }
+}
+
+#[test]
+fn publish_loop_never_goes_backwards_during_finishes() {
+    let (_temp, state) = open_state();
+    let reader_state = state.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let violations = Arc::new(AtomicUsize::new(0));
+    let observations = Arc::new(AtomicUsize::new(0));
+    let reader_stop = Arc::clone(&stop);
+    let reader_violations = Arc::clone(&violations);
+    let reader_observations = Arc::clone(&observations);
+    let handle = thread::spawn(move || {
+        let mut last: Option<usize> = None;
+        while !reader_stop.load(Ordering::Acquire) {
+            reader_observations.fetch_add(1, Ordering::Relaxed);
+            match reader_state.publish() {
+                Some(publish) => {
+                    if let Some(previous) = last {
+                        if publish.items < previous {
+                            reader_violations.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    last = Some(publish.items);
+                }
+                None => {
+                    if last.is_some() {
+                        reader_violations.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+    });
+    for generation in 1..=200_usize {
+        let mut writer = CatalogWriter::new(&state).unwrap();
+        for index in 0..generation {
+            writer.push(&record(index)).unwrap();
+        }
+        let (_, publish) = writer.finish().unwrap();
+        assert_eq!(publish.items, generation);
+    }
+    stop.store(true, Ordering::Release);
+    handle.join().unwrap();
+    assert_eq!(violations.load(Ordering::Acquire), 0);
+    assert!(observations.load(Ordering::Acquire) > 0);
+    assert_eq!(state.publish().unwrap().items, 200);
+}
+
+#[test]
+fn old_offset_after_swap_does_not_return_other_record() {
+    let (_temp, state) = open_state();
+    let mut writer = CatalogWriter::new(&state).unwrap();
+    writer.push(&short_record("a.mkv")).unwrap();
+    let second_offset = writer.push(&short_record("b.mkv")).unwrap();
+    writer.finish().unwrap();
+
+    let mut writer = CatalogWriter::new(&state).unwrap();
+    writer.push(&short_record("c.mkv")).unwrap();
+    writer.push(&short_record("d.mkv")).unwrap();
+    let (index, _) = writer.finish().unwrap();
+
+    assert_eq!(
+        state.read_record(second_offset).unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
+    let current_offset = index.get(Kind::Movies, "c.mkv").unwrap().offset;
+    assert_eq!(
+        state.read_record(current_offset).unwrap(),
+        short_record("c.mkv")
+    );
+}
+
+#[test]
+fn unfinished_writer_offsets_are_refused() {
+    let (_temp, state) = open_state();
+    let first = short_record("a.mkv");
+    let second = short_record("b.mkv");
+    assert_eq!(
+        serde_json::to_vec(&first).unwrap().len(),
+        serde_json::to_vec(&second).unwrap().len()
+    );
+    let mut writer_a = CatalogWriter::new(&state).unwrap();
+    let mut writer_b = CatalogWriter::new(&state).unwrap();
+    writer_a.push(&first).unwrap();
+    writer_a.finish().unwrap();
+    let second_offset = writer_b.push(&second).unwrap();
+    assert_eq!(
+        state.read_record(second_offset).unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
+}
+
+#[test]
+fn failed_finish_keeps_previous_generation_readable() {
+    let (_temp, state) = open_state();
+    let previous = short_record("old.mkv");
+    let failed = short_record("new.mkv");
+    assert_eq!(
+        serde_json::to_vec(&previous).unwrap().len(),
+        serde_json::to_vec(&failed).unwrap().len()
+    );
+    let mut previous_writer = CatalogWriter::new(&state).unwrap();
+    let previous_offset = previous_writer.push(&previous).unwrap();
+    previous_writer.finish().unwrap();
+    let mut failed_writer = CatalogWriter::new(&state).unwrap();
+    let failed_offset = failed_writer.push(&failed).unwrap();
+    fs::remove_file(state.path.join(CATALOG_FILE)).unwrap();
+    fs::create_dir(state.path.join(CATALOG_FILE)).unwrap();
+    assert!(failed_writer.finish().is_err());
+    assert_eq!(
+        state.read_record(failed_offset).unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
+    assert_eq!(state.read_record(previous_offset).unwrap(), previous);
+}
+
+#[test]
+fn crash_between_publish_and_meta_rebuilds_on_load_index() {
+    let (_temp, state) = open_state();
+    let mut writer = CatalogWriter::new(&state).unwrap();
+    writer.push(&record(0)).unwrap();
+    writer.finish().unwrap();
+    let old_meta = fs::read(state.path.join(PUBLISH_META_FILE)).unwrap();
+
+    let mut writer = CatalogWriter::new(&state).unwrap();
+    writer.push(&record(1)).unwrap();
+    writer.finish().unwrap();
+    fs::write(state.path.join(PUBLISH_META_FILE), old_meta).unwrap();
+
+    let restarted = StateDir::open(&state.path).unwrap();
+    assert_eq!(restarted.load_index().unwrap().len(), 1);
+    let publish = restarted.publish().unwrap();
+    assert_eq!(publish.items, 1);
+    assert_eq!(
+        publish.len,
+        fs::metadata(state.path.join(PUBLISH_FILE)).unwrap().len()
+    );
+    let bytes = fs::read(state.path.join(PUBLISH_FILE)).unwrap();
+    let value: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        value.as_array().unwrap()[0]["rel_path"],
+        "folder/file-1.mkv"
+    );
+}
+
+#[test]
+fn missing_meta_rebuilds_publish_on_load_index() {
+    let (_temp, state) = open_state();
+    let mut writer = CatalogWriter::new(&state).unwrap();
+    writer.push(&record(0)).unwrap();
+    writer.finish().unwrap();
+    fs::remove_file(state.path.join(PUBLISH_META_FILE)).unwrap();
+
+    let restarted = StateDir::open(&state.path).unwrap();
+    assert_eq!(restarted.load_index().unwrap().len(), 1);
+    assert_eq!(restarted.publish().unwrap().items, 1);
+    assert!(state.path.join(PUBLISH_META_FILE).exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn load_index_returns_index_when_rebuild_fails() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_temp, state) = open_state();
+    let mut catalog = serde_json::to_vec(&record(0)).unwrap();
+    catalog.push(b'\n');
+    fs::write(state.path.join(CATALOG_FILE), catalog).unwrap();
+    fs::set_permissions(&state.path, fs::Permissions::from_mode(0o500)).unwrap();
+    let result = state.load_index();
+    fs::set_permissions(&state.path, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(result.unwrap().len(), 1);
+    assert_eq!(state.publish(), None);
+}
+
+#[test]
+fn ten_mb_line_without_newline_is_skipped() {
+    let (_temp, state) = open_state();
+    let mut bytes = Vec::new();
+    bytes.extend(std::iter::repeat_n(b'x', 10 * 1024 * 1024));
+    bytes.push(b'\n');
+    bytes.extend_from_slice(&serde_json::to_vec(&record(0)).unwrap());
+    bytes.push(b'\n');
+    bytes.extend(std::iter::repeat_n(b'y', 10 * 1024 * 1024));
+    fs::write(state.path.join(CATALOG_FILE), bytes).unwrap();
+
+    let index = state.load_index().unwrap();
+    assert_eq!(index.len(), 1);
+    let offset = index.get(Kind::Movies, "folder/file-0.mkv").unwrap().offset;
+    assert_eq!(state.read_record(offset).unwrap(), record(0));
+    assert_eq!(state.publish().unwrap().items, 1);
+}
+
+#[test]
+fn oversized_valid_record_is_neither_indexed_nor_published() {
+    let (_temp, state) = open_state();
+    let oversized = long_record(&format!("{}.mkv", "x".repeat(64 * 1024)));
+    let mut bytes = serde_json::to_vec(&oversized).unwrap();
+    bytes.push(b'\n');
+    bytes.extend_from_slice(&serde_json::to_vec(&record(0)).unwrap());
+    bytes.push(b'\n');
+    fs::write(state.path.join(CATALOG_FILE), bytes).unwrap();
+
+    let index = state.load_index().unwrap();
+    assert!(index.get(Kind::Movies, oversized.path.as_str()).is_none());
+    assert_eq!(index.len(), 1);
+    let publish = state.publish().unwrap();
+    let published = fs::read(publish.path).unwrap();
+    let value: Value = serde_json::from_slice(&published).unwrap();
+    let items = value.as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert!(
+        items
+            .iter()
+            .all(|item| item["rel_path"].as_str() != Some(oversized.path.as_str()))
+    );
+}
+
+#[test]
+fn dropped_writer_temp_files_removed_and_open_cleans_leftovers() {
+    let (_temp, state) = open_state();
+    let mut writer = CatalogWriter::new(&state).unwrap();
+    writer.push(&record(0)).unwrap();
+    drop(writer);
+    assert!(!temp_files_present(&state.path));
+
+    fs::write(state.path.join(".catalog.v1.jsonl.999.7.tmp"), b"x").unwrap();
+    fs::write(state.path.join(".publish.v1.json.999.8.tmp"), b"x").unwrap();
+    let restarted = StateDir::open(&state.path).unwrap();
+    assert!(!temp_files_present(&restarted.path));
+}
+
+#[test]
+fn torn_journal_line_is_closed_before_next_append() {
+    let (_temp, state) = open_state();
+    fs::write(
+        state.path.join(JOURNAL_FILE),
+        serde_json::to_vec(&record(0)).unwrap(),
+    )
+    .unwrap();
+    let journal = Journal::new(&state, 10).unwrap();
+    journal.append(&record(1)).unwrap();
+    assert_eq!(journal.load().len(), 2);
+}
+
+#[test]
+fn load_index_does_not_rewrite_matching_publish() {
+    let (_temp, state) = open_state();
+    let mut writer = CatalogWriter::new(&state).unwrap();
+    writer.push(&record(0)).unwrap();
+    writer.finish().unwrap();
+    let publish_modified = fs::metadata(state.path.join(PUBLISH_FILE))
+        .unwrap()
+        .modified()
+        .unwrap();
+    let meta_modified = fs::metadata(state.path.join(PUBLISH_META_FILE))
+        .unwrap()
+        .modified()
+        .unwrap();
+
+    let restarted = StateDir::open(&state.path).unwrap();
+    assert_eq!(restarted.load_index().unwrap().len(), 1);
+    assert_eq!(
+        fs::metadata(state.path.join(PUBLISH_FILE))
+            .unwrap()
+            .modified()
+            .unwrap(),
+        publish_modified
+    );
+    assert_eq!(
+        fs::metadata(state.path.join(PUBLISH_META_FILE))
+            .unwrap()
+            .modified()
+            .unwrap(),
+        meta_modified
+    );
 }
