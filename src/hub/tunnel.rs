@@ -4,6 +4,9 @@ use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::io::Errno;
+use rustix::net::{SendFlags, send};
 use rustls::client::ClientConnection;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName};
@@ -15,6 +18,7 @@ use crate::config::{Config, HubUrl};
 
 const CONNECT_DEADLINE: Duration = Duration::from_secs(15);
 const TRANSFER_WRITE_TIMEOUT: Duration = Duration::from_secs(260);
+const PROGRESS_CHECK: Duration = Duration::from_millis(250);
 const MAX_HEAD_BYTES: usize = 16 * 1024;
 const MAX_HEADERS: usize = 64;
 const MAX_COMMAND_BYTES: usize = 8 * 1024;
@@ -113,10 +117,14 @@ enum StreamRule {
 struct DeadlineStream {
     socket: TcpStream,
     rule: StreamRule,
+    stuck: bool,
 }
 
 impl DeadlineStream {
     fn before_io(&self) -> io::Result<()> {
+        if self.stuck {
+            return Err(deadline_error());
+        }
         match self.rule {
             StreamRule::Until(deadline) => {
                 let left = remaining(deadline).ok_or_else(deadline_error)?;
@@ -128,10 +136,36 @@ impl DeadlineStream {
                     return Err(deadline_error());
                 }
                 self.socket.set_read_timeout(Some(idle))?;
-                self.socket.set_write_timeout(Some(idle))?;
             }
         }
         Ok(())
+    }
+
+    fn write_until_stuck(&mut self, buffer: &[u8], idle: Duration) -> io::Result<usize> {
+        let started = Instant::now();
+        loop {
+            match send(
+                &self.socket,
+                buffer,
+                SendFlags::DONTWAIT | SendFlags::NOSIGNAL,
+            ) {
+                Err(Errno::AGAIN) => {}
+                result => return Ok(result?),
+            }
+            let left = idle.saturating_sub(started.elapsed());
+            if left.is_zero() {
+                self.stuck = true;
+                return Err(deadline_error());
+            }
+            let wait = Timespec::try_from(left.min(PROGRESS_CHECK)).map_err(io::Error::other)?;
+            match poll(
+                &mut [PollFd::new(&self.socket, PollFlags::OUT)],
+                Some(&wait),
+            ) {
+                Ok(_) | Err(Errno::INTR) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
     }
 }
 
@@ -151,7 +185,10 @@ impl Read for DeadlineStream {
 impl Write for DeadlineStream {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
         self.before_io()?;
-        self.socket.write(buffer)
+        match self.rule {
+            StreamRule::Until(_) => self.socket.write(buffer),
+            StreamRule::Transfer(idle) => self.write_until_stuck(buffer, idle),
+        }
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -497,6 +534,7 @@ fn try_connect(
     let socket = DeadlineStream {
         socket: stream,
         rule: StreamRule::Until(deadline),
+        stuck: false,
     };
     let mut io = if hub.https {
         let server_name = ServerName::try_from(hub.host.clone())

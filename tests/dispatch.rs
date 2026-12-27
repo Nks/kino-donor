@@ -12,7 +12,7 @@ mod common;
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
-use std::io::{self, ErrorKind, Read, Write};
+use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::Command;
@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use kino_donor::app::App;
 use kino_donor::catalog::index::{Entry, Index};
-use kino_donor::config::Config;
+use kino_donor::config::{Config, HubUrl};
 use kino_donor::hub::tunnel::{TlsSetup, Tunnel, connect_with_timeouts};
 use kino_donor::serve::handle_line;
 use kino_donor::types::{Kind, Verdict};
@@ -799,7 +799,20 @@ fn dispatch_access_log_quotes_paths_with_spaces() {
 
 const LONG_FILM_BYTES: u64 = 64 * 1024 * 1024;
 
-type HubStream = rustls::StreamOwned<rustls::ServerConnection, TcpStream>;
+type TlsHub = rustls::StreamOwned<rustls::ServerConnection, TcpStream>;
+
+trait HubStream: Read + Write {
+    fn send_key_update(&mut self) {}
+}
+
+impl HubStream for TcpStream {}
+
+impl HubStream for TlsHub {
+    fn send_key_update(&mut self) {
+        self.conn.refresh_traffic_keys().unwrap();
+        self.flush().unwrap();
+    }
+}
 
 struct FailingWriter<F>(F);
 
@@ -842,20 +855,30 @@ fn long_film_app(temp: &TempDir) -> App {
 }
 
 fn open_tunnel(
+    https: bool,
     write_timeout: Duration,
-    hub: impl FnOnce(HubStream) + Send + 'static,
+    hub: impl FnOnce(Box<dyn HubStream>) + Send + 'static,
 ) -> (Tunnel, JoinHandle<()>) {
     let cert = common::make_cert();
     let server = common::server_config(&cert);
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let config = common::make_config(&cert, listener.local_addr().unwrap().port());
+    socket2::SockRef::from(&listener)
+        .set_recv_buffer_size(64 * 1024)
+        .unwrap();
+    let mut config = common::make_config(&cert, listener.local_addr().unwrap().port());
+    config.hub = HubUrl {
+        https,
+        ..HubUrl::clone(&config.hub)
+    }
+    .into();
     let hub = std::thread::spawn(move || {
         let (socket, _) = listener.accept().unwrap();
-        socket2::SockRef::from(&socket)
-            .set_recv_buffer_size(4096)
-            .unwrap();
-        let connection = rustls::ServerConnection::new(server).unwrap();
-        let mut stream = HubStream::new(connection, socket);
+        let mut stream: Box<dyn HubStream> = if https {
+            let connection = rustls::ServerConnection::new(server).unwrap();
+            Box::new(TlsHub::new(connection, socket))
+        } else {
+            Box::new(socket)
+        };
         let mut head = Vec::new();
         while !head.ends_with(b"\r\n\r\n") {
             let mut byte = [0];
@@ -883,7 +906,7 @@ fn dispatch_access_log_says_that_the_hub_closed_a_running_range() {
     let _guard = capture_access();
     let temp = tempfile::tempdir().unwrap();
     let app = long_film_app(&temp);
-    let (mut tunnel, hub) = open_tunnel(Duration::from_secs(30), |mut stream| {
+    let (mut tunnel, hub) = open_tunnel(true, Duration::from_secs(30), |mut stream| {
         stream.read_exact(&mut vec![0; 300_000]).unwrap();
     });
     let command = range_command("movie.mkv", 0, LONG_FILM_BYTES - 1);
@@ -892,14 +915,50 @@ fn dispatch_access_log_says_that_the_hub_closed_a_running_range() {
     assert_eq!(result, "closed_by_hub", "{kind:?}");
 }
 
+fn assert_a_hanging_hub_ends_the_range_at_the_write_timeout(https: bool) {
+    let _guard = capture_access();
+    let timeout = Duration::from_secs(2);
+    let temp = tempfile::tempdir().unwrap();
+    let app = long_film_app(&temp);
+    let (release, wait) = mpsc::channel::<()>();
+    let (mut tunnel, hub) = open_tunnel(https, timeout, move |_stream| {
+        let _ = wait.recv();
+    });
+    let command = range_command("movie.mkv", 0, LONG_FILM_BYTES - 1);
+    let started = Instant::now();
+    let (kind, result) = failed_access(&app, &mut tunnel, &command);
+    assert_eq!(app.transfers.in_use(), 0);
+    tunnel.flush().unwrap_err();
+    tunnel.read_command(Duration::from_secs(30)).unwrap_err();
+    drop(tunnel);
+    let took = started.elapsed();
+    drop(release);
+    hub.join().unwrap();
+    assert_eq!(result, "send_error", "{kind:?}");
+    assert!(took >= timeout && took < timeout * 2, "{took:?}");
+}
+
 #[test]
-fn dispatch_access_log_does_not_take_a_hanging_hub_for_a_closed_one() {
+fn dispatch_a_range_to_a_hanging_hub_ends_at_the_write_timeout() {
+    assert_a_hanging_hub_ends_the_range_at_the_write_timeout(true);
+}
+
+#[test]
+fn dispatch_a_range_to_a_hanging_plain_hub_ends_at_the_write_timeout() {
+    assert_a_hanging_hub_ends_the_range_at_the_write_timeout(false);
+}
+
+#[test]
+fn dispatch_access_log_does_not_take_a_hanging_hub_that_still_sends_for_a_closed_one() {
     let _guard = capture_access();
     let temp = tempfile::tempdir().unwrap();
     let app = long_film_app(&temp);
     let (release, wait) = mpsc::channel::<()>();
-    let (mut tunnel, hub) = open_tunnel(Duration::from_millis(200), move |_stream| {
-        let _ = wait.recv();
+    let (mut tunnel, hub) = open_tunnel(true, Duration::from_secs(1), move |mut stream| {
+        while wait.recv_timeout(Duration::from_millis(200)) == Err(mpsc::RecvTimeoutError::Timeout)
+        {
+            stream.send_key_update();
+        }
     });
     let command = range_command("movie.mkv", 0, LONG_FILM_BYTES - 1);
     let (kind, result) = failed_access(&app, &mut tunnel, &command);
@@ -908,13 +967,48 @@ fn dispatch_access_log_does_not_take_a_hanging_hub_for_a_closed_one() {
     assert_eq!(result, "send_error", "{kind:?}");
 }
 
+fn assert_a_slow_hub_gets_the_whole_range(https: bool) {
+    let _guard = capture_access();
+    let temp = tempfile::tempdir().unwrap();
+    let app = long_film_app(&temp);
+    let (mut tunnel, hub) = open_tunnel(https, Duration::from_secs(4), |stream| {
+        let mut stream = BufReader::new(stream);
+        stream.read_until(b'\n', &mut Vec::new()).unwrap();
+        let mut read = |bytes| {
+            let count = io::copy(&mut stream.by_ref().take(bytes), &mut io::sink()).unwrap();
+            assert_eq!(count, bytes);
+        };
+        let little = 128 * 1024;
+        for _ in 0..6 {
+            std::thread::sleep(Duration::from_secs(1));
+            read(little);
+        }
+        read(LONG_FILM_BYTES - 6 * little);
+    });
+    let command = range_command("movie.mkv", 0, LONG_FILM_BYTES - 1);
+    let result = handle_line(&app, &mut tunnel, &command, &|_| {});
+    drop(tunnel);
+    hub.join().unwrap();
+    result.unwrap();
+}
+
+#[test]
+fn dispatch_a_slow_hub_gets_the_whole_range() {
+    assert_a_slow_hub_gets_the_whole_range(true);
+}
+
+#[test]
+fn dispatch_a_slow_plain_hub_gets_the_whole_range() {
+    assert_a_slow_hub_gets_the_whole_range(false);
+}
+
 #[test]
 fn dispatch_access_log_keeps_stopped_when_the_agent_closes_the_tunnel() {
     let _guard = capture_access();
     let temp = tempfile::tempdir().unwrap();
     let app = long_film_app(&temp);
     let (release, wait) = mpsc::channel::<()>();
-    let (mut tunnel, hub) = open_tunnel(Duration::from_secs(30), move |_stream| {
+    let (mut tunnel, hub) = open_tunnel(true, Duration::from_secs(30), move |_stream| {
         let _ = wait.recv();
     });
     let closer = tunnel.closer();
@@ -927,8 +1021,11 @@ fn dispatch_access_log_keeps_stopped_when_the_agent_closes_the_tunnel() {
             std::thread::sleep(Duration::from_millis(300));
         }
         app.stop.request();
+        let closed = Instant::now();
         closer.close();
-        transfer.join().unwrap()
+        let ended = transfer.join().unwrap();
+        assert!(closed.elapsed() < Duration::from_secs(5));
+        ended
     });
     drop(release);
     hub.join().unwrap();
