@@ -914,6 +914,73 @@ fn a_subtitle_name_with_a_backslash_is_refused_also_as_a_link() {
 }
 
 #[test]
+fn the_owner_check_covers_every_name_and_every_target_of_a_link() {
+    let library = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let link = |target: &str, name: &str| {
+        std::os::unix::fs::symlink(target, library.path().join(name)).unwrap();
+    };
+    for path in [
+        "Film/film.mkv",
+        "Film/other.mkv",
+        "Film/notes.txt",
+        "Film/film.en.srt",
+        "Film/Subs/film.fr.srt",
+        "pool/linked.srt",
+        "pool/a\\b.srt",
+        "store/film.it.srt",
+    ] {
+        let path = library.path().join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"text").unwrap();
+    }
+    link("../pool/linked.srt", "Film/film.ru.srt");
+    link("../pool/a\\b.srt", "Film/film.sl.srt");
+    link("../store", "Film/Sub");
+    link("Film/film.mkv", "alias.mkv");
+    link("Film/notes.txt", "text.mkv");
+    let root = MediaRoot::open(Kind::Movies, library.path()).unwrap();
+    let config = test_config(scratch.path());
+    let request = |film: &str, hidden: &str| {
+        let ctx = SubsCtx {
+            config: &config,
+            is_stopped: &|| false,
+            failures: &FailureMemory::new(),
+            is_excluded: &|rel, _| rel == hidden,
+        };
+        let reply = extract(&ctx, &root, film, MAX_SUB_TRACK_BYTES).unwrap();
+        let mut titles: Vec<_> = reply.tracks.into_iter().map(|track| track.title).collect();
+        titles.sort();
+        (reply.error, titles)
+    };
+    for (hidden, titles) in [
+        ("nothing", &["en", "fr", "it", "ru"][..]),
+        ("Film/film.en.srt", &["fr", "it", "ru"]),
+        ("Film/film.ru.srt", &["en", "fr", "it"]),
+        ("pool/linked.srt", &["en", "fr", "it"]),
+        ("Film/Subs", &["en", "it", "ru"]),
+        ("Film/Subs/film.fr.srt", &["en", "it", "ru"]),
+        ("Film/Sub", &["en", "fr", "ru"]),
+        ("store", &["en", "fr", "ru"]),
+        ("Film/Sub/film.it.srt", &["en", "fr", "ru"]),
+        ("store/film.it.srt", &["en", "fr", "ru"]),
+        ("Film", &[]),
+    ] {
+        let (error, found) = request("alias.mkv", hidden);
+        assert_eq!(error, Some(SubsFailure::FfprobeFailed), "{hidden}");
+        assert_eq!(found, titles, "{hidden}");
+    }
+    for (film, hidden) in [
+        ("alias.mkv", "alias.mkv"),
+        ("alias.mkv", "Film/film.mkv"),
+        ("text.mkv", "nothing"),
+    ] {
+        let refused = (Some(SubsFailure::NotAllowed), Vec::new());
+        assert_eq!(request(film, hidden), refused, "{film}, {hidden}");
+    }
+}
+
+#[test]
 fn a_broken_subtitle_link_is_logged_only_for_its_own_film() {
     keep_warnings();
     let library = tempfile::tempdir().unwrap();
@@ -973,6 +1040,20 @@ fn a_huge_folder_is_cut_with_one_warning() {
     assert!(reply.ok, "{reply:?}");
     let calls = subtitle_calls.load(Ordering::Relaxed);
     assert!((49_999..=50_000).contains(&calls), "{calls} entries kept");
+    assert_eq!(warnings_with("huge-folder").len(), 1);
+
+    let looks = AtomicUsize::new(0);
+    let stopping = SubsCtx {
+        is_stopped: &|| looks.fetch_add(1, Ordering::Relaxed) >= 5,
+        ..ctx
+    };
+    let result = extract(
+        &stopping,
+        &root,
+        "huge-folder/Film.mp4",
+        MAX_SUB_TRACK_BYTES,
+    );
+    assert!(matches!(result, Err(SubsError::Stopped)), "{result:?}");
     assert_eq!(warnings_with("huge-folder").len(), 1);
 }
 
