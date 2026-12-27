@@ -40,10 +40,13 @@ pub struct TestCert {
 }
 
 pub fn make_cert() -> TestCert {
+    make_cert_for(&["127.0.0.1", "localhost"])
+}
+
+pub fn make_cert_for(names: &[&str]) -> TestCert {
     let temp = tempfile::tempdir().unwrap();
-    let certified =
-        rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned(), "localhost".to_owned()])
-            .unwrap();
+    let names = names.iter().map(ToString::to_string).collect::<Vec<_>>();
+    let certified = rcgen::generate_simple_self_signed(names).unwrap();
     let ca_file = temp.path().join("ca.pem");
     std::fs::write(&ca_file, certified.cert.pem()).unwrap();
     TestCert {

@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use common::{
     CUT_AFTER, MODE_AUTH, MODE_CLOSE, MODE_COMMAND, MODE_CUT, MODE_DROP, MODE_EMPTY_LINE,
-    MODE_HOLD, MODE_STALL, MockHub, make_cert, make_config,
+    MODE_HOLD, MODE_STALL, MockHub, make_cert, make_cert_for, make_config,
 };
 use kino_donor::config::Config;
 use kino_donor::hub::pool::{
@@ -803,10 +803,36 @@ impl log::Log for CaptureLogger {
     fn flush(&self) {}
 }
 
-fn run_against_cutting_hub(backoff_max: Duration, young_lifetime: Duration) -> usize {
+fn capture_logs() {
     static LOGGER: CaptureLogger = CaptureLogger;
     let _ = log::set_logger(&LOGGER);
     log::set_max_level(log::LevelFilter::Warn);
+}
+
+const TOKEN: &str = "pool-test-token";
+
+#[test]
+fn hub_that_puts_the_token_into_its_certificate_does_not_get_it_into_the_log() {
+    capture_logs();
+    let cert = make_cert_for(&[TOKEN]);
+    let hub = MockHub::start(&cert, MODE_HOLD);
+    let config = make_config(&cert, hub.port);
+    assert_eq!(config.token.expose(), TOKEN);
+    let _pool = start_pool(config, never_blocked(), no_handler());
+    let refusal = || {
+        let logs = lock(&CAPTURED_LOGS);
+        logs.iter()
+            .find(|line| line.contains("certificate is only valid for"))
+            .cloned()
+    };
+    assert!(wait_until(|| refusal().is_some(), Duration::from_secs(60)));
+    let refusal = refusal().unwrap();
+    assert!(refusal.contains("[redacted]"), "{refusal}");
+    assert!(!refusal.contains(TOKEN), "{refusal}");
+}
+
+fn run_against_cutting_hub(backoff_max: Duration, young_lifetime: Duration) -> usize {
+    capture_logs();
     let cert = make_cert();
     let hub = MockHub::start(&cert, MODE_CUT);
     let mut config = make_config(&cert, hub.port);

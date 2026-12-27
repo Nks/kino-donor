@@ -1693,6 +1693,20 @@ fn hub_token_never_appears_in_errors_or_logs() {
     }
 }
 
+#[test]
+fn hub_that_puts_the_token_into_its_certificate_does_not_get_it_into_an_error() {
+    let cert = make_cert_for(&[TOKEN]);
+    let (port, _captured) = start_http_server(&cert, HttpResponse::Status(401));
+    let cfg = make_config("127.0.0.1", port, Some(cert.ca_file.clone()));
+    let client = HubClient::new(&cfg, &tls_for(&cfg));
+    let heartbeat = client.heartbeat(&Heartbeat::default(), None).unwrap_err();
+    let health = client.rtt_ms().unwrap_err();
+    for error in [heartbeat.to_string(), health.to_string()] {
+        assert!(error.contains("[redacted]"), "{error}");
+        assert!(!error.contains(TOKEN), "{error}");
+    }
+}
+
 fn start_slow_server(head: &'static str, chunk: Vec<u8>, pause: Duration) -> u16 {
     let listener = TcpListener::bind(("127.0.0.1", 0u16)).unwrap();
     let port = listener.local_addr().unwrap().port();
