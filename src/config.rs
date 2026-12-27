@@ -149,12 +149,6 @@ pub struct ConfigError {
     pub message: String,
 }
 
-impl ConfigError {
-    pub fn exit_code(&self) -> i32 {
-        2
-    }
-}
-
 impl fmt::Display for ConfigError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(formatter, "{}: {}", self.variable, self.message)
@@ -199,7 +193,6 @@ pub struct Config {
     pub plex_db: Option<PathBuf>,
     pub jellyfin_db: Option<PathBuf>,
     pub probe_cache: Option<PathBuf>,
-    pub allowlist_cache: Option<PathBuf>,
     pub log_level: LevelFilter,
     pub state_dir: PathBuf,
     pub tmpdir: PathBuf,
@@ -264,15 +257,11 @@ impl Config {
         let plex_db = parser.optional_path("PLEX_DB")?;
         let jellyfin_db = parser.optional_path("JELLYFIN_DB")?;
         let probe_cache = parser.optional_path("PROBE_CACHE")?;
-        let allowlist_cache: Option<PathBuf> = match parser.optional_path("ALLOWLIST_CACHE")? {
-            Some(_) => {
-                parser
-                    .warnings
-                    .push("ALLOWLIST_CACHE is ignored".to_owned());
-                None
-            }
-            None => None,
-        };
+        if parser.optional_path("ALLOWLIST_CACHE")?.is_some() {
+            parser
+                .warnings
+                .push("ALLOWLIST_CACHE is ignored".to_owned());
+        }
         let log_level = parser.log_level()?;
         let state_dir_value = parser.optional_path("STATE_DIR")?;
         let state_dir = match state_dir_value {
@@ -363,7 +352,6 @@ impl Config {
             plex_db,
             jellyfin_db,
             probe_cache,
-            allowlist_cache,
             log_level,
             state_dir,
             tmpdir,
@@ -476,10 +464,6 @@ impl Config {
         lines.push(format!(
             "PROBE_CACHE={}",
             render_optional_path(&self.probe_cache)
-        ));
-        lines.push(format!(
-            "ALLOWLIST_CACHE={}",
-            render_optional_path(&self.allowlist_cache)
         ));
         match &self.webhook {
             Some(webhook) => {

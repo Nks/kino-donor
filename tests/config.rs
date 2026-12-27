@@ -62,7 +62,6 @@ fn defaults_cover_every_variable() {
     assert_eq!(config.plex_db, None);
     assert_eq!(config.jellyfin_db, None);
     assert_eq!(config.probe_cache, None);
-    assert_eq!(config.allowlist_cache, None);
     assert_eq!(config.log_level, LevelFilter::Info);
     assert_eq!(config.state_dir, PathBuf::from("/state"));
     assert_eq!(config.tmpdir, PathBuf::from("/tmp"));
@@ -187,7 +186,6 @@ fn bad_values_name_the_variable() {
     for name in booleans {
         let error = parse_with_token(&[(name, "maybe")]).unwrap_err();
         assert_eq!(error.variable, name);
-        assert_eq!(error.exit_code(), 2);
     }
     let numbers = [
         "POOL_SIZE",
@@ -255,7 +253,6 @@ fn folders_must_not_be_the_root_folder() {
                 error.to_string(),
                 format!("{name}: must not be the root folder /")
             );
-            assert_eq!(error.exit_code(), 2);
         }
         assert!(parse_with_token(&[(name, temp.path().to_str().unwrap())]).is_ok());
         let in_root = link.join("kino-missing");

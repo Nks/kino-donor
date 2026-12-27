@@ -28,8 +28,6 @@ impl Kind {
     }
 }
 
-pub const ALL: [Kind; 2] = Kind::ALL;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
     Accepted,

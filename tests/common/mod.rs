@@ -90,7 +90,6 @@ pub fn make_config(cert: &TestCert, port: u16) -> Config {
         plex_db: None,
         jellyfin_db: None,
         probe_cache: None,
-        allowlist_cache: None,
         log_level: log::LevelFilter::Info,
         state_dir: PathBuf::from("/state"),
         tmpdir: PathBuf::from("/tmp"),
