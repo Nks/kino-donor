@@ -169,6 +169,7 @@ All waits have a random part, so that not all donors come back at the same momen
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
+| `PARANOID_MODE` | `false` | Checks at the start and every 30 seconds that the agent is cut off from the Docker host and the home network, and stops it if not. |
 | `LANDLOCK` | `auto` | `auto` uses what the kernel offers. `require` does not start without limits for files and TCP. `off` switches it off. |
 | `ALLOW_ROOT` | `false` | Allows the agent to run as root. |
 | `CHILD_MEMORY_LIMIT_MB` | `512`; Compose: `320` | Memory limit for `ffmpeg` and `ffprobe`, at least 64. |
@@ -213,8 +214,9 @@ In the access log, `closed_by_hub` is normal: players close the connection when 
 
 | Command | Codes |
 | --- | --- |
-| `run` (the default) | 0: stopped normally. 1: cannot start. 2: wrong setting. |
+| `run` (the default) | 0: stopped normally. 1: cannot start, or `PARANOID_MODE` stopped it. 2: wrong setting. |
 | `check-config` | 0: the agent would start. 1: it would not. |
+| `check-isolation` | 0: no `FAIL`. 1: at least one. 2: wrong setting. |
 | `scan` | 0: everything could be read. 1: something could not. 2: wrong setting. |
 | `pause`, `resume`, `stats` | 0: done. 1: failed. 2: wrong setting. |
 | `relay` | 0: stopped normally. 1: cannot start. 2: wrong setting. |

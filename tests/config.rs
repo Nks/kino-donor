@@ -566,6 +566,8 @@ fn blank_values_use_defaults() {
         "SCAN_YIELD_TO_STREAMS",
         "ROOT_MISSING_GRACE_SEC",
         "HUB_CA_FILE",
+        "HUB_RELAY",
+        "PARANOID_MODE",
         "LANDLOCK",
         "ALLOW_ROOT",
         "CHILD_MEMORY_LIMIT_MB",

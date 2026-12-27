@@ -210,6 +210,7 @@ pub struct Config {
     pub root_missing_grace: Duration,
     pub hub_ca_file: Option<PathBuf>,
     pub hub_relay: Option<HubRelay>,
+    pub paranoid_mode: bool,
     pub landlock: LandlockMode,
     pub allow_root: bool,
     pub child_memory_limit_mb: u64,
@@ -317,6 +318,7 @@ impl Config {
                 return Err(config_error(name, "must not be the root folder /"));
             }
         }
+        let paranoid_mode = parser.bool("PARANOID_MODE", false)?;
         let landlock = parser.landlock_mode()?;
         let allow_root = parser.bool("ALLOW_ROOT", false)?;
         let child_memory_limit_mb = parser.u64("CHILD_MEMORY_LIMIT_MB", 512, 64, None)?;
@@ -375,6 +377,7 @@ impl Config {
             root_missing_grace,
             hub_ca_file,
             hub_relay,
+            paranoid_mode,
             landlock,
             allow_root,
             child_memory_limit_mb,
@@ -521,6 +524,7 @@ impl Config {
                 .as_ref()
                 .map_or_else(String::new, HubRelay::to_string)
         ));
+        lines.push(format!("PARANOID_MODE={}", render_bool(self.paranoid_mode)));
         lines.push(format!("LANDLOCK={}", self.landlock.as_str()));
         lines.push(format!("ALLOW_ROOT={}", render_bool(self.allow_root)));
         lines.push(format!(

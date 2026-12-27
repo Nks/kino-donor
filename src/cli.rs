@@ -15,13 +15,14 @@ use crate::config::{Config, LandlockMode};
 use crate::fsroot::MediaRoot;
 use crate::health::{self, Connection, Status};
 use crate::hub::tunnel::TlsSetup;
+use crate::isolation::{Container, Isolation, Level, Line, failed};
 use crate::landlock::{self, Policy};
 use crate::logging::escape_text;
 use crate::run;
 use crate::types::Kind;
 use crate::usage::{BYTES_PER_GB, PAUSE_FILE, PauseReason, Usage};
 
-const USAGE: &str = "usage: kino-donor [run|check-config|healthcheck [relay]|scan|pause|resume|stats [--json]|relay|version]";
+const USAGE: &str = "usage: kino-donor [run|check-config|check-isolation|healthcheck [relay]|scan|pause|resume|stats [--json]|relay|version]";
 const RESUME_WAIT: Duration = Duration::from_secs(5);
 const RESUME_POLL: Duration = Duration::from_millis(100);
 
@@ -54,11 +55,27 @@ pub fn check_config() -> ExitCode {
     if let Err(error) = TlsSetup::new(&config) {
         blockers.push(format!("hub TLS: {error}"));
     }
+    let container = config.paranoid_mode.then(Container::read);
     let confined = config.landlock != LandlockMode::Off;
+    let mut limits = None;
     if confined {
         match run::enforce(&config) {
-            Ok(enforced) => lines.push(enforced.to_string()),
+            Ok(enforced) => {
+                lines.push(enforced.to_string());
+                limits = Some(enforced);
+            }
             Err(error) => blockers.push(format!("landlock: {error}")),
+        }
+    }
+    if let Some(container) = container {
+        let mut found = container.check(&config, limits.as_ref());
+        found.extend(Isolation::new(&config).check());
+        for line in found {
+            if line.level == Level::Fail {
+                blockers.push(line.text);
+            } else {
+                lines.push(line.to_string());
+            }
         }
     }
     for (name, kind, path) in [
@@ -100,6 +117,19 @@ pub fn check_config() -> ExitCode {
     );
     let written = print(&lines);
     ExitCode::from(u8::from(!blockers.is_empty() || !written))
+}
+
+pub fn check_isolation() -> ExitCode {
+    let config = match owner_config() {
+        Ok(config) => config,
+        Err(code) => return code,
+    };
+    let container = Container::read();
+    let limits = run::enforce(&config).ok();
+    let mut found = container.check(&config, limits.as_ref());
+    found.extend(Isolation::new(&config).check());
+    let written = print(&found.iter().map(Line::to_string).collect::<Vec<_>>());
+    ExitCode::from(u8::from(failed(&found) || !written))
 }
 
 pub fn scan() -> ExitCode {

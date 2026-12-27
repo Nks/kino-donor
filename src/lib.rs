@@ -8,6 +8,7 @@ pub mod fsroot;
 pub mod health;
 pub mod heartbeat;
 pub mod hub;
+pub mod isolation;
 pub mod landlock;
 pub mod logging;
 pub mod media;

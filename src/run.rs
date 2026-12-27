@@ -4,7 +4,7 @@ use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -24,6 +24,7 @@ use crate::heartbeat::{
 use crate::hub::http::HubClient;
 use crate::hub::pool::{BoolCallback, PoolHandle, Supervisor, SupervisorCtx, TunnelHandler};
 use crate::hub::tunnel::{TlsSetup, TunnelCloser};
+use crate::isolation::{self, Container, Isolation, Level, Line};
 use crate::landlock::{self, Enforced, Policy};
 use crate::logging;
 use crate::media::{probe, sandbox, subs};
@@ -68,6 +69,7 @@ pub fn run() -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    let container = config.paranoid_mode.then(Container::read);
     let enforced = match enforce(&config) {
         Ok(enforced) => enforced,
         Err(_) => {
@@ -98,12 +100,45 @@ pub fn run() -> ExitCode {
         return ExitCode::from(1);
     }
 
+    let mut isolation = None;
+    if let Some(container) = container {
+        let mut checked = Isolation::new(&app.cfg);
+        let mut lines = container.check(&app.cfg, Some(&enforced));
+        let wait = if isolation::failed(&lines) {
+            Duration::ZERO
+        } else {
+            isolation::VPN_START_WAIT
+        };
+        lines.extend(checked.check_when_the_vpn_is_up(&app.stop, wait));
+        if app.stop.is_set() {
+            return ExitCode::SUCCESS;
+        }
+        log_isolation(&lines);
+        if isolation::failed(&lines) {
+            return ExitCode::from(1);
+        }
+        isolation = Some(checked);
+    }
+
     log::info!("{}", start_line(app.as_ref()));
 
     let shared_heartbeat = Arc::new(SharedHeartbeat::new());
     let wake_signal = Arc::new(WakeSignal::new());
     let active_tunnels = Arc::new(ActiveTunnels::new());
     let pool_slot: Arc<Mutex<Option<PoolHandle>>> = Arc::new(Mutex::new(None));
+    let exposed = Arc::new(AtomicBool::new(false));
+    if let Some(isolation) = isolation {
+        let app = Arc::clone(&app);
+        let active = Arc::clone(&active_tunnels);
+        let exposed = Arc::clone(&exposed);
+        let started = thread::Builder::new()
+            .name("isolation".to_owned())
+            .spawn(move || watch_isolation(isolation, &app, &active, &exposed));
+        if let Err(error) = started {
+            log::error!("cannot start the isolation check: {error}");
+            return ExitCode::from(1);
+        }
+    }
     let scanned = scanned_callback(&shared_heartbeat, &wake_signal, &pool_slot);
     let ids_config = Arc::clone(&app.cfg);
     let media_ids = Arc::new(PassCache::new(move || MediaServerIds::load(&ids_config)));
@@ -200,7 +235,39 @@ pub fn run() -> ExitCode {
     if finish_shutdown(app.as_ref(), &pool, &active_tunnels) {
         log::info!("Donor agent stopped cleanly");
     }
-    ExitCode::SUCCESS
+    ExitCode::from(u8::from(exposed.load(Ordering::SeqCst)))
+}
+
+fn log_isolation(lines: &[Line]) {
+    for line in lines {
+        match line.level {
+            Level::Ok => log::debug!("isolation: {line}"),
+            Level::Warning => log::warn!("isolation: {line}"),
+            Level::Fail => log::error!("isolation: {line}"),
+        }
+    }
+    if isolation::failed(lines) {
+        log::error!("Isolation check failed: the agent goes offline");
+    } else {
+        log::info!("Isolation check passed");
+    }
+}
+
+fn watch_isolation(
+    mut isolation: Isolation,
+    app: &App,
+    active: &ActiveTunnels,
+    exposed: &AtomicBool,
+) {
+    while !app.stop.wait(isolation::CHECK_INTERVAL) {
+        let lines = isolation.check();
+        if isolation::failed(&lines) {
+            exposed.store(true, Ordering::SeqCst);
+            app.stop.request();
+            active.close_all();
+            log_isolation(&lines);
+        }
+    }
 }
 
 pub fn healthcheck() -> ExitCode {

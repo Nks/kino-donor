@@ -947,3 +947,62 @@ fn relay_answers_its_health_check_and_stops_on_sigterm() {
     assert!(log.trim_end().ends_with("Relay stopped cleanly"), "{log}");
     assert_eq!(log.lines().count(), 3, "{log}");
 }
+
+#[test]
+fn check_isolation_has_one_line_per_check_and_needs_no_token() {
+    let fixture = Fixture::new();
+    let output = fixture.output(&["check-isolation"], &[]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stdout = text(&output.stdout);
+    for line in stdout.lines() {
+        assert!(
+            ["OK ", "WARNING ", "FAIL "]
+                .iter()
+                .any(|level| line.starts_with(level)),
+            "{line}"
+        );
+    }
+    let failed = |about: &str| {
+        stdout
+            .lines()
+            .any(|line| line.starts_with("FAIL") && line.contains(about))
+    };
+    assert!(failed("root file system is writable"), "{stdout}");
+    assert!(failed(fixture.movies.to_str().unwrap()), "{stdout}");
+    assert!(failed("not a VPN"), "{stdout}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let wrong = fixture.output(&["check-isolation"], &[("HUB_RELAY", "relay")]);
+    assert_eq!(wrong.status.code(), Some(2), "{wrong:?}");
+}
+
+#[test]
+fn paranoid_mode_ends_before_the_hub_hears_anything() {
+    let fixture = Fixture::new();
+    let hub = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    hub.set_nonblocking(true).unwrap();
+    let url = format!("http://{}", hub.local_addr().unwrap());
+    let extra = [
+        ("HUB_URL", url.as_str()),
+        ("DONOR_TOKEN", "hidden-token"),
+        ("PARANOID_MODE", "true"),
+    ];
+    let started = Instant::now();
+    let output = fixture.output(&["run"], &extra);
+    assert!(started.elapsed() < Duration::from_secs(20));
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let log = text(&output.stdout);
+    assert!(log.contains("isolation: FAIL"), "{log}");
+    assert!(log.contains("Isolation check failed"), "{log}");
+    assert!(!log.contains("hidden-token"), "{log}");
+    assert_eq!(
+        hub.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    let check = fixture.output(&["check-config"], &extra);
+    assert_eq!(check.status.code(), Some(1), "{check:?}");
+    let shown = text(&check.stdout);
+    assert!(
+        shown.contains("files: the root file system is writable"),
+        "{shown}"
+    );
+}

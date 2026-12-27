@@ -8,6 +8,7 @@ First release. It replaces the Python donor agent 2.2 and works with the same hu
 - New limits: traffic per day and month, and active hours.
 - New commands: `pause`, `resume`, `stats`, `scan` and `check-config`.
 - New command `relay` and setting `HUB_RELAY`: the agent can work in a network without a way out.
+- New command `check-isolation` and setting `PARANOID_MODE`: the agent runs only while it is cut off from the Docker host and the home network.
 - The access log has one line for each request.
 - The container is read-only, has no shell and does not run as root.
 - `ffmpeg` and `ffprobe` run locked in, without network and without the token.

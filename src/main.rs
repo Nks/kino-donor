@@ -16,6 +16,7 @@ fn main() -> ExitCode {
         "sandbox-exec" => kino_donor::media::sandbox::exec_main(&rest),
         "run" if rest.is_empty() => kino_donor::run::run(),
         "check-config" if rest.is_empty() => kino_donor::cli::check_config(),
+        "check-isolation" if rest.is_empty() => kino_donor::cli::check_isolation(),
         "healthcheck" => match rest.as_slice() {
             [] => kino_donor::run::healthcheck(),
             [service] if service.to_str() == Some("relay") => kino_donor::relay::healthcheck(),
