@@ -446,6 +446,7 @@ fn oom_score_adj_is_1000_under_the_policy_of_the_agent() {
         write: vec![dir.path().to_path_buf()],
         write_files: vec![PathBuf::from("/proc"), PathBuf::from("/dev/null")],
         connect_ports: vec![443, 53],
+        ..Policy::default()
     };
     enforce(&policy, LandlockMode::Auto).unwrap();
     let output = run_mode(

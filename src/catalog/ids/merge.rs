@@ -1,130 +1,126 @@
-use std::borrow::Borrow;
 use std::collections::HashMap;
-use std::collections::hash_map::Entry;
-use std::hash::{Hash, Hasher};
+use std::collections::hash_map::{Entry as Slot, RandomState};
+use std::hash::BuildHasher;
+use std::ops::RangeInclusive;
 use std::path::{Component, Path};
-use std::sync::Arc;
 
 use crate::types::ProviderIds;
 
-/// Rough sizes of what a load keeps, with the room that a growing map takes for itself.
-pub const ENTRY_BYTES: usize = 56;
-pub const IDS_BYTES: usize = 160;
-const VIDEO_BYTES: usize = 288;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProviderIndexEntry {
-    pub ids: Arc<ProviderIds>,
-    pub size: Option<u64>,
+/// The numbers of one film in 24 bytes. Each one is its digits with a 1 in front, which keeps the
+/// zeros at its start; 0 stands for no number.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Numbers {
+    imdb: u32,
+    tmdb: u64,
+    tvdb: u64,
 }
 
-/// The end of a path. The keys of one video share its text.
-#[derive(Debug, Clone)]
-pub struct Key {
-    path: Arc<str>,
-    start: usize,
-}
+impl Numbers {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
 
-impl Key {
-    fn as_str(&self) -> &str {
-        self.path.get(self.start..).unwrap_or_default()
+    /// Takes over the numbers that are valid.
+    pub fn overlay(&mut self, source: &ProviderIds) {
+        let digits = |text: &Option<String>| packed(text.as_deref()?, 1..=10);
+        let imdb = source.imdb.as_deref();
+        let imdb = imdb.and_then(|text| packed(text.strip_prefix("tt")?, 7..=8));
+        self.imdb = imdb.and_then(|n| n.try_into().ok()).unwrap_or(self.imdb);
+        self.tmdb = digits(&source.tmdb).unwrap_or(self.tmdb);
+        self.tvdb = digits(&source.tvdb).unwrap_or(self.tvdb);
     }
 }
 
-impl From<&str> for Key {
-    fn from(path: &str) -> Self {
+impl From<&ProviderIds> for Numbers {
+    fn from(ids: &ProviderIds) -> Self {
+        let mut numbers = Self::default();
+        numbers.overlay(ids);
+        numbers
+    }
+}
+
+impl From<Numbers> for ProviderIds {
+    fn from(numbers: Numbers) -> Self {
+        let digits = |number: u64| number.to_string().strip_prefix('1').map(str::to_owned);
         Self {
-            path: path.into(),
-            start: 0,
+            imdb: digits(numbers.imdb.into()).map(|digits| format!("tt{digits}")),
+            tmdb: digits(numbers.tmdb),
+            tvdb: digits(numbers.tvdb),
         }
     }
 }
 
-impl Borrow<str> for Key {
-    fn borrow(&self) -> &str {
-        self.as_str()
-    }
+fn packed(digits: &str, length: RangeInclusive<usize>) -> Option<u64> {
+    let is_number = length.contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit());
+    is_number.then(|| format!("1{digits}").parse().ok())?
 }
 
-impl Hash for Key {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.as_str().hash(state);
-    }
+/// An entry without numbers says that more than one video has this key.
+#[derive(Debug, Clone, Copy)]
+struct Entry {
+    numbers: Numbers,
+    size: u64,
 }
 
-impl PartialEq for Key {
-    fn eq(&self, other: &Self) -> bool {
-        self.as_str() == other.as_str()
-    }
-}
-
-impl Eq for Key {}
-
-#[derive(Debug, Clone, Default)]
+/// Finds the numbers of a video by the end of its path. It keeps a hash in the place of the text,
+/// with a random start value, so that nobody can prepare two paths with the same hash.
+#[derive(Debug, Default)]
 pub struct ProviderIndex {
-    by_path: HashMap<Key, Option<ProviderIndexEntry>>,
-    by_base: HashMap<Key, Option<ProviderIndexEntry>>,
+    hasher: RandomState,
+    by_path: HashMap<u64, Entry>,
+    by_base: HashMap<u64, Entry>,
 }
 
 impl ProviderIndex {
-    pub fn new() -> Self {
-        Self::default()
-    }
+    /// So many videos fill the tables up to the point where they would double their size. They
+    /// take 32 MB then.
+    pub const MAX_VIDEOS: usize = 229_376;
 
-    pub fn add_path(
-        &mut self,
-        key: Key,
-        ids: &Arc<ProviderIds>,
-        size: Option<u64>,
-        strict_single: bool,
-    ) {
-        add_unique(&mut self.by_path, key, ids, size, strict_single);
-    }
-
-    pub fn add_base(
-        &mut self,
-        key: Key,
-        ids: &Arc<ProviderIds>,
-        size: Option<u64>,
-        strict_single: bool,
-    ) {
-        add_unique(&mut self.by_base, key, ids, size, strict_single);
-    }
-
-    /// Returns about how much memory the video takes.
-    pub fn add_video(&mut self, path: &str, ids: &Arc<ProviderIds>, size: Option<u64>) -> usize {
-        let (triple, pair, base) = path_suffix_keys(path);
-        let whole = Key::from(triple.as_str());
-        let end = |part: &str| Key {
-            start: triple.len() - part.len(),
-            ..whole.clone()
-        };
-        if !pair.is_empty() && pair != triple {
-            self.add_path(end(&pair), ids, size, false);
+    /// A size of 0 is an unknown size.
+    pub fn add_path(&mut self, key: &str, numbers: Numbers, size: u64, strict_single: bool) {
+        if !key.is_empty() {
+            let key = self.hasher.hash_one(key);
+            add_unique(
+                &mut self.by_path,
+                key,
+                Entry { numbers, size },
+                strict_single,
+            );
         }
-        self.add_base(end(&base), ids, size, true);
-        self.add_path(whole, ids, size, false);
-        VIDEO_BYTES + triple.len()
+    }
+
+    pub fn add_base(&mut self, key: &str, numbers: Numbers, size: u64, strict_single: bool) {
+        if !key.is_empty() {
+            let key = self.hasher.hash_one(key);
+            add_unique(
+                &mut self.by_base,
+                key,
+                Entry { numbers, size },
+                strict_single,
+            );
+        }
+    }
+
+    pub fn add_video(&mut self, path: &str, numbers: Numbers, size: u64) {
+        let (triple, pair, base) = path_suffix_keys(path);
+        if pair != triple {
+            self.add_path(&pair, numbers, size, false);
+        }
+        self.add_base(&base, numbers, size, true);
+        self.add_path(&triple, numbers, size, false);
     }
 
     pub fn lookup(&self, path: &str, size: u64) -> Option<ProviderIds> {
         let (triple, pair, base) = path_suffix_keys(path);
-        if let Some(entry) = self.by_path.get(triple.as_str()).and_then(Option::as_ref) {
-            return Some(ProviderIds::clone(&entry.ids));
-        }
-        if size > 0 {
-            if let Some(entry) = self.by_path.get(pair.as_str()).and_then(Option::as_ref)
-                && entry.size == Some(size)
-            {
-                return Some(ProviderIds::clone(&entry.ids));
-            }
-            if let Some(entry) = self.by_base.get(base.as_str()).and_then(Option::as_ref)
-                && entry.size == Some(size)
-            {
-                return Some(ProviderIds::clone(&entry.ids));
-            }
-        }
-        None
+        let known = |store: &HashMap<u64, Entry>, key: String| {
+            let entry = store.get(&self.hasher.hash_one(key)).copied();
+            entry.filter(|entry| !entry.numbers.is_empty())
+        };
+        let same_size = |entry: &Entry| size > 0 && entry.size == size;
+        known(&self.by_path, triple)
+            .or_else(|| known(&self.by_path, pair).filter(same_size))
+            .or_else(|| known(&self.by_base, base).filter(same_size))
+            .map(|entry| entry.numbers.into())
     }
 
     pub fn lookup_in_root(&self, root: &Path, relative: &str, size: u64) -> Option<ProviderIds> {
@@ -142,18 +138,6 @@ impl ProviderIndex {
         }
         let path = root.join(relative);
         self.lookup(path.to_str()?, size)
-    }
-
-    pub fn path_entries(&self) -> impl Iterator<Item = (&str, &ProviderIndexEntry)> + '_ {
-        self.by_path
-            .iter()
-            .filter_map(|(key, entry)| entry.as_ref().map(|entry| (key.as_str(), entry)))
-    }
-
-    pub fn base_entries(&self) -> impl Iterator<Item = (&str, &ProviderIndexEntry)> + '_ {
-        self.by_base
-            .iter()
-            .filter_map(|(key, entry)| entry.as_ref().map(|entry| (key.as_str(), entry)))
     }
 }
 
@@ -200,32 +184,16 @@ pub fn path_suffix_keys(file_path: &str) -> (String, String, String) {
     (triple, pair, base)
 }
 
-fn add_unique(
-    store: &mut HashMap<Key, Option<ProviderIndexEntry>>,
-    key: Key,
-    ids: &Arc<ProviderIds>,
-    size: Option<u64>,
-    strict_single: bool,
-) {
-    if key.as_str().is_empty() {
-        return;
-    }
-    let size = size.filter(|value| *value > 0);
+fn add_unique(store: &mut HashMap<u64, Entry>, key: u64, new: Entry, strict_single: bool) {
     match store.entry(key) {
-        Entry::Vacant(free) => {
-            free.insert(Some(ProviderIndexEntry {
-                ids: Arc::clone(ids),
-                size,
-            }));
+        Slot::Vacant(free) => {
+            free.insert(new);
         }
-        Entry::Occupied(mut taken) => {
-            let conflict = taken.get().as_ref().is_some_and(|existing| {
-                strict_single
-                    || existing.ids != *ids
-                    || (size.is_some() && existing.size.is_some() && existing.size != size)
-            });
-            if conflict {
-                taken.insert(None);
+        Slot::Occupied(mut taken) => {
+            let old = taken.get_mut();
+            let other_size = new.size > 0 && old.size > 0 && old.size != new.size;
+            if strict_single || old.numbers != new.numbers || other_size {
+                old.numbers = Numbers::default();
             }
         }
     }

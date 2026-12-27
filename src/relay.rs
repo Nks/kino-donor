@@ -342,6 +342,7 @@ mod tests {
             policy(8443),
             Policy {
                 read: vec!["/etc/resolv.conf".into(), "/etc/hosts".into()],
+                read_files: Vec::new(),
                 execute: Vec::new(),
                 write: Vec::new(),
                 write_files: Vec::new(),

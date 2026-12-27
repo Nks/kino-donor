@@ -1,15 +1,17 @@
 use std::collections::HashMap;
-use std::path::Path;
-use std::sync::Arc;
-use std::time::Duration;
+use std::collections::hash_map::RandomState;
+use std::hash::BuildHasher;
+use std::io::Write;
 
-use super::database::{self, Database};
-use super::merge::{IDS_BYTES, ProviderIndex};
-use super::nfo::{valid_imdb, valid_numeric};
-use super::watch::{Fingerprint, Unread};
+use rusqlite::{Connection, Row};
+
+use super::merge::Numbers;
+use super::reader::{Done, Query, for_each_row, integer, text, write_video};
 use crate::types::ProviderIds;
 
-const PROVIDERS: &[&str] = &[concat!(
+pub const QUERIES: [Query; 2] = [PROVIDERS, BASE_ITEMS];
+
+const PROVIDERS: Query = &[concat!(
     "SELECT p.ItemId, lower(p.ProviderId), lower(trim(p.ProviderValue)) ",
     "FROM BaseItemProviders p JOIN BaseItems i ON i.Id = p.ItemId ",
     "WHERE i.Type IN ('MediaBrowser.Controller.Entities.Movies.Movie',",
@@ -20,61 +22,48 @@ const PROVIDERS: &[&str] = &[concat!(
     "AND lower(p.ProviderId) IN ('imdb','tmdb','tvdb') ",
     "AND trim(coalesce(p.ProviderValue,'')) != ''"
 )];
-const BASE_ITEMS: &[&str] = &[
+const BASE_ITEMS: Query = &[
     "SELECT Id, Type, Path, SeriesId, COALESCE(Size, 0) FROM BaseItems WHERE IsVirtualItem=0 AND Path IS NOT NULL AND Type IN ('MediaBrowser.Controller.Entities.Movies.Movie','MediaBrowser.Controller.Entities.TV.Episode')",
     "SELECT Id, Type, Path, SeriesId, 0 FROM BaseItems WHERE IsVirtualItem=0 AND Path IS NOT NULL AND Type IN ('MediaBrowser.Controller.Entities.Movies.Movie','MediaBrowser.Controller.Entities.TV.Episode')",
 ];
 
-const TABLES: &[&str] = &["BaseItems", "BaseItemProviders"];
+pub fn write_videos(database: &Connection, out: &mut dyn Write) -> Done {
+    let hasher = RandomState::new();
+    let mut numbers: HashMap<u64, Numbers> = HashMap::new();
 
-pub fn fingerprint(path: &Path) -> Result<Fingerprint, Unread> {
-    database::fingerprint(path, TABLES, &[PROVIDERS, BASE_ITEMS])
-}
-
-pub fn load(path: &Path) -> Option<ProviderIndex> {
-    load_with_timeout(path, database::LOAD_TIMEOUT)
-}
-
-pub fn load_with_timeout(path: &Path, timeout: Duration) -> Option<ProviderIndex> {
-    database::load(path, timeout, TABLES, collect)
-}
-
-fn collect(database: &mut Database) -> Result<ProviderIndex, Unread> {
-    let mut index = ProviderIndex::new();
-    let mut providers: HashMap<String, Arc<ProviderIds>> = HashMap::new();
-
-    database.for_each_row(PROVIDERS, |row| {
-        let item_id = database::text(row, 0)??;
-        let provider = database::text(row, 1)??;
-        let value = database::text(row, 2)??;
-        let valid = match provider {
-            "imdb" => valid_imdb(value),
-            _ => valid_numeric(value),
-        };
-        if !valid {
-            return None;
+    for_each_row(database, PROVIDERS, |row| {
+        if let Some((item, number)) = provider(row) {
+            let item = numbers.entry(hasher.hash_one(item)).or_default();
+            item.overlay(&number);
         }
-        let known = providers.contains_key(item_id);
-        let ids = Arc::make_mut(providers.entry(item_id.to_owned()).or_default());
-        let number = match provider {
-            "imdb" => &mut ids.imdb,
-            "tmdb" => &mut ids.tmdb,
-            _ => &mut ids.tvdb,
+        Ok(())
+    })?;
+    for_each_row(database, BASE_ITEMS, |row| {
+        let Some((owner, path, size)) = video(row) else {
+            return Ok(());
         };
-        *number = Some(value.to_owned());
-        (!known).then_some(IDS_BYTES + item_id.len())
-    })?;
-    database.for_each_row(BASE_ITEMS, |row| {
-        let id = database::text(row, 0)??;
-        let item_type = database::text(row, 1)??;
-        let file = database::text(row, 2)??;
-        let series = database::text(row, 3)?.filter(|series| !series.is_empty());
-        let size = u64::try_from(database::integer(row, 4)??).ok();
-        let owner = series.filter(|_| item_type.ends_with(".Episode"));
-        let ids = providers.get(owner.unwrap_or(id))?;
-        Some(index.add_video(file, ids, size))
-    })?;
-    Ok(index)
+        let found = numbers.get(&hasher.hash_one(owner));
+        write_video(out, found.copied().unwrap_or_default(), size, path)
+    })
+}
+
+fn provider<'r>(row: &'r Row<'_>) -> Option<(&'r str, ProviderIds)> {
+    let mut number = ProviderIds::default();
+    let field = match text(row, 1)?? {
+        "imdb" => &mut number.imdb,
+        "tmdb" => &mut number.tmdb,
+        _ => &mut number.tvdb,
+    };
+    *field = Some(text(row, 2)??.to_owned());
+    Some((text(row, 0)??, number))
+}
+
+fn video<'r>(row: &'r Row<'_>) -> Option<(&'r str, &'r str, u64)> {
+    let id = text(row, 0)??;
+    let is_episode = text(row, 1)??.ends_with(".Episode");
+    let series = text(row, 3)?.filter(|series| is_episode && !series.is_empty());
+    let size = integer(row, 4)??.try_into().unwrap_or(0);
+    Some((series.unwrap_or(id), text(row, 2)??, size))
 }
 
 #[cfg(test)]

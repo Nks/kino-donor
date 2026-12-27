@@ -8,12 +8,12 @@
 )]
 
 use std::fs::{self, OpenOptions};
-use std::sync::{Arc, mpsc};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use kino_donor::catalog::ids::merge::{ProviderIndex, ProviderIndexEntry, merge, path_suffix_keys};
+use kino_donor::catalog::ids::merge::{ProviderIndex, merge, path_suffix_keys};
 use kino_donor::catalog::ids::nfo::{
     clear_cache, for_video, parse, parse_guid_ids, parse_provider_urls_only,
 };
@@ -21,7 +21,7 @@ use kino_donor::fsroot::MediaRoot;
 use kino_donor::types::{Kind, ProviderIds};
 use proptest::prelude::*;
 use regex_lite::Regex;
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 fn string_field(value: &Value, name: &str) -> Option<String> {
     value
@@ -49,21 +49,27 @@ fn assert_provider(actual: &ProviderIds, expected: &Value) {
     }
 }
 
-fn entries_json<'a>(entries: impl Iterator<Item = (&'a str, &'a ProviderIndexEntry)>) -> Value {
-    let mut result = Map::new();
-    for (key, entry) in entries {
-        let mut object = Map::new();
-        if let Some(size) = entry.size {
-            object.insert("_size".to_owned(), Value::from(size));
+/// Asks for every key that a case puts into the index, and for the size that belongs to it.
+fn assert_entries(
+    case: &Value,
+    operations: &str,
+    store: &str,
+    lookup: impl Fn(&str, u64) -> Value,
+) {
+    let expected = case.pointer(&format!("/out/{store}")).unwrap();
+    let operations = case.pointer(&format!("/in/{operations}"));
+    for operation in operations.and_then(Value::as_array).into_iter().flatten() {
+        let key = operation_key(operation);
+        let mut entry = expected.get(&key).cloned().unwrap_or(Value::Null);
+        let size = entry
+            .as_object_mut()
+            .and_then(|entry| entry.remove("_size"));
+        let size = size.as_ref().and_then(Value::as_u64);
+        assert_eq!(lookup(&key, size.unwrap_or(1)), entry, "{store} {key}");
+        if store == "by_base" {
+            assert_eq!(lookup(&key, size.unwrap_or(1) + 1), Value::Null, "{key}");
         }
-        if let Value::Object(ids) = serde_json::to_value(entry.ids.as_ref()).unwrap() {
-            for (name, value) in ids {
-                object.insert(name, value);
-            }
-        }
-        result.insert(key.to_owned(), Value::Object(object));
     }
-    Value::Object(result)
 }
 
 fn operation_size(operation: &Value) -> Option<u64> {
@@ -101,11 +107,11 @@ fn size_rule_case_name(case: &Value) -> Option<&'static str> {
     None
 }
 
-fn apply_lookup_operation(index: &mut ProviderIndex, operation: &Value, base_store: bool) {
+fn operation_key(operation: &Value) -> String {
     let path = operation.get("path").and_then(Value::as_str).unwrap_or("");
     let keys = path_suffix_keys(path);
     let level = operation.get("level").and_then(Value::as_str).unwrap_or("");
-    let key = match operation.get("key").and_then(Value::as_str) {
+    match operation.get("key").and_then(Value::as_str) {
         Some(key) => key.to_owned(),
         None => match level {
             "triple" => keys.0,
@@ -113,18 +119,22 @@ fn apply_lookup_operation(index: &mut ProviderIndex, operation: &Value, base_sto
             "base" => keys.2,
             _ => String::new(),
         },
-    };
+    }
+}
+
+fn apply_lookup_operation(index: &mut ProviderIndex, operation: &Value, base_store: bool) {
+    let key = operation_key(operation);
     let empty = Value::Null;
-    let ids = Arc::new(provider_from_value(operation.get("pids").unwrap_or(&empty)));
-    let size = operation_size(operation);
+    let ids = provider_from_value(operation.get("pids").unwrap_or(&empty));
+    let size = operation_size(operation).unwrap_or(0);
     let strict = operation
         .get("strict_single")
         .and_then(Value::as_bool)
         .unwrap_or(false);
     if base_store {
-        index.add_base(key.as_str().into(), &ids, size, strict);
+        index.add_base(&key, (&ids).into(), size, strict);
     } else {
-        index.add_path(key.as_str().into(), &ids, size, strict);
+        index.add_path(&key, (&ids).into(), size, strict);
     }
 }
 
@@ -192,7 +202,7 @@ fn merge_vectors() {
 fn lookup_vectors() {
     let cases: Value = serde_json::from_str(include_str!("vectors/lookup.json")).unwrap();
     for case in cases.as_array().unwrap() {
-        let mut provider_index = ProviderIndex::new();
+        let mut provider_index = ProviderIndex::default();
         if let Some(operations) = case.pointer("/in/path_ops").and_then(Value::as_array) {
             for operation in operations {
                 apply_lookup_operation(&mut provider_index, operation, false);
@@ -217,16 +227,12 @@ fn lookup_vectors() {
                 .unwrap()
                 .insert("lookup".to_owned(), Value::Null);
         }
-        assert_eq!(
-            entries_json(provider_index.path_entries()),
-            expected.get("by_path").cloned().unwrap(),
-            "{case_name} by_path"
-        );
-        assert_eq!(
-            entries_json(provider_index.base_entries()),
-            expected.get("by_base").cloned().unwrap(),
-            "{case_name} by_base"
-        );
+        let find =
+            |path: &str, size| serde_json::to_value(provider_index.lookup(path, size)).unwrap();
+        assert_entries(case, "path_ops", "by_path", find);
+        assert_entries(case, "base_ops", "by_base", |key, size| {
+            find(&format!("no/folder/{key}"), size)
+        });
         assert_eq!(
             serde_json::to_value(actual_lookup).unwrap(),
             expected.get("lookup").cloned().unwrap(),

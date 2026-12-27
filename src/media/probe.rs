@@ -23,7 +23,7 @@ pub struct ProbeError;
 static SANDBOX_WARNING: Mutex<Option<Instant>> = Mutex::new(None);
 const SANDBOX_WARNING_INTERVAL: Duration = Duration::from_secs(60);
 
-fn warn_sandbox(stderr: &str) {
+pub(crate) fn warn_sandbox(stderr: &str) {
     let message = match last_line(stderr) {
         "" => "unknown sandbox error",
         line => line,

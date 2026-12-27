@@ -112,9 +112,10 @@ If the database cannot be read, the log says so once, the timed scans go on, and
 
 A database is a file that another program writes, so the agent sets limits:
 
-- It reads for about 30 seconds at most. After a read that was too slow it leaves this database alone for 10 minutes.
-- It keeps about 160 MB of numbers and paths in memory at most. 200,000 films need about 100 MB.
-- It reads only normal files and plain tables, and leaves out values that are no film numbers.
+- A separate process reads the database. It has no network. Landlock lets it open only this database and the files beside it with the same name and `-wal`, `-shm` or `-journal`. If the database breaks this process, the agent and your films go on.
+- This process may use 64 MB of memory and 30 seconds. If it fails after more than 10 seconds, the agent leaves this database alone for 10 minutes.
+- The agent takes at most 229,376 films and episodes from one database, and keeps their numbers in at most 32 MB of memory.
+- It reads only normal files, and leaves out values that are no film numbers.
 
 If a limit is reached, the log says which one.
 
@@ -186,9 +187,9 @@ All waits have a random part, so that not all donors come back at the same momen
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `PARANOID_MODE` | `false` | Checks at the start and every 30 seconds that the agent is cut off from your network, and stops it if not. It needs one of the setups in [paranoid mode](paranoid.md). |
-| `LANDLOCK` | `auto` | `auto` uses what the kernel offers. `require` does not start without limits for files and TCP. `off` switches it off. Without Landlock, a fault in `ffmpeg` or `ffprobe` could read every file that the agent can read, also the token and hidden films. |
+| `LANDLOCK` | `auto` | `auto` uses what the kernel offers. `require` does not start without limits for files and TCP. `off` switches it off. Without Landlock, a fault in `ffmpeg`, `ffprobe` or the reader of the media databases could read every file that the agent can read, also the token and hidden films. |
 | `ALLOW_ROOT` | `false` | Allows the agent to run as root. |
-| `CHILD_MEMORY_LIMIT_MB` | `512`; Compose: `320` | Memory limit for `ffmpeg` and `ffprobe`, at least 64. |
+| `CHILD_MEMORY_LIMIT_MB` | `512`; Compose: `320` | Memory limit for `ffmpeg` and `ffprobe`, at least 64. The reader of the media databases has [its own](#find-new-films-faster). |
 
 ## Files and log
 

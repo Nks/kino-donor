@@ -11,7 +11,9 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::app::App;
-use crate::catalog::ids::{self, merge};
+use crate::catalog::ids::database::{MediaDatabase, Unread};
+use crate::catalog::ids::merge::{ProviderIndex, merge};
+use crate::catalog::ids::nfo;
 use crate::catalog::scan::{FilmNumbers, ScanCtx, Scanner, TRIGGER_DISTANCE};
 use crate::catalog::state::StateDir;
 use crate::config::{Config, is_file_system_root, parse_bool, tmpdir_from_env};
@@ -408,27 +410,17 @@ fn make_scanner(
 }
 
 struct MediaServerIds {
-    databases: Vec<(&'static str, Option<merge::ProviderIndex>)>,
+    databases: Vec<(&'static str, Result<ProviderIndex, Unread>)>,
 }
 
 impl MediaServerIds {
-    #[cfg(feature = "media-dbs")]
     fn load(config: &Config) -> Self {
-        let jellyfin = config.jellyfin_db.as_deref();
-        let plex = config.plex_db.as_deref();
-        let databases = [
-            jellyfin.map(|path| ("JELLYFIN_DB", ids::jellyfin::load(path))),
-            plex.map(|path| ("PLEX_DB", ids::plex::load(path))),
-        ];
+        let databases = MediaDatabase::all(config);
         Self {
-            databases: databases.into_iter().flatten().collect(),
-        }
-    }
-
-    #[cfg(not(feature = "media-dbs"))]
-    fn load(_config: &Config) -> Self {
-        Self {
-            databases: Vec::new(),
+            databases: databases
+                .iter()
+                .map(|database| (database.setting, database.load()))
+                .collect(),
         }
     }
 }
@@ -461,16 +453,16 @@ fn provider_ids(
 ) -> impl Fn(&MediaRoot, &str, u64) -> FilmNumbers + Send + Sync + 'static {
     move |root, rel, size| {
         let loaded = media_ids.get();
-        let mut sources = vec![ids::nfo::for_video(root, rel)];
+        let mut sources = vec![nfo::for_video(root, rel)];
         let mut unread_databases = Vec::new();
         for (name, index) in &loaded.databases {
             match index {
-                Some(index) => sources.extend(index.lookup_in_root(root.path(), rel, size)),
-                None => unread_databases.push(*name),
+                Ok(index) => sources.extend(index.lookup_in_root(root.path(), rel, size)),
+                Err(_) => unread_databases.push(*name),
             }
         }
         FilmNumbers {
-            ids: merge::merge(&sources),
+            ids: merge(&sources),
             unread_databases,
         }
     }
@@ -690,6 +682,7 @@ fn policy(config: &Config) -> (Policy, Vec<String>) {
         write,
         write_files: vec![PathBuf::from("/proc"), PathBuf::from("/dev/null")],
         connect_ports,
+        ..Policy::default()
     };
     for paths in [
         &mut policy.read,
@@ -846,11 +839,9 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
-    #[cfg(feature = "media-dbs")]
-    use std::sync::atomic::AtomicBool;
-
     use super::*;
     use crate::landlock::LandlockMode;
+    use crate::types::ProviderIds;
 
     fn connect_ports(hub_url: &str, ca_file: Option<&str>, relay: Option<&str>) -> Vec<u16> {
         let (config, _) = Config::from_lookup(&|name| match name {
@@ -1035,7 +1026,6 @@ mod tests {
         assert_eq!(loads.load(Ordering::SeqCst), 3);
     }
 
-    #[cfg(feature = "media-dbs")]
     #[test]
     fn a_database_locked_only_while_it_is_loaded_takes_no_number_away() {
         let temp = tempfile::tempdir().unwrap();
@@ -1045,16 +1035,6 @@ mod tests {
         }
         let film = File::create(path("movies/film.mkv")).unwrap();
         film.set_len(1_048_577).unwrap();
-        let database = path("jellyfin.db");
-        let server = rusqlite::Connection::open(&database).unwrap();
-        server
-            .execute_batch(
-                "CREATE TABLE BaseItemProviders (ItemId TEXT, ProviderId TEXT, ProviderValue TEXT);
-                 CREATE TABLE BaseItems (Id TEXT, Type TEXT, Path TEXT, SeriesId TEXT, Size INTEGER, IsVirtualItem INTEGER);
-                 INSERT INTO BaseItems VALUES ('film', 'MediaBrowser.Controller.Entities.Movies.Movie', '/movies/film.mkv', NULL, 1048577, 0);
-                 INSERT INTO BaseItemProviders VALUES ('film', 'Imdb', 'tt0000001');",
-            )
-            .unwrap();
         let (config, _) = Config::from_lookup(&|name| match name {
             "DONOR_TOKEN" => Some("test-token".into()),
             "MOVIES_DIR" => Some(path("movies").into()),
@@ -1062,43 +1042,41 @@ mod tests {
             "STATE_DIR" => Some(path("state").into()),
             "TMPDIR" => Some(path("tmp").into()),
             "FFPROBE_PATH" => Some("/bin/false".into()),
-            "JELLYFIN_DB" => Some(database.clone().into()),
             _ => None,
         })
         .unwrap();
         let app = Arc::new(App::new(Arc::new(config)).unwrap());
-        let locked = Arc::new(AtomicBool::new(false));
-        let (load_config, lock_now) = (Arc::clone(&app.cfg), Arc::clone(&locked));
-        let media_ids = Arc::new(PassCache::new(move || {
-            let lock_now = lock_now.load(Ordering::SeqCst);
-            let server = rusqlite::Connection::open(&database).unwrap();
-            if lock_now {
-                server.execute_batch("BEGIN EXCLUSIVE").unwrap();
-            }
-            let loaded = MediaServerIds::load(&load_config);
-            if lock_now {
-                server
-                    .execute_batch(
-                        "UPDATE BaseItemProviders SET ProviderValue = 'tt0000002'; COMMIT",
-                    )
-                    .unwrap();
-            }
-            loaded
+        let loaded = Arc::new(Mutex::new(Ok("")));
+        let next = Arc::clone(&loaded);
+        let media_ids = Arc::new(PassCache::new(move || MediaServerIds {
+            databases: vec![(
+                "JELLYFIN_DB",
+                next.lock().unwrap().map(|number: &str| {
+                    let ids = ProviderIds {
+                        imdb: Some(number.to_owned()),
+                        ..ProviderIds::default()
+                    };
+                    let mut index = ProviderIndex::default();
+                    index.add_video("/movies/film.mkv", (&ids).into(), 1_048_577);
+                    index
+                }),
+            )],
         }));
         let scanned: Arc<TickHandler> = Arc::new(|| {});
         let heartbeat = Arc::new(SharedHeartbeat::new());
         let scanner = make_scanner(&app, &heartbeat, &scanned, &media_ids);
         let list = path("state").join(crate::catalog::state::PUBLISH_FILE);
-        for (lock_now, number) in [
-            (false, "tt0000001"),
-            (true, "tt0000001"),
-            (false, "tt0000002"),
+        for (load, number) in [
+            (Ok("tt0000001"), "tt0000001"),
+            (Err(Unread::Broken), "tt0000001"),
+            (Ok("tt0000002"), "tt0000002"),
         ] {
-            locked.store(lock_now, Ordering::SeqCst);
+            *loaded.lock().unwrap() = load;
             let unread = scanner.scan_once().unread_databases;
-            assert_eq!(unread.contains(&"JELLYFIN_DB"), lock_now);
+            let expected = load.err().map(|_| "JELLYFIN_DB");
+            assert_eq!(unread, Vec::from_iter(expected));
             let list = std::fs::read_to_string(&list).unwrap();
-            assert!(list.contains(number), "{lock_now} {list}");
+            assert!(list.contains(number), "{list}");
         }
     }
 

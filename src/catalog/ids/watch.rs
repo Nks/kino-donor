@@ -1,42 +1,17 @@
-use std::fmt;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use log::{info, warn};
 
+use super::database::{Fingerprint, MediaDatabase, Unread};
 use crate::config::Config;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Fingerprint {
-    pub sum: u64,
-    pub outdated: bool,
-}
-
-/// Why a database could not be read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Unread {
-    Broken,
-    TooSlow,
-    TooLarge,
-}
-
-impl fmt::Display for Unread {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::Broken => "missing, locked, damaged or of an unknown kind",
-            Self::TooSlow => "reading it took too long and was stopped",
-            Self::TooLarge => "reading it needs more memory than the agent allows",
-        })
-    }
-}
 
 type FileMark = (u64, u64, i64, i64);
 
-struct Database {
-    name: &'static str,
-    path: PathBuf,
-    read: fn(&Path) -> Result<Fingerprint, Unread>,
+struct Watched {
+    database: MediaDatabase,
+    read: fn(&MediaDatabase) -> Result<Fingerprint, Unread>,
     marks: [Option<FileMark>; 2],
     current: Option<u64>,
     at_last_pass: Option<u64>,
@@ -44,33 +19,31 @@ struct Database {
     told_outdated: bool,
 }
 
-impl Database {
+impl Watched {
     fn new(
-        name: &'static str,
-        path: &Option<PathBuf>,
-        read: fn(&Path) -> Result<Fingerprint, Unread>,
-    ) -> Option<Self> {
-        Some(Self {
-            name,
-            path: path.clone()?,
+        database: MediaDatabase,
+        read: fn(&MediaDatabase) -> Result<Fingerprint, Unread>,
+    ) -> Self {
+        Self {
+            database,
             read,
             marks: [None; 2],
             current: None,
             at_last_pass: None,
             unread: None,
             told_outdated: false,
-        })
+        }
     }
 
     fn look(&mut self) -> Option<u64> {
-        let marks = file_marks(&self.path);
+        let marks = file_marks(&self.database.path);
         if self.current.is_some() && self.marks == marks {
             return self.current;
         }
         self.marks = marks;
-        let read = (self.read)(&self.path);
+        let read = (self.read)(&self.database);
         self.current = read.ok().map(|read| read.sum);
-        let (name, path) = (self.name, self.path.display());
+        let (name, path) = (self.database.setting, self.database.path.display());
         if read.err() != self.unread {
             self.unread = read.err();
             if let Some(reason) = self.unread {
@@ -91,30 +64,18 @@ impl Database {
     }
 }
 
-#[derive(Default)]
 pub struct DatabaseWatch {
-    databases: Vec<Database>,
+    databases: Vec<Watched>,
 }
 
 impl DatabaseWatch {
-    #[cfg(feature = "media-dbs")]
     pub fn new(config: &Config) -> Self {
-        let databases = [
-            Database::new("PLEX_DB", &config.plex_db, super::plex::fingerprint),
-            Database::new(
-                "JELLYFIN_DB",
-                &config.jellyfin_db,
-                super::jellyfin::fingerprint,
-            ),
-        ];
+        let databases = MediaDatabase::all(config).into_iter();
         Self {
-            databases: databases.into_iter().flatten().collect(),
+            databases: databases
+                .map(|database| Watched::new(database, MediaDatabase::fingerprint))
+                .collect(),
         }
-    }
-
-    #[cfg(not(feature = "media-dbs"))]
-    pub fn new(_config: &Config) -> Self {
-        Self::default()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -122,22 +83,24 @@ impl DatabaseWatch {
     }
 
     pub fn begin_pass(&mut self) {
-        for database in &mut self.databases {
-            database.at_last_pass = database.look();
+        for watched in &mut self.databases {
+            watched.at_last_pass = watched.look();
         }
     }
 
-    pub fn lost(&self, unread: &[&str]) -> Option<String> {
-        self.databases
-            .iter()
-            .find(|database| database.at_last_pass.is_some() && unread.contains(&database.name))
-            .map(|database| format!("{} {}", database.name, database.path.display()))
+    /// Says which database could be read before the pass, but not during it.
+    pub fn lost(&self, unread: &[&'static str]) -> Option<String> {
+        let mut readable = self.databases.iter().filter(|w| w.at_last_pass.is_some());
+        let lost = readable.find(|w| unread.contains(&w.database.setting));
+        lost.map(|Watched { database, .. }| {
+            format!("{} {}", database.setting, database.path.display())
+        })
     }
 
     pub fn changed(&mut self) -> bool {
-        self.databases.iter_mut().any(|database| {
-            let current = database.look();
-            current.is_some() && current != database.at_last_pass
+        self.databases.iter_mut().any(|watched| {
+            let current = watched.look();
+            current.is_some() && current != watched.at_last_pass
         })
     }
 }
@@ -174,14 +137,16 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
 
     use super::*;
+    use crate::config::LandlockMode;
 
     static READS: AtomicU64 = AtomicU64::new(0);
 
-    fn count_read(path: &Path) -> Result<Fingerprint, Unread> {
+    fn count_read(database: &MediaDatabase) -> Result<Fingerprint, Unread> {
         READS.fetch_add(1, Ordering::SeqCst);
-        let sum = fs::read(path).map_err(|_| Unread::Broken)?.len() as u64;
+        let sum = fs::read(&database.path).map_err(|_| Unread::Broken)?.len() as u64;
         Ok(Fingerprint {
             sum,
             outdated: false,
@@ -192,10 +157,17 @@ mod tests {
     fn a_database_is_opened_only_after_one_of_its_files_changed() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("server.db");
-        let mut database = Database::new("PLEX_DB", &Some(path.clone()), count_read).unwrap();
+        let database = MediaDatabase {
+            setting: "PLEX_DB",
+            server: "plex",
+            path: path.clone(),
+            landlock: LandlockMode::Off,
+            timeout: Duration::from_secs(1),
+        };
+        let mut watched = Watched::new(database, count_read);
         let mut reads_of = |expected: Option<u64>| {
             let before = READS.load(Ordering::SeqCst);
-            assert_eq!(database.look(), expected);
+            assert_eq!(watched.look(), expected);
             READS.load(Ordering::SeqCst) - before
         };
         assert_eq!(reads_of(None), 1);

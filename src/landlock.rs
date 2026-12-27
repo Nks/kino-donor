@@ -1,18 +1,22 @@
 use std::fmt;
 use std::io;
+use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 
 use landlock::{
     ABI, Access, AccessFs, AccessNet, BitFlags, CompatLevel, Compatible, LandlockStatus, NetPort,
-    PathBeneath, PathFd, RestrictionStatus, Ruleset, RulesetAttr, RulesetCreated,
-    RulesetCreatedAttr, RulesetStatus, Scope,
+    PathBeneath, RestrictionStatus, Ruleset, RulesetAttr, RulesetCreated, RulesetCreatedAttr,
+    RulesetStatus, Scope,
 };
+use rustix::fs::{FileType, Mode, OFlags};
 
 pub use crate::config::LandlockMode;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Policy {
     pub read: Vec<PathBuf>,
+    /// Only normal files, never what a link points to: somebody else can change these names.
+    pub read_files: Vec<PathBuf>,
     pub execute: Vec<PathBuf>,
     pub write: Vec<PathBuf>,
     pub write_files: Vec<PathBuf>,
@@ -57,7 +61,7 @@ impl fmt::Display for Enforced {
 
 struct PathRule {
     path: PathBuf,
-    fd: PathFd,
+    fd: OwnedFd,
     access: BitFlags<AccessFs>,
 }
 
@@ -85,6 +89,12 @@ pub fn enforce_with_output(
     let read = open_paths(
         &policy.read,
         AccessFs::ReadFile | AccessFs::ReadDir,
+        &mut skipped,
+    );
+    let read_files = open_all(
+        &policy.read_files,
+        AccessFs::ReadFile.into(),
+        open_normal_file,
         &mut skipped,
     );
     let execute = open_paths(
@@ -135,19 +145,10 @@ pub fn enforce_with_output(
         .map_err(io::Error::other)?;
     let mut created = ruleset.create().map_err(io::Error::other)?;
 
-    for rule in read {
-        created = add_path_rule(created, rule, mode, &mut skipped)?;
-    }
-    for rule in execute {
-        created = add_path_rule(created, rule, mode, &mut skipped)?;
-    }
-    for rule in write {
-        created = add_path_rule(created, rule, mode, &mut skipped)?;
-    }
-    for rule in output {
-        created = add_path_rule(created, rule, mode, &mut skipped)?;
-    }
-    for rule in write_files {
+    for rule in [read, read_files, execute, write, output, write_files]
+        .into_iter()
+        .flatten()
+    {
         created = add_path_rule(created, rule, mode, &mut skipped)?;
     }
     for port in &policy.connect_ports {
@@ -177,9 +178,18 @@ fn open_paths(
     access: BitFlags<AccessFs>,
     skipped: &mut Vec<PathBuf>,
 ) -> Vec<PathRule> {
+    open_all(paths, access, |path| open(path, OFlags::empty()), skipped)
+}
+
+fn open_all(
+    paths: &[PathBuf],
+    access: BitFlags<AccessFs>,
+    open: impl Fn(&Path) -> io::Result<OwnedFd>,
+    skipped: &mut Vec<PathBuf>,
+) -> Vec<PathRule> {
     let mut opened = Vec::new();
     for path in paths {
-        match PathFd::new(path) {
+        match open(path) {
             Ok(fd) => opened.push(PathRule {
                 path: path.clone(),
                 fd,
@@ -189,6 +199,20 @@ fn open_paths(
         }
     }
     opened
+}
+
+fn open(path: &Path, flags: OFlags) -> io::Result<OwnedFd> {
+    let flags = flags | OFlags::PATH | OFlags::CLOEXEC;
+    Ok(rustix::fs::open(path, flags, Mode::empty())?)
+}
+
+fn open_normal_file(path: &Path) -> io::Result<OwnedFd> {
+    let file = open(path, OFlags::NOFOLLOW)?;
+    let kind = FileType::from_raw_mode(rustix::fs::fstat(&file)?.st_mode);
+    if kind != FileType::RegularFile {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(file)
 }
 
 fn add_path_rule(

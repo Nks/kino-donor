@@ -15,9 +15,15 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use kino_donor::catalog::ids::database::{MediaDatabase, Unread};
 use kino_donor::catalog::ids::merge::ProviderIndex;
-use kino_donor::catalog::ids::{jellyfin, plex};
+use kino_donor::types::ProviderIds;
 use rusqlite::Connection;
+
+use media_database::{jellyfin, plex};
+
+#[path = "common/media_database.rs"]
+mod media_database;
 
 fn plex_database(path: &Path, with_size: bool, wal: bool) {
     let connection = Connection::open(path).unwrap();
@@ -80,7 +86,7 @@ fn plex_size_column_controls_pair_and_base_matches() {
     let temp = tempfile::tempdir().unwrap();
     let with_size = temp.path().join("with-size.db");
     plex_database(&with_size, true, false);
-    let index = plex::load(&with_size).unwrap();
+    let index = plex(&with_size).load().unwrap();
     assert_pair_and_base(
         &index,
         "/media/season/episode/movie.mkv",
@@ -99,7 +105,7 @@ fn plex_size_column_controls_pair_and_base_matches() {
 
     let without_size = temp.path().join("without-size.db");
     plex_database(&without_size, false, false);
-    let index = plex::load(&without_size).unwrap();
+    let index = plex(&without_size).load().unwrap();
     assert_pair_and_base(&index, "/media/season/episode/movie.mkv", 100, None);
     assert!(index.lookup("/media/season/episode/movie.mkv", 0).is_some());
 }
@@ -111,13 +117,13 @@ fn plex_without_tags_is_loaded_and_watched() {
     plex_database(&database, true, false);
     let connection = Connection::open(&database).unwrap();
     connection.execute_batch("DROP TABLE taggings;").unwrap();
-    let film = plex::load(&database).unwrap();
+    let film = plex(&database).load().unwrap();
     assert!(film.lookup("/media/season/episode/movie.mkv", 0).is_some());
-    let before = plex::fingerprint(&database).unwrap();
+    let before = plex(&database).fingerprint().unwrap();
     connection
         .execute_batch("DELETE FROM media_parts;")
         .unwrap();
-    assert_ne!(plex::fingerprint(&database).unwrap(), before);
+    assert_ne!(plex(&database).fingerprint().unwrap(), before);
 }
 
 #[test]
@@ -143,7 +149,7 @@ fn plex_loads_only_films_shows_seasons_and_episodes() {
             .unwrap();
     }
     drop(connection);
-    let index = plex::load(&database).unwrap();
+    let index = plex(&database).load().unwrap();
     for (id, expected) in [
         (2, Some("20")),
         (3, Some("20")),
@@ -164,7 +170,7 @@ fn jellyfin_size_column_controls_pair_and_base_matches() {
     let temp = tempfile::tempdir().unwrap();
     let with_size = temp.path().join("with-size.db");
     jellyfin_database(&with_size, true, false);
-    let index = jellyfin::load(&with_size).unwrap();
+    let index = jellyfin(&with_size).load().unwrap();
     assert_pair_and_base(
         &index,
         "/media/season/episode/movie.mkv",
@@ -183,7 +189,7 @@ fn jellyfin_size_column_controls_pair_and_base_matches() {
 
     let without_size = temp.path().join("without-size.db");
     jellyfin_database(&without_size, false, false);
-    let index = jellyfin::load(&without_size).unwrap();
+    let index = jellyfin(&without_size).load().unwrap();
     assert_pair_and_base(&index, "/media/season/episode/movie.mkv", 100, None);
     assert!(index.lookup("/media/season/episode/movie.mkv", 0).is_some());
 }
@@ -212,7 +218,7 @@ fn jellyfin_values_that_are_no_film_numbers_are_left_out() {
                     "DELETE FROM BaseItemProviders; INSERT INTO BaseItemProviders VALUES ('movie-id', '{provider}', '{value}');"
                 ))
                 .unwrap();
-            let ids = jellyfin::load(&database).unwrap().lookup(film, 100)?;
+            let ids = jellyfin(&database).load().unwrap().lookup(film, 100)?;
             ids.imdb.or(ids.tmdb).or(ids.tvdb)
         };
         assert_eq!(numbers_with(wrong), None);
@@ -225,7 +231,7 @@ fn plex_read_only_wal_database_loads() {
     let temp = tempfile::tempdir().unwrap();
     let database = temp.path().join("plex.db");
     plex_database(&database, true, true);
-    let index = read_only(&database, || plex::load(&database)).unwrap();
+    let index = read_only(&database, || plex(&database).load()).unwrap();
     assert_pair_and_base(
         &index,
         "/media/season/episode/movie.mkv",
@@ -239,7 +245,7 @@ fn jellyfin_read_only_wal_database_loads() {
     let temp = tempfile::tempdir().unwrap();
     let database = temp.path().join("jellyfin.db");
     jellyfin_database(&database, true, true);
-    let index = read_only(&database, || jellyfin::load(&database)).unwrap();
+    let index = read_only(&database, || jellyfin(&database).load()).unwrap();
     assert_pair_and_base(
         &index,
         "/media/season/episode/movie.mkv",
@@ -264,7 +270,7 @@ fn lookup_in_root_requires_full_path_and_matching_size() {
         )
         .unwrap();
     drop(connection);
-    let index = plex::load(&database).unwrap();
+    let index = plex(&database).load().unwrap();
     assert!(index.lookup_in_root(&root, "Film/x.mkv", 999).is_none());
     assert_eq!(
         index
@@ -345,7 +351,7 @@ fn truncated_databases_return_none() {
          INSERT INTO media_parts (file, media_item_id, size)
          SELECT printf('/media/%d.mkv', x), 10, 100 FROM cnt;",
     );
-    assert!(plex::load(&plex_path).is_none());
+    assert!(plex(&plex_path).load().is_err());
 
     let jellyfin_path = temp.path().join("jellyfin.db");
     jellyfin_database(&jellyfin_path, true, false);
@@ -362,7 +368,7 @@ fn truncated_databases_return_none() {
                 NULL, 100, 0
          FROM cnt;",
     );
-    assert!(jellyfin::load(&jellyfin_path).is_none());
+    assert!(jellyfin(&jellyfin_path).load().is_err());
 }
 
 #[test]
@@ -383,7 +389,7 @@ fn a_named_pipe_in_the_place_of_a_file_does_not_stop_the_reader() {
         .unwrap();
         let (sender, receiver) = mpsc::channel();
         thread::spawn(move || {
-            let found = plex::load(&database).is_some() || plex::fingerprint(&database).is_ok();
+            let found = plex(&database).load().is_ok() || plex(&database).fingerprint().is_ok();
             sender.send(found).unwrap();
         });
         let found = receiver.recv_timeout(Duration::from_secs(5));
@@ -398,7 +404,7 @@ fn locked_database_is_an_error() {
     plex_database(&database, true, false);
     let writer = Connection::open(&database).unwrap();
     writer.execute_batch("BEGIN EXCLUSIVE;").unwrap();
-    assert!(plex::load(&database).is_none());
+    assert!(plex(&database).load().is_err());
     drop(writer);
 }
 
@@ -458,15 +464,20 @@ fn a_table_without_end_is_stopped_by_the_time_limit() {
     drop(connection);
     make_endless(&database, "metadata_items");
     let started = Instant::now();
-    let result = plex::load_with_timeout(&database, Duration::from_secs(1));
-    assert!(result.is_none());
+    let database = MediaDatabase {
+        timeout: Duration::from_secs(1),
+        ..plex(&database)
+    };
+    assert_eq!(database.load().err(), Some(Unread::TooSlow));
     let elapsed = started.elapsed();
-    assert!(elapsed >= Duration::from_millis(500));
-    assert!(elapsed < Duration::from_secs(40));
+    assert!(elapsed >= database.timeout);
+    assert!(elapsed < Duration::from_secs(5));
+    assert_eq!(database.fingerprint(), Err(Unread::TooSlow));
+    assert!(started.elapsed() < elapsed + Duration::from_millis(500));
 }
 
 #[test]
-fn a_table_without_end_is_stopped_by_the_memory_limit() {
+fn a_table_without_end_is_stopped_by_the_number_of_videos() {
     let temp = tempfile::tempdir().unwrap();
     let plex_path = temp.path().join("plex.db");
     plex_database(&plex_path, true, false);
@@ -478,40 +489,75 @@ fn a_table_without_end_is_stopped_by_the_memory_limit() {
         .execute_batch("CREATE INDEX ids ON BaseItems (Id);")
         .unwrap();
     make_endless(&jellyfin_path, "BaseItems");
-    let started = Instant::now();
-    let limit = Duration::from_secs(90);
-    assert!(plex::load_with_timeout(&plex_path, limit).is_none());
-    assert!(jellyfin::load_with_timeout(&jellyfin_path, limit).is_none());
-    assert!(started.elapsed() < limit);
+    assert_eq!(plex(&plex_path).load().err(), Some(Unread::TooLarge));
+    let result = jellyfin(&jellyfin_path).load();
+    assert_eq!(result.err(), Some(Unread::TooLarge));
 }
 
 #[test]
-fn only_plain_tables_are_read() {
-    let endless = "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt) SELECT x";
-    let virtual_table =
-        "CREATE VIRTUAL TABLE media_parts USING fts4(file, media_item_id, size);".to_owned();
-    for change in [
-        format!(
-            "CREATE VIEW media_parts AS {endless} AS file, 10 AS media_item_id, 1 AS size FROM cnt;"
-        ),
-        "CREATE TABLE media_parts (file TEXT AS (hex(zeroblob(100))), media_item_id INTEGER, size INTEGER);".to_owned(),
-        "CREATE TABLE media_parts (file TEXT, media_item_id INTEGER, size INTEGER AS (1) STORED);".to_owned(),
-        format!(
-            "{virtual_table} PRAGMA writable_schema = ON; UPDATE sqlite_schema SET name = CAST(name || char(0) || 'x' AS TEXT) WHERE name = 'media_parts';"
-        ),
-        virtual_table,
-    ] {
-        let temp = tempfile::tempdir().unwrap();
-        let database = temp.path().join("plex.db");
-        plex_database(&database, true, false);
-        let connection = Connection::open(&database).unwrap();
-        connection
-            .execute_batch(&format!("DROP TABLE media_parts; {change}"))
-            .unwrap();
-        drop(connection);
-        let started = Instant::now();
-        let result = plex::load_with_timeout(&database, Duration::from_secs(10));
-        assert!(result.is_none(), "{change}");
-        assert!(started.elapsed() < Duration::from_secs(5), "{change}");
-    }
+fn a_reader_that_needs_too_much_memory_ends_alone() {
+    let temp = tempfile::tempdir().unwrap();
+    let database = temp.path().join("plex.db");
+    plex_database(&database, true, false);
+    Connection::open(&database)
+        .unwrap()
+        .execute_batch(
+            "WITH RECURSIVE cnt(x) AS (SELECT 2 UNION ALL SELECT x + 1 FROM cnt WHERE x < 1000000)
+             INSERT INTO metadata_items SELECT x, 1, NULL, 'tmdb://1' FROM cnt;",
+        )
+        .unwrap();
+    assert_eq!(plex(&database).load().err(), Some(Unread::TooLarge));
+}
+
+#[test]
+fn a_view_in_the_place_of_a_table_is_not_read() {
+    let temp = tempfile::tempdir().unwrap();
+    let database = temp.path().join("plex.db");
+    plex_database(&database, true, false);
+    Connection::open(&database)
+        .unwrap()
+        .execute_batch(
+            "DROP TABLE media_parts;
+             CREATE VIEW media_parts AS WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt)
+             SELECT x AS file, 10 AS media_item_id, 1 AS size FROM cnt;",
+        )
+        .unwrap();
+    assert_eq!(plex(&database).load().err(), Some(Unread::Broken));
+}
+
+#[test]
+fn a_generated_column_does_not_keep_the_database_from_being_read() {
+    let temp = tempfile::tempdir().unwrap();
+    let database = temp.path().join("jellyfin.db");
+    jellyfin_database(&database, true, false);
+    let before = jellyfin(&database).fingerprint();
+    Connection::open(&database)
+        .unwrap()
+        .execute_batch("ALTER TABLE BaseItems ADD COLUMN LowerPath TEXT AS (lower(Path)) VIRTUAL;")
+        .unwrap();
+    let index = jellyfin(&database).load().unwrap();
+    assert!(index.lookup("/media/season/episode/movie.mkv", 0).is_some());
+    assert_eq!(jellyfin(&database).fingerprint(), before);
+}
+
+#[test]
+fn numbers_keep_their_zeros_and_two_videos_with_one_name_get_none() {
+    let mut index = ProviderIndex::default();
+    let ids = |imdb: &str, tmdb: &str, tvdb: &str| ProviderIds {
+        imdb: Some(imdb.to_owned()),
+        tmdb: Some(tmdb.to_owned()),
+        tvdb: Some(tvdb.to_owned()),
+    };
+    let first = ids("tt00000001", "0000000000", "9999999999");
+    let second = ids("tt0000001", "1", "01");
+    index.add_video("/a/b/one.mkv", (&first).into(), 5);
+    index.add_video("/c/d/one.mkv", (&second).into(), 5);
+    assert_eq!(index.lookup("/a/b/one.mkv", 0), Some(first.clone()));
+    assert_eq!(index.lookup("/x/b/one.mkv", 5), Some(first));
+    assert_eq!(index.lookup("/c/d/one.mkv", 0), Some(second.clone()));
+    assert_eq!(index.lookup("/x/y/one.mkv", 5), None);
+    index.add_video("/a/b/two.mkv", (&second).into(), 5);
+    assert_eq!(index.lookup("/x/y/two.mkv", 5), Some(second.clone()));
+    index.add_video("/c/d/two.mkv", (&second).into(), 5);
+    assert_eq!(index.lookup("/x/y/two.mkv", 5), None);
 }
