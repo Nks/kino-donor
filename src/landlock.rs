@@ -1,6 +1,6 @@
 use std::fmt;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use landlock::{
     ABI, Access, AccessFs, AccessNet, BitFlags, CompatLevel, Compatible, LandlockStatus, NetPort,
@@ -62,6 +62,14 @@ struct PathRule {
 }
 
 pub fn enforce(policy: &Policy, mode: LandlockMode) -> io::Result<Enforced> {
+    enforce_with_output(policy, None, mode)
+}
+
+pub fn enforce_with_output(
+    policy: &Policy,
+    output: Option<&Path>,
+    mode: LandlockMode,
+) -> io::Result<Enforced> {
     if mode == LandlockMode::Off {
         return Ok(Enforced {
             disabled: true,
@@ -94,6 +102,11 @@ pub fn enforce(policy: &Policy, mode: LandlockMode) -> io::Result<Enforced> {
             | AccessFs::MakeDir
             | AccessFs::RemoveFile
             | AccessFs::RemoveDir,
+        &mut skipped,
+    );
+    let output = open_paths(
+        output.map(Path::to_path_buf).as_slice(),
+        AccessFs::WriteFile | AccessFs::Truncate | AccessFs::MakeReg,
         &mut skipped,
     );
     let write_files = open_paths(
@@ -129,6 +142,9 @@ pub fn enforce(policy: &Policy, mode: LandlockMode) -> io::Result<Enforced> {
         created = add_path_rule(created, rule, mode, &mut skipped)?;
     }
     for rule in write {
+        created = add_path_rule(created, rule, mode, &mut skipped)?;
+    }
+    for rule in output {
         created = add_path_rule(created, rule, mode, &mut skipped)?;
     }
     for rule in write_files {

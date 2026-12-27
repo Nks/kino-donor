@@ -33,7 +33,7 @@ impl log::Log for SandboxLines {
 
     fn log(&self, record: &log::Record) {
         let line = record.args().to_string();
-        if record.level() == log::Level::Warn && line.contains("sandbox") {
+        if record.level() == log::Level::Warn && line.contains("media sandbox") {
             SANDBOX_LINES.lock().unwrap().push(line);
         }
     }

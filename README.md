@@ -100,7 +100,7 @@ A new rule works at once: the agent refuses every new request for a hidden file.
 - The hub also sees your IP address, your speed and when you are online.
 - The container has no root rights, no shell, and limits for memory, CPU and processes.
 - On Linux 5.13 and later, the kernel (Landlock) also limits which files the agent can open. From 6.7 it limits the TCP ports too.
-- `ffmpeg` and `ffprobe` read the film files. They run without network and without your token.
+- `ffmpeg` and `ffprobe` read the film files. They run without network, and the agent does not give them your token. Landlock also keeps them away from the token file and all your other files. Without Landlock, a film that takes over one of them could read these files and send them to the hub as subtitles.
 
 ### What this does not protect against
 

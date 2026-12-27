@@ -157,7 +157,9 @@ A call only means "look now". The agent throws away what is in it, and starts a 
 | --- | --- | --- |
 | `SUB_TIMEOUT_MAX_SEC` | `3600` | Longest time to take subtitles out of one film, at least 90. |
 | `SUB_MIN_READ_MBYTES_PER_SEC` | `30` | Expected speed of your disk in MB/s, at least 1. A lower value gives large films more time. |
-| `SUB_FAIL_RETRY_SEC` | `1800` | Wait before a film without a result is tried again, at least 60. The wait is longer after a long run. |
+| `SUB_FAIL_RETRY_SEC` | `1800` | Wait before a film without a result is tried again, at least 60. The wait is longer after a long run. If `ffprobe` ran out of time, the wait is only ten times `PROBE_TIMEOUT_SEC`. |
+
+A subtitle request can read the whole film from your disk, each time. The speed limit and the traffic limits count only what is sent. The agent reads one film at a time for this.
 
 ## Connection
 
@@ -176,7 +178,7 @@ All waits have a random part, so that not all donors come back at the same momen
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `PARANOID_MODE` | `false` | Checks at the start and every 30 seconds that the agent is cut off from your network, and stops it if not. It needs one of the setups in [paranoid mode](paranoid.md). |
-| `LANDLOCK` | `auto` | `auto` uses what the kernel offers. `require` does not start without limits for files and TCP. `off` switches it off. |
+| `LANDLOCK` | `auto` | `auto` uses what the kernel offers. `require` does not start without limits for files and TCP. `off` switches it off. Without Landlock, a fault in `ffmpeg` or `ffprobe` could read every file that the agent can read, also the token and hidden films. |
 | `ALLOW_ROOT` | `false` | Allows the agent to run as root. |
 | `CHILD_MEMORY_LIMIT_MB` | `512`; Compose: `320` | Memory limit for `ffmpeg` and `ffprobe`, at least 64. |
 

@@ -260,12 +260,13 @@ fn allow_when(
 }
 
 fn rule(conditions: Vec<SeccompCondition>) -> Result<SeccompRule, String> {
-    SeccompRule::new(conditions).map_err(|_| "seccomp rule could not be built".to_owned())
+    SeccompRule::new(conditions)
+        .map_err(|error| format!("seccomp rule could not be built: {error}"))
 }
 
 fn condition(arg_index: u8, op: SeccompCmpOp, value: u64) -> Result<SeccompCondition, String> {
     SeccompCondition::new(arg_index, SeccompCmpArgLen::Dword, op, value)
-        .map_err(|_| "seccomp condition could not be built".to_owned())
+        .map_err(|error| format!("seccomp condition could not be built: {error}"))
 }
 
 fn none_of(arg_index: u8, flags: i32) -> Result<SeccompCondition, String> {
@@ -278,7 +279,7 @@ fn none_of(arg_index: u8, flags: i32) -> Result<SeccompCondition, String> {
 
 fn null_pointer(arg_index: u8) -> Result<SeccompCondition, String> {
     SeccompCondition::new(arg_index, SeccompCmpArgLen::Qword, SeccompCmpOp::Eq, 0)
-        .map_err(|_| "seccomp condition could not be built".to_owned())
+        .map_err(|error| format!("seccomp condition could not be built: {error}"))
 }
 
 fn install_seccomp(
@@ -288,10 +289,10 @@ fn install_seccomp(
     match_action: SeccompAction,
 ) -> Result<(), String> {
     let filter = SeccompFilter::new(rules, default_action, match_action, arch)
-        .map_err(|_| "seccomp filter could not be built".to_owned())?;
+        .map_err(|error| format!("seccomp filter could not be built: {error}"))?;
     let program = BpfProgram::try_from(filter)
-        .map_err(|_| "seccomp filter could not be compiled".to_owned())?;
+        .map_err(|error| format!("seccomp filter could not be compiled: {error}"))?;
     seccompiler::apply_filter(&program)
-        .map_err(|_| "seccomp filter could not be applied".to_owned())?;
+        .map_err(|error| format!("seccomp filter could not be applied: {error}"))?;
     Ok(())
 }

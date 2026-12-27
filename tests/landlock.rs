@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::OnceLock;
 
-use kino_donor::landlock::{Enforced, LandlockMode, Policy, enforce};
+use kino_donor::landlock::{Enforced, LandlockMode, Policy, enforce, enforce_with_output};
 use tempfile::tempdir;
 
 const CHILD_ENV: &str = "KINO_DONOR_LANDLOCK_CHILD";
@@ -213,6 +213,21 @@ fn landlock_write_path_can_be_written() {
     let output = run_child(
         "write_ok",
         &[(WRITE_DIR_ENV, write_dir.to_string_lossy().into_owned())],
+    );
+    assert_child(&output);
+}
+
+#[test]
+fn landlock_output_folder_takes_new_files_only() {
+    let directory = tempdir().unwrap();
+    fs::write(directory.path().join("old.txt"), b"old").unwrap();
+    fs::create_dir(directory.path().join("folder")).unwrap();
+    let output = run_child(
+        "output",
+        &[(
+            WRITE_DIR_ENV,
+            directory.path().to_string_lossy().into_owned(),
+        )],
     );
     assert_child(&output);
 }
@@ -456,6 +471,7 @@ fn child() {
         "outside" => child_outside(),
         "read_only" => child_read_only(),
         "write_ok" => child_write_ok(),
+        "output" => child_output(),
         "exec_denied" => child_exec_denied(),
         "read_exec_denied" => child_read_exec_denied(),
         "write_exec_denied" => child_write_exec_denied(),
@@ -545,6 +561,31 @@ fn child_write_ok() {
     assert_eq!(fs::read(&renamed).unwrap(), b"created");
     fs::remove_file(&renamed).unwrap();
     println!("landlock-ok: write_ok {enforced}");
+}
+
+fn child_output() {
+    let output = path_var(WRITE_DIR_ENV);
+    let enforced =
+        enforce_with_output(&Policy::default(), Some(&output), LandlockMode::Auto).unwrap();
+    let expected = kernel_expectation();
+    assert_flags(&enforced, expected);
+    let created = output.join("created.txt");
+    for text in ["first", "second"] {
+        fs::write(&created, text).unwrap();
+    }
+    for (what, refused) in [
+        ("read a file", fs::read(output.join("old.txt")).is_err()),
+        ("list the folder", fs::read_dir(&output).is_err()),
+        ("make a folder", fs::create_dir(output.join("new")).is_err()),
+        (
+            "remove a folder",
+            fs::remove_dir(output.join("folder")).is_err(),
+        ),
+        ("remove a file", fs::remove_file(&created).is_err()),
+    ] {
+        assert_eq!(refused, expected.files, "{what}");
+    }
+    println!("landlock-ok: output {enforced}");
 }
 
 fn child_exec_denied() {

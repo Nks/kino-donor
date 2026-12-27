@@ -12,6 +12,8 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::io::Errno;
 use rustix::process::{Resource, Rlimit, setrlimit};
 use rustix::rand::GetRandomFlags;
 
@@ -25,7 +27,6 @@ const REAP_WAIT: Duration = Duration::from_secs(3);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
     pub memory_mb: u64,
-    pub cpu_seconds: Option<u64>,
     pub file_size_bytes: u64,
     pub max_open_files: u32,
 }
@@ -34,7 +35,6 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             memory_mb: 512,
-            cpu_seconds: None,
             file_size_bytes: 6 * 1024 * 1024,
             max_open_files: 64,
         }
@@ -53,16 +53,28 @@ pub struct ChildSpec<'a> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChildOutput {
+    pub status: ExitStatus,
     pub status_ok: bool,
     pub set_up_failed: bool,
     pub stdout: Vec<u8>,
     pub stderr_tail: String,
 }
 
+impl ChildOutput {
+    pub fn why_it_failed(&self) -> String {
+        let message = self.stderr_tail.trim();
+        if message.is_empty() {
+            self.status.to_string()
+        } else {
+            message.to_owned()
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChildError {
     Timeout,
-    Spawn,
+    Spawn(Errno),
     OutputTooLarge,
     Stopped,
 }
@@ -121,16 +133,13 @@ pub fn run(
     landlock: LandlockMode,
     is_stopped: &dyn Fn() -> bool,
 ) -> Result<ChildOutput, ChildError> {
-    let deadline = Instant::now()
-        .checked_add(spec.timeout)
-        .unwrap_or_else(Instant::now);
-    let cpu_seconds = spec
-        .limits
-        .cpu_seconds
-        .unwrap_or_else(|| spec.timeout.as_secs().max(1));
+    let started = Instant::now();
+    let deadline = started.checked_add(spec.timeout).unwrap_or(started);
     let mut mark = [0u8; 16];
-    if rustix::rand::getrandom(&mut mark, GetRandomFlags::empty()) != Ok(mark.len()) {
-        return Err(ChildError::Spawn);
+    let filled =
+        rustix::rand::getrandom(&mut mark, GetRandomFlags::empty()).map_err(ChildError::Spawn)?;
+    if filled != mark.len() {
+        return Err(ChildError::Spawn(Errno::IO));
     }
     let mark = format!("{:032x}", u128::from_ne_bytes(mark));
     let mut cmd = Command::new(sandbox_exe());
@@ -142,7 +151,7 @@ pub fn run(
     cmd.arg("--memory-mb");
     cmd.arg(spec.limits.memory_mb.to_string());
     cmd.arg("--cpu-seconds");
-    cmd.arg(cpu_seconds.to_string());
+    cmd.arg(spec.timeout.as_secs().max(1).to_string());
     cmd.arg("--file-size-bytes");
     cmd.arg(spec.limits.file_size_bytes.to_string());
     cmd.arg("--nofile");
@@ -161,10 +170,10 @@ pub fn run(
     cmd.stderr(Stdio::piped());
     cmd.env_clear();
     cmd.process_group(0);
-    let mut child = cmd.spawn().map_err(|_| ChildError::Spawn)?;
+    let mut child = cmd.spawn().map_err(|error| not_started(&error))?;
     let (Some(stdout_pipe), Some(stderr_pipe)) = (child.stdout.take(), child.stderr.take()) else {
         reap(child);
-        return Err(ChildError::Spawn);
+        return Err(ChildError::Spawn(Errno::PIPE));
     };
     set_nonblocking(&stdout_pipe);
     set_nonblocking(&stderr_pipe);
@@ -175,9 +184,9 @@ pub fn run(
         .spawn(move || read_stdout(stdout_pipe, spec.max_stdout, &stdout_overflow, deadline));
     let stdout_handle = match stdout_reader {
         Ok(handle) => handle,
-        Err(_) => {
+        Err(error) => {
             reap(child);
-            return Err(ChildError::Spawn);
+            return Err(not_started(&error));
         }
     };
     let stderr_reader = thread::Builder::new()
@@ -185,15 +194,16 @@ pub fn run(
         .spawn(move || read_stderr(stderr_pipe, deadline));
     let stderr_handle = match stderr_reader {
         Ok(handle) => handle,
-        Err(_) => {
+        Err(error) => {
             reap(child);
-            return Err(ChildError::Spawn);
+            return Err(not_started(&error));
         }
     };
     let mut timed_out = false;
     let mut stopped = false;
     while !overflow.load(Ordering::Relaxed) && matches!(child.try_wait(), Ok(None)) {
-        if Instant::now() >= deadline {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
             timed_out = true;
             break;
         }
@@ -201,7 +211,12 @@ pub fn run(
             stopped = true;
             break;
         }
-        thread::sleep(Duration::from_millis(10));
+        let pause = if started.elapsed() < Duration::from_secs(1) {
+            Duration::from_millis(10)
+        } else {
+            Duration::from_millis(100)
+        };
+        thread::sleep(pause.min(left));
     }
     let status = reap(child);
     if stopped {
@@ -221,11 +236,16 @@ pub fn run(
     let stderr_tail = String::from_utf8_lossy(&stderr_tail);
     let set_up_error = stderr_tail.strip_suffix(&format!("{mark}\n"));
     Ok(ChildOutput {
+        status,
         status_ok: status.success(),
         set_up_failed: set_up_error.is_some(),
         stdout,
         stderr_tail: set_up_error.unwrap_or(&stderr_tail).to_owned(),
     })
+}
+
+fn not_started(error: &std::io::Error) -> ChildError {
+    ChildError::Spawn(Errno::from_io_error(error).unwrap_or(Errno::IO))
 }
 
 fn reap(mut child: Child) -> Option<ExitStatus> {
@@ -280,7 +300,6 @@ fn enter(args: &[OsString]) -> Result<Infallible, String> {
         mut memory_mb,
         mut file_size_bytes,
         mut max_open_files,
-        ..
     } = Limits::default();
     let mut cpu_seconds: u64 = 20;
     let mut parent_pid: Option<i32> = None;
@@ -388,6 +407,18 @@ fn set_limit(resource: Resource, value: u64) -> Result<(), rustix::io::Errno> {
     )
 }
 
+fn wait_for_data(pipe: &impl AsFd, deadline: Instant) -> bool {
+    let left = deadline.saturating_duration_since(Instant::now());
+    let Ok(limit) = Timespec::try_from(left) else {
+        return false;
+    };
+    !left.is_zero()
+        && matches!(
+            poll(&mut [PollFd::new(pipe, PollFlags::IN)], Some(&limit)),
+            Ok(_) | Err(Errno::INTR)
+        )
+}
+
 fn read_stdout(
     mut pipe: ChildStdout,
     max_stdout: usize,
@@ -409,10 +440,9 @@ fn read_stdout(
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                if Instant::now() >= deadline {
+                if !wait_for_data(&pipe, deadline) {
                     break;
                 }
-                thread::sleep(Duration::from_millis(5));
             }
             Err(_) => break,
         }
@@ -437,10 +467,9 @@ fn read_stderr(mut pipe: ChildStderr, deadline: Instant) -> Vec<u8> {
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                if Instant::now() >= deadline {
+                if !wait_for_data(&pipe, deadline) {
                     break;
                 }
-                thread::sleep(Duration::from_millis(5));
             }
             Err(_) => break,
         }
@@ -459,10 +488,9 @@ fn apply_landlock(
     let policy = crate::landlock::Policy {
         read: libraries.to_vec(),
         execute,
-        write: out_dir.map(Path::to_path_buf).into_iter().collect(),
         ..Default::default()
     };
-    crate::landlock::enforce(&policy, mode)
+    crate::landlock::enforce_with_output(&policy, out_dir, mode)
         .map(|_| ())
         .map_err(|error| error.to_string())
 }

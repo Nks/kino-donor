@@ -655,6 +655,150 @@ fn dispatch_linked_subtitle_folder_checks_the_linked_path() {
 }
 
 #[test]
+fn dispatch_every_error_reply_counts_as_traffic() {
+    let temp = tempfile::tempdir().unwrap();
+    let app = single_file_app(&temp, "movie.mkv", b"abcdef".to_vec(), false, None);
+    for (line, error) in [
+        (&b"junk"[..], "invalid_command"),
+        (br#"{"op":"dance"}"#, "unknown_op"),
+        (br#"{"op":"range","path":"movie.mkv"}"#, "invalid_range"),
+        (
+            br#"{"op":"extract_subs","path":"movie.mkv","max_bytes":0}"#,
+            "invalid_max_bytes",
+        ),
+        (
+            br#"{"op":"range","path":"gone.mkv","start":0,"end":1}"#,
+            "not_allowed",
+        ),
+    ] {
+        let before = app.usage.snapshot().day_bytes;
+        let mut output = Vec::new();
+        handle_line(&app, &mut output, line, &|_| {}).unwrap();
+        let expected = format!("{{\"ok\": false, \"error\": \"{error}\"}}\n");
+        assert_eq!(String::from_utf8_lossy(&output), expected);
+        let counted = app.usage.snapshot().day_bytes - before;
+        assert_eq!(counted, expected.len() as u64, "{error}");
+    }
+}
+
+#[test]
+fn dispatch_a_system_error_is_refused_and_its_cause_is_logged() {
+    let _guard = capture_access();
+    let temp = tempfile::tempdir().unwrap();
+    let app = single_file_app(&temp, "broken-disk.mkv", b"abcdef".to_vec(), false, None);
+    let film = temp.path().join("movies/broken-disk.mkv");
+    let warnings = |target: &str| {
+        fs::remove_file(&film).unwrap();
+        std::os::unix::fs::symlink(target, &film).unwrap();
+        let mut output = Vec::new();
+        let command = range_command("broken-disk.mkv", 0, 2);
+        handle_line(&app, &mut output, &command, &|_| {}).unwrap();
+        assert_eq!(output, b"{\"ok\": false, \"error\": \"not_allowed\"}\n");
+        let mut records = CAPTURE_LOGGER.records.lock().unwrap();
+        records.retain(|record| record.contains("broken-disk.mkv"));
+        std::mem::take(&mut *records)
+    };
+    let logged = warnings(&"x".repeat(300));
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    assert!(logged[0].contains("(os error 36)"), "{logged:?}");
+    assert!(warnings("broken-disk.mkv").is_empty());
+    assert!(warnings("../../outside.mkv").is_empty());
+}
+
+fn sidecar_texts(app: &App, film: &str) -> Vec<String> {
+    let mut output = Vec::new();
+    handle_line(app, &mut output, &subs_command(film), &|_| {}).unwrap();
+    let reply: Value = serde_json::from_slice(&output).unwrap();
+    let mut texts: Vec<String> = reply["tracks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|track| {
+            STANDARD
+                .decode(track["data_b64"].as_str().unwrap())
+                .unwrap()
+        })
+        .map(|data| String::from_utf8(data).unwrap())
+        .collect();
+    texts.sort();
+    texts
+}
+
+#[test]
+fn dispatch_a_hidden_subtitle_of_the_film_is_never_read() {
+    let temp = tempfile::tempdir().unwrap();
+    let app = single_file_app(&temp, "Film/film.mkv", b"abcdef".to_vec(), false, None);
+    let movies = temp.path().join("movies");
+    let link = std::os::unix::fs::symlink::<&str, std::path::PathBuf>;
+    fs::write(movies.join("Film/other.mkv"), b"other").unwrap();
+    for (path, text) in [
+        ("Film/film.en.srt", "beside"),
+        ("pool/linked.srt", "linked"),
+        ("Film/Subs/film.fr.srt", "folder"),
+        ("store/film.it.srt", "linked folder"),
+    ] {
+        fs::create_dir_all(movies.join(path).parent().unwrap()).unwrap();
+        fs::write(movies.join(path), text).unwrap();
+    }
+    link("../pool/linked.srt", movies.join("Film/film.ru.srt")).unwrap();
+    link("../store", movies.join("Film/Sub")).unwrap();
+    let all = ["beside", "folder", "linked", "linked folder"];
+    assert_eq!(sidecar_texts(&app, "Film/film.mkv"), all);
+    for (ignore, rule, hidden) in [
+        (".kinoignore", "film.en.srt", "beside"),
+        ("Film/.kinoignore", "/film.en.srt", "beside"),
+        (".kinoignore", "film.ru.srt", "linked"),
+        (".kinoignore", "/pool/linked.srt", "linked"),
+        (".kinoignore", "pool/", "linked"),
+        ("pool/.kinoignore", "", "linked"),
+        (".kinoignore", "film.fr.srt", "folder"),
+        (".kinoignore", "/Film/Subs/", "folder"),
+        ("Film/Subs/.kinoignore", "", "folder"),
+        ("Film/.kinoignore", "/Sub/film.it.srt", "linked folder"),
+        ("Film/.kinoignore", "/Sub/", "linked folder"),
+        (".kinoignore", "/store/film.it.srt", "linked folder"),
+        (".kinoignore", "store/", "linked folder"),
+        ("store/.kinoignore", "", "linked folder"),
+    ] {
+        fs::write(movies.join(ignore), rule).unwrap();
+        let left: Vec<_> = all.into_iter().filter(|text| *text != hidden).collect();
+        assert_eq!(
+            sidecar_texts(&app, "Film/film.mkv"),
+            left,
+            "{ignore}: {rule}"
+        );
+        fs::remove_file(movies.join(ignore)).unwrap();
+    }
+    drop(app);
+    for (rules, left) in [
+        ("film.en.srt,Subs", &["linked", "linked folder"][..]),
+        ("pool,store", &["beside", "folder"][..]),
+    ] {
+        let app = build_app(
+            &movies,
+            &temp.path().join("tv"),
+            temp.path(),
+            rules,
+            false,
+            None,
+        );
+        let mut index = Index::new();
+        index.insert(
+            Kind::Movies,
+            "Film/film.mkv",
+            Entry {
+                size: 6,
+                mtime_ns: 0,
+                offset: 0,
+                probe_failed: false,
+            },
+        );
+        app.index.store(index);
+        assert_eq!(sidecar_texts(&app, "Film/film.mkv"), left, "{rules}");
+    }
+}
+
+#[test]
 fn dispatch_failed_subtitle_send_counts_only_accepted_bytes() {
     let temp = tempfile::tempdir().unwrap();
     let app = single_file_app(&temp, "movie.mkv", b"abcdef".to_vec(), false, None);
@@ -699,7 +843,7 @@ static ACCESS_LOG_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 impl log::Log for CaptureLogger {
     fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-        metadata.level() == log::Level::Info
+        metadata.level() <= log::Level::Info
     }
 
     fn log(&self, record: &log::Record<'_>) {
