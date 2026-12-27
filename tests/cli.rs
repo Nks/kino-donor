@@ -1082,3 +1082,27 @@ fn relay_locks_itself_in_and_takes_64_connections() {
     thread::sleep(Duration::from_millis(300));
     assert_eq!(drop_refused(), 64);
 }
+
+#[test]
+fn check_config_names_state_files_that_the_agent_cannot_use() {
+    let mut fixture = Fixture::new();
+    let token = [("DONOR_TOKEN", "check-token")];
+    let closed = fixture.state.join("usage.json");
+    fs::write(&closed, "{}").unwrap();
+    let good = text(&fixture.output(&["check-config"], &token).stdout);
+    assert!(good.ends_with("\nrun would start\n"), "{good}");
+    assert!(!good.contains("down --volumes"), "{good}");
+    set_mode(&closed, 0o000);
+    let unreadable = text(&fixture.output(&["check-config"], &token).stdout);
+    fixture.state = "/kino-old-state".into();
+    let of_another_user = text(&fixture.output(&["check-config"], &token).stdout);
+    for (shown, file) in [
+        (unreadable, closed.to_str().unwrap()),
+        (of_another_user, "/kino-old-state/catalog.v1.jsonl"),
+    ] {
+        assert!(shown.contains(&format!("cannot use {file}: ")), "{shown}");
+        assert!(shown.contains("`docker compose down --volumes`"), "{shown}");
+        assert!(!shown.ends_with("\nrun would start\n"), "{shown}");
+    }
+    assert_eq!(fs::read_dir("/kino-old-state").unwrap().count(), 1);
+}

@@ -217,7 +217,7 @@ In the access log, `closed_by_hub` is normal: players close the connection when 
 | Command | Codes |
 | --- | --- |
 | `run` (the default) | 0: stopped normally. 1: cannot start, or `PARANOID_MODE` stopped it. 2: wrong setting. |
-| `check-config` | 0: the agent would start. 1: it would not. |
+| `check-config` | 0: the agent would start. 1: it would not. It also warns about old files in `STATE_DIR` that the user of the agent cannot use. |
 | `check-isolation` | 0: no `FAIL`. 1: at least one. 2: wrong setting. |
 | `scan` | 0: everything could be read. 1: something could not. 2: wrong setting. |
 | `pause`, `resume`, `stats` | 0: done. 1: failed. 2: wrong setting. |

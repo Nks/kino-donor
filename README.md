@@ -43,6 +43,8 @@ You need Linux (amd64 or arm64), Docker with Compose, and a donor token.
    docker compose run --rm kino-donor check-config
    ```
 
+   The container runs as user 1000. If that user cannot read your library, change `user:` in `compose.yaml` and the owner of `donor_token.txt`. `ls -ln` shows the owner of a folder as numbers.
+
 4. See what would be published. Nothing is sent yet.
 
    ```sh
@@ -54,8 +56,6 @@ You need Linux (amd64 or arm64), Docker with Compose, and a donor token.
    ```sh
    docker compose up -d
    ```
-
-The container runs as user 1000. If that user cannot read your library, change `user:` in `compose.yaml` and the owner of `donor_token.txt`. `ls -ln` shows the owner of a folder as numbers.
 
 If there is no released image yet, [build it yourself](#build-it-yourself).
 
@@ -118,7 +118,7 @@ First look at the log: `docker compose logs kino-donor`.
 
 - **No films, or too few.** Mount the disk, then run `docker compose restart kino-donor`. If that does not help, run `scan`: the user may not be able to read the files.
 - **No list at the hub yet.** The first scan is slow, because it reads the details of every film. The log says `Published catalog` when the list is sent.
-- **The container restarts all the time.** The log names the wrong setting, or says that the state cannot be opened. Then `/state` must be writable for `user:`.
+- **The container restarts all the time.** The log names the wrong setting, or says that the state cannot be opened or read. After a change of `user:`, remove the state of the old user with `docker compose down --volumes`. This also resets the traffic counters and a pause.
 - **401 or 403.** The hub refuses the token. Correct `donor_token.txt`, then run `docker compose up -d --force-recreate`.
 - **`not_connected` in `stats`.** The hub cannot be reached. The agent keeps trying by itself.
 - **`offline` in `stats`.** You paused it, or a setting stopped it. The [reason](docs/settings.md#states-in-stats) stands beside it.
