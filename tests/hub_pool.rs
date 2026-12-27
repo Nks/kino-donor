@@ -63,6 +63,7 @@ fn pool_state_counts_a_batch_as_one_failure_and_probes_once() {
     assert_eq!(state.wanted(probe_time), 1);
     let probe = try_start_connect(&mut state, probe_time).unwrap();
     assert!(probe.is_probe());
+    assert_eq!(state.wanted(probe_time), 0);
     assert!(state.connect_succeeded(probe_time, probe));
     assert_eq!(state.phase(probe_time), PoolPhase::Probing);
     assert_eq!(state.failures(), 1);
