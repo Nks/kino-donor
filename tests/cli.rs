@@ -309,7 +309,7 @@ fn check_config_agrees_with_run_about_starting() {
             "CA file",
             vec![("HUB_CA_FILE", missing)],
             false,
-            "would not start: hub TLS",
+            "would not start: hub TLS: HUB_CA_FILE /nonexistent/path: No such file",
         ),
         (
             "read-only state",
@@ -362,6 +362,24 @@ fn check_config_agrees_with_run_about_starting() {
         for path in [&fixture.movies, &fixture.state] {
             set_mode(path, 0o700);
         }
+    }
+}
+
+#[test]
+fn run_names_a_ca_file_that_it_cannot_use() {
+    let fixture = Fixture::new();
+    let empty = fixture.tmp.join("empty.pem");
+    fs::write(&empty, "").unwrap();
+    let empty = empty.to_str().unwrap();
+    for (path, reason) in [
+        ("/nonexistent/path", "No such file"),
+        (empty, "no certificate"),
+    ] {
+        let extra = [("DONOR_TOKEN", "check-token"), ("HUB_CA_FILE", path)];
+        let run = fixture.output(&["run"], &extra);
+        assert_eq!(run.status.code(), Some(1), "{run:?}");
+        let expected = format!("could not initialize hub TLS: HUB_CA_FILE {path}: {reason}");
+        assert!(text(&run.stderr).contains(&expected), "{run:?}");
     }
 }
 

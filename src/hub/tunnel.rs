@@ -48,11 +48,16 @@ impl TlsSetup {
         let root_store = match cfg.hub_ca_file.as_ref() {
             Some(path) => {
                 let mut root_store = RootCertStore::empty();
-                let certs = load_ca_certificates(path)?;
+                let certs = load_ca_certificates(path).map_err(|error| {
+                    io::Error::new(
+                        error.kind(),
+                        format!("HUB_CA_FILE {}: {error}", path.display()),
+                    )
+                })?;
                 if certs.is_empty() {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
-                        "HUB_CA_FILE contains no certificates",
+                        format!("HUB_CA_FILE {}: no certificate in it", path.display()),
                     ));
                 }
                 for cert in &certs {
