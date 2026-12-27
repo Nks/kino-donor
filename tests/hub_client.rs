@@ -1808,3 +1808,25 @@ fn hub_that_does_not_take_a_connection_is_left_after_15_seconds() {
     assert!(matches!(result, Err(HubError::Transport(_))), "{result:?}");
     assert!(took >= Duration::from_secs(14), "{took:?}");
 }
+
+#[test]
+fn hub_that_does_not_read_the_catalog_is_left_after_some_minutes() {
+    let hub = TcpListener::bind("127.0.0.1:0").unwrap();
+    let catalog = tempfile::NamedTempFile::new().unwrap();
+    let publish = Publish {
+        path: catalog.path().to_owned(),
+        len: 256 * 1024 * 1024,
+        sha256: "abc".to_owned(),
+        items: 0,
+    };
+    catalog.as_file().set_len(publish.len).unwrap();
+    let upload = move |client: &HubClient| {
+        client
+            .heartbeat(&Heartbeat::default(), Some(&publish))
+            .map(drop)
+    };
+    let answers = asked_in_the_background(hub.local_addr().unwrap().port(), upload);
+    let (result, took) = answers.recv_timeout(Duration::from_secs(400)).unwrap();
+    assert!(matches!(result, Err(HubError::Transport(_))), "{result:?}");
+    assert!(took >= Duration::from_secs(55), "{took:?}");
+}
