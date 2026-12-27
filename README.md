@@ -17,7 +17,59 @@ Add the flake to your inputs and include `kino-donor` in the arguments to your
 inputs.kino-donor.url = "github:GaMeRaM/kino-donor/feat/nix-flake";
 ```
 
-Add this module to your `nixosSystem.modules` list.
+For a service that starts at boot, add the module and its configuration to
+the `modules` list in `nixpkgs.lib.nixosSystem`.
+
+```nix
+modules = [
+  kino-donor.nixosModules.default
+  {
+    services.kino-donor = {
+      enable = true;
+      tokenFile = "/run/secrets/kino-donor";
+      moviesDir = "/srv/media/movies";
+      tvDir = "/srv/media/tv";
+      extraGroups = [ "media" ];
+      pledgedMbps = 100;
+      maxActiveTransfers = 8;
+      dailyLimitGB = 0;
+      monthlyLimitGB = 0;
+      settings = {
+        TZ = "Asia/Yekaterinburg";
+        LANDLOCK = "require";
+      };
+    };
+  }
+];
+```
+
+**Enabling the service starts sharing immediately.** Review your library
+with the CLI below first. Both directories must exist. Give the
+`kino-donor` user read and traversal access, for example through an existing
+`media` group. The service mounts both directories read-only.
+
+Set `tokenFile` to an absolute string path outside the Nix store. A root-only
+file works. With sops-nix or agenix, use `config.sops.secrets.kino-donor.path`
+or `config.age.secrets.kino-donor.path` in your configuration module.
+Systemd loads the token at startup. Restart the service after rotating it.
+
+Use `settings` for additional [environment variables](docs/settings.md),
+including `ACTIVE_HOURS`, `EXCLUDE_DIRS`, `PLEX_DB` and `JELLYFIN_DB`.
+Values can be strings, numbers or booleans. Keep secrets out of `settings`.
+Systemd manages persistent state in `/var/lib/kino-donor` and temporary files
+in `/run/kino-donor`.
+
+```sh
+journalctl -u kino-donor -f
+sudo -u kino-donor env STATE_DIR=/var/lib/kino-donor TMPDIR=/run/kino-donor kino-donor stats
+```
+
+Use the same command with `pause` or `resume` in place of `stats`.
+
+#### CLI only
+
+To install just the CLI on x86_64 or aarch64 Linux, add this module to the
+list instead. The package includes FFmpeg and FFprobe.
 
 ```nix
 ({ pkgs, ... }: {
@@ -27,9 +79,7 @@ Add this module to your `nixosSystem.modules` list.
 })
 ```
 
-This installs the CLI with FFmpeg and FFprobe on x86_64 and aarch64 Linux.
-It does not start the agent. Run it as a user with read access to your
-library. Keep the token file private and outside the Nix store.
+Run it as a user with read access to your library.
 
 ```sh
 export DONOR_TOKEN_FILE="$HOME/.config/kino-donor/token"

@@ -4,7 +4,7 @@
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
   outputs =
-    { nixpkgs, ... }:
+    { self, nixpkgs, ... }:
     let
       systems = [
         "x86_64-linux"
@@ -12,6 +12,11 @@
       ];
     in
     {
+      nixosModules.default = import ./nixos.nix self;
+      checks = nixpkgs.lib.genAttrs systems (system: {
+        service = nixpkgs.legacyPackages.${system}.testers.runNixOSTest (import ./test.nix self);
+      });
+
       packages = nixpkgs.lib.genAttrs systems (
         system:
         let
