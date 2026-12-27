@@ -84,7 +84,7 @@ pub fn check_config() -> ExitCode {
     ] {
         lines.push(verdict(name, path, "readable", &readable(kind, path)));
     }
-    let state = writable(&config.state_dir).and_then(|()| match Usage::peek(&config)? {
+    let state = writable(&config.state_dir).and_then(|()| match Usage::peek(&config) {
         (usage, Some(error)) if usage.blocked() == Some(PauseReason::StateUnwritable) => Err(error),
         _ => Ok(()),
     });
@@ -213,7 +213,7 @@ pub fn pause() -> ExitCode {
             Err(error) if !path.exists() => return Err(error),
             _ => {}
         }
-        Ok(vec![Stats::read(config)?.state_line()])
+        Ok(vec![Stats::read(config).state_line()])
     })
 }
 
@@ -230,7 +230,7 @@ pub fn resume() -> ExitCode {
             resumed_at = 0;
         }
         let confirmed = agent_confirms_resume(config, resumed_at);
-        let mut stats = Stats::read(config)?;
+        let mut stats = Stats::read(config);
         if confirmed {
             return Ok(vec![stats.state_line()]);
         }
@@ -246,7 +246,7 @@ pub fn resume() -> ExitCode {
 
 pub fn stats(as_json: bool) -> ExitCode {
     with_state("stats", |config| {
-        let stats = Stats::read(config)?;
+        let stats = Stats::read(config);
         if as_json {
             Ok(vec![serde_json::to_string(&stats)?])
         } else {
@@ -310,8 +310,8 @@ struct Traffic {
 }
 
 impl Stats {
-    fn read(config: &Config) -> io::Result<Self> {
-        let (usage, problem) = Usage::peek(config)?;
+    fn read(config: &Config) -> Self {
+        let (usage, problem) = Usage::peek(config);
         if let Some(problem) = problem {
             eprintln!("usage counters: {problem}");
         }
@@ -333,7 +333,7 @@ impl Stats {
             },
         };
         let snapshot = usage.snapshot();
-        Ok(Self {
+        Self {
             state,
             lost_for,
             reason: reasons.first().copied(),
@@ -345,7 +345,7 @@ impl Stats {
                 month_limit_bytes: (config.monthly_limit_gb * BYTES_PER_GB) as u64,
             },
             status,
-        })
+        }
     }
 
     fn state_line(&self) -> String {

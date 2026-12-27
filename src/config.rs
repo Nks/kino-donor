@@ -7,10 +7,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use jiff::tz::TimeZone;
 use log::LevelFilter;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::usage::parse_active_hours;
+use crate::usage::{Window, parse_active_hours};
 
 pub const BUILT_IN_HUB_URL: &str = "https://kino.vas3k.cloud";
 const MAX_SECRET_BYTES: usize = 16 * 1024;
@@ -218,8 +219,8 @@ pub struct Config {
     pub child_memory_limit_mb: u64,
     pub daily_limit_gb: f64,
     pub monthly_limit_gb: f64,
-    pub active_hours: String,
-    pub tz: String,
+    pub active_hours: Vec<Window>,
+    pub tz: TimeZone,
     pub access_log: bool,
 }
 
@@ -327,14 +328,11 @@ impl Config {
         let daily_limit_gb = parser.nonnegative_float("DAILY_LIMIT_GB", 0.0)?;
         let monthly_limit_gb = parser.nonnegative_float("MONTHLY_LIMIT_GB", 0.0)?;
         let active_hours = parser.string("ACTIVE_HOURS")?.unwrap_or_default();
-        let active_hours = active_hours.trim().to_owned();
-        parse_active_hours(&active_hours)
+        let active_hours = parse_active_hours(&active_hours)
             .map_err(|message| config_error("ACTIVE_HOURS", &message))?;
         let tz = parser.string("TZ")?.unwrap_or_else(|| "UTC".to_owned());
-        let tz = tz.trim().to_owned();
-        if !valid_tz(&tz) {
-            return Err(config_error("TZ", "invalid IANA time zone"));
-        }
+        let tz =
+            time_zone(tz.trim()).ok_or_else(|| config_error("TZ", "invalid IANA time zone"))?;
         let access_log = parser.bool("ACCESS_LOG", true)?;
         let config = Config {
             hub,
@@ -535,8 +533,12 @@ impl Config {
         ));
         lines.push(format!("DAILY_LIMIT_GB={}", self.daily_limit_gb));
         lines.push(format!("MONTHLY_LIMIT_GB={}", self.monthly_limit_gb));
-        lines.push(format!("ACTIVE_HOURS={}", self.active_hours));
-        lines.push(format!("TZ={}", self.tz));
+        let hours = self.active_hours.iter().map(Window::to_string);
+        lines.push(format!(
+            "ACTIVE_HOURS={}",
+            hours.collect::<Vec<_>>().join(",")
+        ));
+        lines.push(format!("TZ={}", self.tz.iana_name().unwrap_or_default()));
         lines.push(format!("ACCESS_LOG={}", render_bool(self.access_log)));
         lines.join("\n")
     }
@@ -1044,22 +1046,22 @@ fn hub_error(message: &str) -> ConfigError {
     config_error("HUB_URL", message)
 }
 
-fn valid_tz(value: &str) -> bool {
-    if value.is_empty()
-        || value.starts_with('/')
-        || value.ends_with('/')
-        || value.contains("..")
-        || value.contains("//")
+fn time_zone(name: &str) -> Option<TimeZone> {
+    if name.is_empty()
+        || name.starts_with('/')
+        || name.ends_with('/')
+        || name.contains("..")
+        || name.contains("//")
     {
-        return false;
+        return None;
     }
-    if !value
+    if !name
         .chars()
         .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '+' | '/' | '.'))
     {
-        return false;
+        return None;
     }
-    jiff::tz::TimeZone::get(value).is_ok()
+    TimeZone::get(name).ok()
 }
 
 fn render_bool(value: bool) -> &'static str {

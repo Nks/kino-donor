@@ -13,6 +13,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use kino_donor::config::{Config, ConfigError, LandlockMode, LogFormat, leading_mbps};
+use kino_donor::usage::{Window, parse_active_hours};
 use log::LevelFilter;
 use serde_json::Value;
 
@@ -79,8 +80,8 @@ fn defaults_cover_every_variable() {
     assert_eq!(config.child_memory_limit_mb, 512);
     assert_eq!(config.daily_limit_gb, 0.0);
     assert_eq!(config.monthly_limit_gb, 0.0);
-    assert_eq!(config.active_hours, "");
-    assert_eq!(config.tz, "UTC");
+    assert!(config.active_hours.is_empty());
+    assert_eq!(config.tz.iana_name(), Some("UTC"));
     assert!(config.access_log);
 }
 
@@ -392,14 +393,16 @@ fn a_speed_limit_that_cannot_be_read_stops_the_start() {
 
 #[test]
 fn active_hours_follow_the_usage_parser() {
-    for raw in [
-        "18:00-24:00",
-        "00:00-24:00",
-        "22:00-02:00, 09:00-10:00",
-        " ",
+    for (raw, shown) in [
+        ("18:00-24:00", "18:00-24:00"),
+        ("00:00-24:00", "00:00-24:00"),
+        ("22:00-02:00, 09:05-10:00", "22:00-02:00,09:05-10:00"),
+        (" ", ""),
     ] {
         let (config, _) = parse_with_token(&[("ACTIVE_HOURS", raw)]).unwrap();
-        assert_eq!(config.active_hours, raw.trim());
+        let line = format!("\nACTIVE_HOURS={shown}\n");
+        assert!(config.render().contains(&line), "{raw}");
+        assert_eq!(config.active_hours, parse_active_hours(shown).unwrap());
     }
     for (raw, reason) in [
         ("00:00-00:00", "empty"),
@@ -609,7 +612,7 @@ fn blank_values_use_defaults() {
     .unwrap();
     assert_eq!(config.pool_size, 8);
     assert_eq!(config.log_level, LevelFilter::Info);
-    assert_eq!(config.tz, "UTC");
+    assert_eq!(config.tz.iana_name(), Some("UTC"));
     assert_eq!(config.landlock, LandlockMode::Auto);
     assert_eq!(config.log_format, LogFormat::Text);
     assert!(config.rate_limit_enabled);
@@ -701,10 +704,11 @@ fn typed_formats_log_levels_and_time_zones_are_validated() {
     assert_eq!(config.log_format, LogFormat::Json);
     assert_eq!(config.landlock, LandlockMode::Require);
     assert_eq!(config.log_level, LevelFilter::Error);
-    assert_eq!(config.tz, "America/New_York");
-    assert_eq!(config.active_hours, "01:00-02:00");
+    assert_eq!(config.tz.iana_name(), Some("America/New_York"));
+    assert_eq!(config.active_hours, [Window::new(60, 120)]);
     assert!(config.render().contains("LOG_FORMAT=json"));
     assert!(config.render().contains("LANDLOCK=require"));
+    assert!(config.render().contains("\nTZ=America/New_York\n"));
     for (raw, expected) in [
         ("CRITICAL", LevelFilter::Error),
         ("FATAL", LevelFilter::Error),

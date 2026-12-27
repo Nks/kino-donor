@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -113,6 +114,17 @@ impl Window {
     }
 }
 
+impl fmt::Display for Window {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let [start, end] = [self.start, self.end].map(|at| (at / 60, at % 60));
+        write!(
+            formatter,
+            "{:02}:{:02}-{:02}:{:02}",
+            start.0, start.1, end.0, end.1
+        )
+    }
+}
+
 pub fn parse_active_hours(raw: &str) -> Result<Vec<Window>, String> {
     if raw.trim().is_empty() {
         return Ok(Vec::new());
@@ -217,7 +229,7 @@ impl Usage {
         Self::open_at(config, SystemClock)
     }
 
-    pub fn peek(config: &Config) -> io::Result<(Self, Option<io::Error>)> {
+    pub fn peek(config: &Config) -> (Self, Option<io::Error>) {
         let (days, error) = match read_days(&config.state_dir.join(USAGE_FILE)) {
             Ok(days) => (days, None),
             Err(error) => (BTreeMap::new(), Some(error)),
@@ -225,10 +237,10 @@ impl Usage {
         let unreadable = error
             .as_ref()
             .is_some_and(|error| error.kind() != io::ErrorKind::InvalidData);
-        let mut usage = Self::with_days(config, SystemClock, days, unreadable)?;
+        let mut usage = Self::with_days(config, SystemClock, days, unreadable);
         usage.memory_only = true;
         usage.tick();
-        Ok((usage, error))
+        (usage, error)
     }
 
     fn with_days(
@@ -236,25 +248,16 @@ impl Usage {
         clock: impl Clock + 'static,
         days: BTreeMap<String, u64>,
         unreadable: bool,
-    ) -> io::Result<Self> {
-        let windows = parse_active_hours(&config.active_hours)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-        let zone_name = if config.tz.trim().is_empty() {
-            "UTC"
-        } else {
-            config.tz.trim()
-        };
-        let timezone = TimeZone::get(zone_name)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
+    ) -> Self {
         let state_dir = config.state_dir.clone();
         let usage_path = state_dir.join(USAGE_FILE);
         let pause_path = state_dir.join(PAUSE_FILE);
         let start = clock.instant();
-        Ok(Self {
+        Self {
             daily_limit_gb: config.daily_limit_gb,
             monthly_limit_gb: config.monthly_limit_gb,
-            windows,
-            timezone,
+            windows: config.active_hours.clone(),
+            timezone: config.tz.clone(),
             state_dir,
             usage_path,
             pause_path,
@@ -270,7 +273,7 @@ impl Usage {
             }),
             write_lock: Mutex::new(()),
             memory_only: unreadable,
-        })
+        }
     }
 
     pub fn open_at(config: &Config, clock: impl Clock + 'static) -> io::Result<Self> {
@@ -282,7 +285,7 @@ impl Usage {
             Ok(days) => (days, None),
             Err(error) => (BTreeMap::new(), Some(error)),
         };
-        let usage = Self::with_days(config, clock, days, load_error.is_some())?;
+        let usage = Self::with_days(config, clock, days, load_error.is_some());
         if let Some(error) = load_error {
             if usage.has_limit() {
                 return Err(io::Error::other(format!(
