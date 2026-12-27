@@ -86,3 +86,5 @@ jobs:
         run: docker build --platform ${{ matrix.platform }} --tag kino-donor-ci:final .
       - name: Smoke-test image
         run: bash tests/image/smoke.sh kino-donor-ci:final
+      - name: Test paranoid mode
+        run: bash tests/image/paranoid.sh kino-donor-ci:final

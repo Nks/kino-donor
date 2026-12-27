@@ -31,6 +31,11 @@ AGENT="$BASE-agent"
 RUNNER="$BASE-runner"
 MEDIA="$BASE-media"
 NET="$BASE-net"
+AGENT_NET=$NET
+RELAY="$BASE-relay"
+ISOLATED_NET="$BASE-isolated"
+HUB_RELAY=
+PARANOID_MODE=false
 MEDIA_VOL="$BASE-media-data"
 CERT_VOL="$BASE-certs"
 STATE_VOL="$BASE-state"
@@ -130,6 +135,7 @@ cleanup() {
     remove_container "$STRANGER_HUB"
     remove_container "$AGENT"
     remove_container "$RUNNER"
+    remove_container "$RELAY"
     remove_container "$HUB"
     remove_container "$MEDIA"
     remove_volume "$MEDIA_VOL"
@@ -141,6 +147,7 @@ cleanup() {
     remove_volume "$STRANGER_STATE_VOL"
     remove_volume "$STRANGER_CERT_VOL"
     remove_volume "$SECRET_VOL"
+    remove_network "$ISOLATED_NET"
     remove_network "$NET"
     remove_image "$TOOLS_IMAGE"
     return 0
@@ -487,12 +494,13 @@ create_agent() {
             --memory-swap 448m \
             --cpus 2.0 \
             --pids-limit 128
-        docker_cmd create --name "$AGENT" --network "$NET" --network-alias agent \
+        docker_cmd create --name "$AGENT" --network "$AGENT_NET" --network-alias agent \
             "$@" \
             --volume "$MEDIA_VOL:/media:ro" --volume "$OUTSIDE_VOL:/outside:ro" --volume "$STATE_VOL:/state" \
             --volume "$CERT_VOL:/certs:ro" \
             -e HUB_URL=https://hub:8443 -e DONOR_TOKEN="$TOKEN" \
             -e HUB_CA_FILE=/certs/ca.crt -e STATE_DIR=/state -e TMPDIR=/tmp \
+            -e HUB_RELAY="$HUB_RELAY" -e PARANOID_MODE="$PARANOID_MODE" \
             -e CHILD_MEMORY_LIMIT_MB=320 \
             -e MOVIES_DIR=/media/movies -e TV_DIR=/media/tv -e EXCLUDE_DIRS=excluded \
             -e POOL_SIZE=8 -e MAX_ACTIVE_TRANSFERS=8 -e MAX_SUB_EXTRACTIONS=2 \
@@ -506,6 +514,21 @@ create_agent() {
             --entrypoint /kino-donor "$IMAGE" run >/dev/null || return 1
     fi
     docker_cmd start "$AGENT" >/dev/null || return 1
+}
+
+start_relay() {
+    docker_cmd network create --internal \
+        --opt com.docker.network.bridge.gateway_mode_ipv4=isolated \
+        --opt com.docker.network.bridge.gateway_mode_ipv6=isolated "$ISOLATED_NET" >/dev/null || return 1
+    docker_cmd create --name "$RELAY" --network "$ISOLATED_NET" --network-alias relay \
+        --read-only --cap-drop ALL --security-opt no-new-privileges --user 1000:1000 \
+        --memory 128m --memory-swap 128m --pids-limit 160 \
+        -e HUB_URL=https://hub:8443 "$IMAGE" relay >/dev/null || return 1
+    docker_cmd network connect "$NET" "$RELAY" || return 1
+    docker_cmd start "$RELAY" >/dev/null || return 1
+    AGENT_NET=$ISOLATED_NET
+    HUB_RELAY=relay
+    PARANOID_MODE=true
 }
 
 read_compose() {
@@ -1012,6 +1035,9 @@ if [ "$MODE" = rust ] && [ "${E2E_SOAK:-0}" != 1 ]; then
     start_stranger || die 'could not start the agent with an unknown certificate'
 fi
 
+if [ "${E2E_RELAY:-0}" = 1 ]; then
+    start_relay || die 'could not start the relay'
+fi
 create_agent 0 || die 'could not start donor agent'
 if ! docker_cmd exec "$RUNNER" python3 /scenario.py ready --library "$LIBRARY" \
     --hub https://hub:8443 --ca /certs/ca.crt --manifest /fixtures/manifest.json; then

@@ -3,3 +3,5 @@
 donor_token.txt
 webhook_token.txt
 /media/
+compose.vpn.yaml
+post-rules.txt

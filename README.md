@@ -101,7 +101,7 @@ A new rule works at once: the agent refuses every new request for a hidden file.
 
 - **The hub.** Its operator can download every listed file in full.
 - **Your own mistakes.** Everything in the two folders that you do not exclude is published. A name that was sent cannot be taken back.
-- **A fault in the agent.** It could use your token and read the whole library, also hidden files. Its outgoing network is open: it could reach the Docker host and your home network. Landlock limits the TCP ports, but UDP stays open on most kernels.
+- **A fault in the agent.** It could use your token and read the whole library, also hidden files. Its outgoing network is open: it could reach the Docker host and your home network. Landlock limits the TCP ports, but UDP stays open on most kernels. [Paranoid mode](docs/paranoid.md) closes this way.
 - **A full disk.** `/state` has no size limit. A fault could fill the disk behind it.
 - **A fault in the kernel or in Docker.** All of this depends on them. Everybody with access to Docker can read your token.
 

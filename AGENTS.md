@@ -34,7 +34,9 @@ All checks run in Docker, so you need no Rust on your machine.
 | `bash scripts/check.sh repeat 20 <filter>` | After a change to a test or code that depends on time or threads. |
 | `bash scripts/check.sh all` | Before every commit: format, clippy and all tests. |
 | `docker build --tag kino-donor:local .`, then `bash tests/image/smoke.sh kino-donor:local` | After a change to the image, the sandbox or `compose.yaml`. |
+| `bash tests/image/paranoid.sh kino-donor:local` | After a change to the relay, `check-isolation` or `compose.paranoid.yaml`. |
 | `sh tests/e2e/run.sh kino-donor:local` | After a change to the hub connection, streaming, limits, scan or start and stop. **CI does not run this one.** |
+| The same with `E2E_RELAY=1` in front | After a change to the relay or paranoid mode. **CI does not run this one.** |
 
 - Set `CHECK_NAME` to a name of your own if another checkout runs checks at the same time.
 - Every fix starts with a test that is red without it.
@@ -50,6 +52,7 @@ Change them in the same commit as the code.
 
 - `README.md` stays short: installation, daily use, security.
 - `docs/settings.md` lists every setting, command and exit code.
+- `docs/paranoid.md` shows how to cut the agent off from the network, and what the check of it can and cannot see.
 - `CHANGELOG.md` says what changes for the user.
 
 Write short sentences in simple English. Claim only what the code does and what was measured.

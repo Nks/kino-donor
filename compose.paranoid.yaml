@@ -1,0 +1,38 @@
+# Used together with compose.yaml, see docs/paranoid.md. Needs Docker 28 or later.
+services:
+  kino-donor:
+    networks: [isolated]
+    depends_on: [relay]
+    environment:
+      HUB_RELAY: relay
+      PARANOID_MODE: "true"
+
+  # Passes connections on to the hub. It has no token and no films.
+  relay:
+    image: ghcr.io/nks/kino-donor:3
+    command: relay
+    restart: unless-stopped
+    user: "1000:1000"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 128m
+    memswap_limit: 128m
+    cpus: 2
+    pids_limit: 160
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+    healthcheck:
+      test: ["CMD", "/kino-donor", "healthcheck", "relay"]
+    networks: [isolated, default]
+
+networks:
+  # No way out, and the Docker host has no address in it.
+  isolated:
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+      com.docker.network.bridge.gateway_mode_ipv6: isolated

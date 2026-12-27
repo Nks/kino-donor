@@ -21,7 +21,7 @@ This is the complete list. You need only the token and your two folders; the res
 | `HUB_RELAY` | none | Name or address of a relay, such as `relay` or `relay:443`. The agent then connects only to the relay and stays with the hub in `HUB_URL`. The port is the port of the hub if you leave it out. |
 | `ALLOW_INSECURE_HTTP` | `false` | Allows an `http://` hub, for tests. The token is then sent without encryption. |
 
-The command `relay` is the other end of `HUB_RELAY`. It passes connections on to the hub in `HUB_URL` and to nothing else. It needs no token and no films, and it cannot read what it passes on, because the encryption goes from the agent to the hub. It takes 64 connections at the same time, enough for one agent.
+The command `relay` is the other end of `HUB_RELAY`, see [paranoid mode](paranoid.md). It passes connections on to the hub in `HUB_URL` and to nothing else. It needs no token and no films, and it cannot read what it passes on, because the encryption goes from the agent to the hub. It takes 64 connections at the same time, enough for one agent.
 
 ## Limits
 
@@ -169,7 +169,7 @@ All waits have a random part, so that not all donors come back at the same momen
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `PARANOID_MODE` | `false` | Checks at the start and every 30 seconds that the agent is cut off from the Docker host and the home network, and stops it if not. |
+| `PARANOID_MODE` | `false` | Checks at the start and every 30 seconds that the agent is cut off from your network, and stops it if not. It needs one of the setups in [paranoid mode](paranoid.md). |
 | `LANDLOCK` | `auto` | `auto` uses what the kernel offers. `require` does not start without limits for files and TCP. `off` switches it off. |
 | `ALLOW_ROOT` | `false` | Allows the agent to run as root. |
 | `CHILD_MEMORY_LIMIT_MB` | `512`; Compose: `320` | Memory limit for `ffmpeg` and `ffprobe`, at least 64. |
