@@ -314,7 +314,7 @@ impl StateDir {
     }
 
     fn sync_dir(&self) -> io::Result<()> {
-        // cap-std opens a folder with O_PATH, and fsync refuses such a handle.
+        // With glibc, cap-std opens a folder with O_PATH, and fsync refuses such a handle.
         let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
         let folder = rustix::fs::openat(self.dir.as_ref(), ".", flags, Mode::empty())?;
         Ok(rustix::fs::fsync(folder)?)
