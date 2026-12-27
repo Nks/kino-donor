@@ -1,5 +1,5 @@
 use std::fmt;
-use std::fs::File;
+use std::fs::{File, read_link};
 use std::io::{self, Read};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::os::unix::ffi::OsStringExt;
@@ -108,6 +108,8 @@ pub fn failed(lines: &[Line]) -> bool {
 
 pub struct Container {
     status: String,
+    process_ids: PathBuf,
+    shared_memory: PathBuf,
     mounts: String,
     webhook: bool,
 }
@@ -116,6 +118,8 @@ impl Container {
     pub fn read() -> Self {
         Self {
             status: read_proc("/proc/self/status"),
+            process_ids: read_link("/proc/self/ns/pid").unwrap_or_default(),
+            shared_memory: read_link("/proc/self/ns/ipc").unwrap_or_default(),
             mounts: read_proc("/proc/self/mountinfo"),
             // Not from the config: check-isolation does not read the password of the webhook.
             webhook: std::env::var_os("WEBHOOK_PORT")
@@ -125,6 +129,7 @@ impl Container {
 
     pub fn check(&self, config: &Config, enforced: Option<&Enforced>) -> Vec<Line> {
         let mut lines = judge_process(&self.status);
+        lines.extend(judge_namespaces(&self.process_ids, &self.shared_memory));
         lines.extend(judge_files(config, &self.mounts, &read_only, &Path::exists));
         lines.extend(judge_landlock(enforced));
         if self.webhook {
@@ -249,6 +254,24 @@ fn judge_process(status: &str) -> Vec<Line> {
             field("Seccomp") == "2",
             "process: a seccomp filter is active",
             "process: no seccomp filter. Remove seccomp=unconfined and privileged",
+        ),
+    ]
+}
+
+/// Linux gives the same numbers to the first namespaces on every machine.
+fn judge_namespaces(process_ids: &Path, shared_memory: &Path) -> [Line; 2] {
+    let own =
+        |found: &Path, first: &str| !found.as_os_str().is_empty() && found != Path::new(first);
+    [
+        choose(
+            own(process_ids, "pid:[4026531836]"),
+            "process: does not see the processes of the host",
+            "process: sees the processes of the host. Remove pid: host",
+        ),
+        choose(
+            own(shared_memory, "ipc:[4026531839]"),
+            "process: does not share memory with the host",
+            "process: shares memory with the host. Remove ipc: host",
         ),
     ]
 }
@@ -1016,6 +1039,18 @@ mod tests {
             assert!(fails[0].contains(about), "{from} -> {to}: {fails:?}");
         }
         assert_eq!(fails(&judge_process("")).len(), 4);
+    }
+
+    #[test]
+    fn the_first_namespaces_of_the_machine_fail() {
+        let judge =
+            |pid: &str, ipc: &str| levels(&judge_namespaces(Path::new(pid), Path::new(ipc)));
+        let (own_pid, own_ipc) = ("pid:[4026536194]", "ipc:[4026535404]");
+        let (first_pid, first_ipc) = ("pid:[4026531836]", "ipc:[4026531839]");
+        assert_eq!(judge(own_pid, own_ipc), [Level::Ok, Level::Ok]);
+        assert_eq!(judge(first_pid, own_ipc), [Level::Fail, Level::Ok]);
+        assert_eq!(judge(own_pid, first_ipc), [Level::Ok, Level::Fail]);
+        assert_eq!(judge("", ""), [Level::Fail, Level::Fail]);
     }
 
     #[test]

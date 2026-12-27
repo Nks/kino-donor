@@ -172,7 +172,7 @@ With `PARANOID_MODE=true` the agent makes the same checks before it contacts the
 
 | It checks | How |
 | --- | --- |
-| The process | Not root, no capabilities, no new rights, seccomp on. |
+| The process | Not root, no capabilities, no new rights, seccomp on, no `pid: host` and no `ipc: host`. |
 | The files | The root file system, films and databases are read-only, there is no socket of Docker, Podman or containerd, and Landlock limits the files. |
 | Setup A | No route leaves the network. The first and the last address of the network, where Docker puts the host, do not answer. If a container has one of them, there is a `WARNING`, or a `FAIL` if its name or the name of the agent is longer than 63 characters. |
 | Setup B | The way to every address of the hub is a VPN interface. No route leads past it to another network. The hub does not answer through any other interface. |
@@ -189,6 +189,7 @@ What it cannot see:
 
 - Other containers in the same network at any other address, and a Docker host at another address, which you get with your own `gateway` or `ip_range`.
 - Whether the address in `HUB_RELAY` really is the relay.
+- `pid: host` and `ipc: host` when Docker itself runs in a container, for example in LXC. They then mean that container.
 - What the relay and gluetun do with the traffic, and what else gluetun offers in the network of the agent.
 - A change that comes and goes between two checks.
 - A socket of a container engine with another name, or deeper in a mounted folder than `run/podman/podman.sock`.

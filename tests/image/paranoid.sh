@@ -101,6 +101,8 @@ docker --context "$context" network connect "${project}_normal" "$agent"
 check two-networks 1 '^FAIL .*way out through' 'networks: [normal]'
 check no-relay 1 '^FAIL .*not a VPN' '{networks: !override [normal], environment: {HUB_RELAY: "", HUB_URL: "https://192.0.2.1"}}'
 check host-network 1 '^FAIL .*network_mode: host' '{networks: !reset [], network_mode: host}'
+check host-processes 1 '^FAIL .*pid: host' 'pid: host'
+check host-memory 1 '^FAIL .*ipc: host' 'ipc: host'
 check root 1 '^FAIL .*runs as root' '{user: "0:0", environment: {ALLOW_ROOT: "true"}}'
 check capability 1 '^FAIL .*has capabilities' 'cap_add: [NET_RAW]'
 check new-rights 1 '^FAIL .*new rights' 'security_opt: !override []'
