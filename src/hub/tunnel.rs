@@ -41,36 +41,45 @@ impl fmt::Debug for TlsSetup {
 }
 
 impl TlsSetup {
-    #[allow(deprecated)]
     pub fn new(cfg: &Config) -> Result<Self, io::Error> {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        #[expect(
+            deprecated,
+            reason = "ring has no post-quantum algorithms; the provider that has them needs a new crate"
+        )]
+        let provider = rustls::crypto::ring::default_provider();
+        // An error only means that an earlier call has installed this provider.
+        let _ = provider.clone().install_default();
         let mut ca_certificates = None;
         let root_store = match cfg.hub_ca_file.as_ref() {
             Some(path) => {
                 let mut root_store = RootCertStore::empty();
-                let certs = load_ca_certificates(path)?;
+                let certs = load_ca_certificates(path).map_err(|error| {
+                    io::Error::new(
+                        error.kind(),
+                        format!("HUB_CA_FILE {}: {error}", path.display()),
+                    )
+                })?;
                 if certs.is_empty() {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
-                        "HUB_CA_FILE contains no certificates",
+                        format!("HUB_CA_FILE {}: no certificate in it", path.display()),
                     ));
                 }
                 for cert in &certs {
-                    root_store
-                        .add(cert.clone())
-                        .map_err(|error| io::Error::other(error.to_string()))?;
+                    root_store.add(cert.clone()).map_err(|error| {
+                        io::Error::other(format!("HUB_CA_FILE {}: {error}", path.display()))
+                    })?;
                 }
                 ca_certificates = Some(certs.iter().map(|cert| cert.as_ref().to_vec()).collect());
                 root_store
             }
             None => public_roots(),
         };
-        let mut config =
-            ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
-                .map_err(|error| io::Error::other(error.to_string()))?
-                .with_root_certificates(root_store)
-                .with_no_client_auth();
+        let mut config = ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+            .map_err(|error| io::Error::other(error.to_string()))?
+            .with_root_certificates(root_store)
+            .with_no_client_auth();
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
         Ok(Self {
             config: Arc::new(config),
@@ -435,7 +444,7 @@ pub fn connect_with_timeouts(
         Some(relay) => (relay.host.as_str(), relay.port),
         None => (hub.host.as_str(), hub.port),
     };
-    let mut addresses = match (host, port).to_socket_addrs() {
+    let addresses = match (host, port).to_socket_addrs() {
         Ok(iter) => iter.collect::<Vec<_>>(),
         Err(error) => {
             return Err(ConnectError::Failed(format!(
@@ -446,32 +455,39 @@ pub fn connect_with_timeouts(
     if addresses.is_empty() {
         return Err(ConnectError::Failed("no addresses for hub host".to_owned()));
     }
-    let mut remaining_addresses = addresses.len();
-    let mut last_error: Option<ConnectError> = None;
-    for address in addresses.drain(..) {
+    connect_to_first(cfg, tls, &addresses, deadline, transfer_write_timeout)
+}
+
+#[doc(hidden)]
+pub fn connect_to_first(
+    cfg: &Config,
+    tls: &TlsSetup,
+    addresses: &[SocketAddr],
+    deadline: Instant,
+    transfer_write_timeout: Duration,
+) -> Result<Tunnel, ConnectError> {
+    let hub: &HubUrl = &cfg.hub;
+    let mut last_error = ConnectError::Timeout;
+    for (tried, address) in addresses.iter().enumerate() {
         let Some(left) = remaining(deadline) else {
             break;
         };
-        let share = connect_share(left, remaining_addresses);
-        let result = try_connect(
+        let share = connect_share(left, addresses.len().saturating_sub(tried));
+        match try_connect(
             cfg,
             hub,
             tls,
-            address,
+            *address,
             deadline,
             share,
             transfer_write_timeout,
-        );
-        remaining_addresses = remaining_addresses.saturating_sub(1);
-        match result {
+        ) {
             Ok(tunnel) => return Ok(tunnel),
-            Err(error) => last_error = Some(error),
-        }
-        if remaining(deadline).is_none() {
-            break;
+            Err(error @ ConnectError::Auth(_)) => return Err(error),
+            Err(error) => last_error = error,
         }
     }
-    Err(last_error.unwrap_or(ConnectError::Timeout))
+    Err(last_error)
 }
 
 pub(crate) fn connect_share(left: Duration, remaining: usize) -> Duration {

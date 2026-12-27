@@ -51,7 +51,7 @@ Then save this as `compose.vpn.yaml`, with the settings of your provider from th
 ```yaml
 services:
   gluetun:
-    image: qmcgaw/gluetun:v3.41.4
+    image: qmcgaw/gluetun:v3.41.4@sha256:b395fc6795b153dbbbee49e30a44b3684dc111e924d4ccdf0b48d9c42a40a3f6
     restart: unless-stopped
     cap_add: [NET_ADMIN]
     devices: [/dev/net/tun]
@@ -99,7 +99,7 @@ Then save this as `compose.vpn.yaml`, with the settings of your provider:
 ```yaml
 services:
   gluetun:
-    image: qmcgaw/gluetun:v3.41.4
+    image: qmcgaw/gluetun:v3.41.4@sha256:b395fc6795b153dbbbee49e30a44b3684dc111e924d4ccdf0b48d9c42a40a3f6
     restart: unless-stopped
     cap_add: [NET_ADMIN]
     devices: [/dev/net/tun]
@@ -168,13 +168,13 @@ It lets only answers out. The agent still cannot open a connection to the server
 
 `check-isolation` prints one line for each check: `OK`, `WARNING` or `FAIL`, with what to do. It does not use your token and sends nothing to the hub. In setup B it only opens connections to it.
 
-With `PARANOID_MODE=true` the agent makes the same checks before it contacts the hub, and checks the network again every 30 seconds. After a `FAIL` it writes the line to the log, stops all streams and ends with exit code 1. At the start it waits up to a minute for the VPN. Docker starts a container that ended again; it sends nothing to the hub until the check passes.
+With `PARANOID_MODE=true` the agent makes the same checks before it contacts the hub, and checks the network again every 30 seconds. After a `FAIL` it writes the line to the log, stops all streams and ends with exit code 1. A new `WARNING` is written to the log each time it appears. At the start it waits up to a minute for the VPN. Docker starts a container that ended again; it sends nothing to the hub until the check passes. While the agent is paused or a limit keeps it offline, the check opens no connection to the hub, except once when the agent starts.
 
 | It checks | How |
 | --- | --- |
-| The process | Not root, no capabilities, no new rights, seccomp on. |
+| The process | Not root, no capabilities, no new rights, seccomp on, no `pid: host` and no `ipc: host`. |
 | The files | The root file system, films and databases are read-only, there is no socket of Docker, Podman or containerd, and Landlock limits the files. |
-| Setup A | No route leaves the network. The first and the last address of the network, where Docker puts the host, do not answer. If a container has one of them, there is a `WARNING`. |
+| Setup A | No route leaves the network. The first and the last address of the network, where Docker puts the host, do not answer. If a container has one of them, there is a `WARNING`, or a `FAIL` if its name or the name of the agent is longer than 63 characters. |
 | Setup B | The way to every address of the hub is a VPN interface. No route leads past it to another network. The hub does not answer through any other interface. |
 
 A database and a webhook port give a `WARNING`, see [above](#databases-and-webhooks). Without Linux 6.7 there is a `WARNING` too, because Landlock then does not limit the TCP ports. In setup A the network itself does.
@@ -182,17 +182,19 @@ A database and a webhook port give a `WARNING`, see [above](#databases-and-webho
 Setup B has three more:
 
 - A route past the VPN to one single address. OpenVPN needs one to its server. Compare the address: it could also be a device in your home.
-- A network that the VPN container is connected to directly and that Docker did not make, for example your home network through macvlan.
+- A network that the VPN container is connected to through macvlan or ipvlan, for example your home network.
 - The hub does not answer through the VPN. The check then cannot tell a closed way from a hub that is down. The next check decides.
 
 What it cannot see:
 
 - Other containers in the same network at any other address, and a Docker host at another address, which you get with your own `gateway` or `ip_range`.
 - Whether the address in `HUB_RELAY` really is the relay.
+- `pid: host` and `ipc: host` when Docker itself runs in a container, for example in LXC. They then mean that container.
 - What the relay and gluetun do with the traffic, and what else gluetun offers in the network of the agent.
 - A change that comes and goes between two checks.
 - A socket of a container engine with another name, or deeper in a mounted folder than `run/podman/podman.sock`.
 - In setup B, what the firewall of the VPN container lets through without a route of its own, and a way past the VPN that is only for a small network and made by a routing rule.
+- In setup B, a home network that the VPN container is connected to in another way than macvlan or ipvlan, such as a VLAN interface.
 - In setup B, whether the VPN interface leads to the provider that you want.
 
 If the VPN container has no kill switch, the last check of setup B opens a connection to the hub past the VPN. The hub then sees your home address.

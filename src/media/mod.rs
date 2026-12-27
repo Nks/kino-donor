@@ -4,7 +4,7 @@ use base64::Engine as _;
 
 use crate::types::SubTrack;
 
-use self::subs::SubsReply;
+use self::subs::{SubsFailure, SubsReply};
 
 const BASE64_CHUNK_BYTES: usize = 4 * 1024;
 const BASE64_RAW_CHUNK_BYTES: usize = BASE64_CHUNK_BYTES / 4 * 3;
@@ -16,7 +16,7 @@ pub mod syscalls;
 
 impl SubsReply {
     pub fn write_json(&self, out: &mut impl Write) -> io::Result<()> {
-        let refusal = is_refusal(self.error);
+        let refusal = self.error.is_some_and(SubsFailure::is_refusal);
         out.write_all(b"{\"ok\": ")?;
         write!(out, "{}", self.ok)?;
         if !refusal && self.partial {
@@ -25,7 +25,7 @@ impl SubsReply {
         if self.error.is_some() || (!self.ok && !refusal) {
             out.write_all(b", \"error\": ")?;
             match self.error {
-                Some(error) => write_json_string(out, error)?,
+                Some(error) => write_json_string(out, error.as_str())?,
                 None => out.write_all(b"null")?,
             }
         }
@@ -41,10 +41,6 @@ impl SubsReply {
         }
         out.write_all(b"}\n")
     }
-}
-
-pub(crate) fn is_refusal(error: Option<&str>) -> bool {
-    matches!(error, Some("not_allowed") | Some("not_found"))
 }
 
 fn write_track_json(out: &mut impl Write, track: &SubTrack) -> io::Result<()> {

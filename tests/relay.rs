@@ -1,11 +1,15 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 
+#[path = "common/no_answer.rs"]
+mod no_answer;
+
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use kino_donor::relay::{Limits, serve};
+use no_answer::NoAnswer;
 use socket2::SockRef;
 
 const LIMITS: Limits = Limits {
@@ -226,6 +230,63 @@ fn a_peer_that_takes_nothing_is_ended() {
     }
 }
 
+const SHORT: Limits = Limits {
+    connections: 1,
+    stuck: Duration::from_secs(2),
+    ..LIMITS
+};
+
+#[test]
+fn a_silent_side_is_ended_after_the_other_side_has_finished() {
+    let (hub, port) = listener();
+    let relay = relay_to(port, SHORT);
+    for client_first in [true, false] {
+        let (client, server) = pair(relay, &hub);
+        let (first, mut silent) = if client_first {
+            (client, server)
+        } else {
+            (server, client)
+        };
+        thread::sleep(SHORT.stuck * 2);
+        first.shutdown(Shutdown::Write).unwrap();
+        let finished = Instant::now();
+        assert_eq!(silent.read(&mut [0]).unwrap(), 0);
+        assert!(finished.elapsed() < Duration::from_secs(1));
+        assert!(ends(first));
+        let limit = SHORT.stuck.mul_f64(0.95)..SHORT.stuck * 2;
+        assert!(
+            limit.contains(&finished.elapsed()),
+            "{:?}",
+            finished.elapsed()
+        );
+        thread::sleep(Duration::from_millis(200));
+    }
+}
+
+#[test]
+fn a_slow_answer_goes_on_after_the_other_side_has_finished() {
+    let (hub, port) = listener();
+    let relay = relay_to(port, SHORT);
+    for client_first in [true, false] {
+        let (client, server) = pair(relay, &hub);
+        let (mut first, mut slow) = if client_first {
+            (client, server)
+        } else {
+            (server, client)
+        };
+        first.shutdown(Shutdown::Write).unwrap();
+        for byte in 0..6 {
+            thread::sleep(SHORT.stuck / 2);
+            slow.write_all(&[byte]).unwrap();
+        }
+        drop(slow);
+        let mut heard = Vec::new();
+        first.read_to_end(&mut heard).unwrap();
+        assert_eq!(heard, [0, 1, 2, 3, 4, 5]);
+        thread::sleep(Duration::from_millis(200));
+    }
+}
+
 #[test]
 fn a_reader_may_pause_and_gets_every_byte() {
     let (hub, port) = listener();
@@ -277,4 +338,26 @@ fn the_relay_works_again_when_the_hub_comes_back() {
     let mut heard = [0; 4];
     client.read_exact(&mut heard).unwrap();
     assert_eq!(&heard, b"back");
+}
+
+#[test]
+fn the_relay_leaves_a_silent_client_and_a_hub_that_does_not_answer() {
+    let hub = NoAnswer::start();
+    let relay = relay_to(hub.port, Limits::DEFAULT);
+    let waits = ["", "?"].map(|first| {
+        thread::spawn(move || {
+            let mut client = TcpStream::connect(("127.0.0.1", relay)).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(60)))
+                .unwrap();
+            let started = Instant::now();
+            client.write_all(first.as_bytes()).unwrap();
+            assert!(ends(client), "still open after {first:?}");
+            started.elapsed()
+        })
+    });
+    for wait in waits {
+        let took = wait.join().unwrap();
+        assert!(took >= Duration::from_secs(10), "{took:?}");
+    }
 }

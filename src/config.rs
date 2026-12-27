@@ -1,17 +1,20 @@
 use std::ffi::OsString;
 use std::fmt;
 use std::fs;
+use std::io::{self, Read};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use jiff::tz::TimeZone;
 use log::LevelFilter;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::usage::parse_active_hours;
+use crate::usage::{Window, parse_active_hours};
 
 pub const BUILT_IN_HUB_URL: &str = "https://kino.vas3k.cloud";
+const MAX_SECRET_BYTES: usize = 16 * 1024;
 const DEFAULT_MBPS: f64 = 300.0;
 const MAX_DURATION_SECONDS: f64 = 366.0 * 24.0 * 60.0 * 60.0;
 
@@ -146,12 +149,6 @@ pub struct ConfigError {
     pub message: String,
 }
 
-impl ConfigError {
-    pub fn exit_code(&self) -> i32 {
-        2
-    }
-}
-
 impl fmt::Display for ConfigError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(formatter, "{}: {}", self.variable, self.message)
@@ -196,7 +193,6 @@ pub struct Config {
     pub plex_db: Option<PathBuf>,
     pub jellyfin_db: Option<PathBuf>,
     pub probe_cache: Option<PathBuf>,
-    pub allowlist_cache: Option<PathBuf>,
     pub log_level: LevelFilter,
     pub state_dir: PathBuf,
     pub tmpdir: PathBuf,
@@ -216,8 +212,8 @@ pub struct Config {
     pub child_memory_limit_mb: u64,
     pub daily_limit_gb: f64,
     pub monthly_limit_gb: f64,
-    pub active_hours: String,
-    pub tz: String,
+    pub active_hours: Vec<Window>,
+    pub tz: TimeZone,
     pub access_log: bool,
 }
 
@@ -261,15 +257,11 @@ impl Config {
         let plex_db = parser.optional_path("PLEX_DB")?;
         let jellyfin_db = parser.optional_path("JELLYFIN_DB")?;
         let probe_cache = parser.optional_path("PROBE_CACHE")?;
-        let allowlist_cache: Option<PathBuf> = match parser.optional_path("ALLOWLIST_CACHE")? {
-            Some(_) => {
-                parser
-                    .warnings
-                    .push("ALLOWLIST_CACHE is ignored".to_owned());
-                None
-            }
-            None => None,
-        };
+        if parser.optional_path("ALLOWLIST_CACHE")?.is_some() {
+            parser
+                .warnings
+                .push("ALLOWLIST_CACHE is ignored".to_owned());
+        }
         let log_level = parser.log_level()?;
         let state_dir_value = parser.optional_path("STATE_DIR")?;
         let state_dir = match state_dir_value {
@@ -325,14 +317,11 @@ impl Config {
         let daily_limit_gb = parser.nonnegative_float("DAILY_LIMIT_GB", 0.0)?;
         let monthly_limit_gb = parser.nonnegative_float("MONTHLY_LIMIT_GB", 0.0)?;
         let active_hours = parser.string("ACTIVE_HOURS")?.unwrap_or_default();
-        let active_hours = active_hours.trim().to_owned();
-        parse_active_hours(&active_hours)
+        let active_hours = parse_active_hours(&active_hours)
             .map_err(|message| config_error("ACTIVE_HOURS", &message))?;
         let tz = parser.string("TZ")?.unwrap_or_else(|| "UTC".to_owned());
-        let tz = tz.trim().to_owned();
-        if !valid_tz(&tz) {
-            return Err(config_error("TZ", "invalid IANA time zone"));
-        }
+        let tz =
+            time_zone(tz.trim()).ok_or_else(|| config_error("TZ", "invalid IANA time zone"))?;
         let access_log = parser.bool("ACCESS_LOG", true)?;
         let config = Config {
             hub,
@@ -363,7 +352,6 @@ impl Config {
             plex_db,
             jellyfin_db,
             probe_cache,
-            allowlist_cache,
             log_level,
             state_dir,
             tmpdir,
@@ -477,10 +465,6 @@ impl Config {
             "PROBE_CACHE={}",
             render_optional_path(&self.probe_cache)
         ));
-        lines.push(format!(
-            "ALLOWLIST_CACHE={}",
-            render_optional_path(&self.allowlist_cache)
-        ));
         match &self.webhook {
             Some(webhook) => {
                 lines.push(format!("WEBHOOK_PORT={}", webhook.port));
@@ -533,8 +517,12 @@ impl Config {
         ));
         lines.push(format!("DAILY_LIMIT_GB={}", self.daily_limit_gb));
         lines.push(format!("MONTHLY_LIMIT_GB={}", self.monthly_limit_gb));
-        lines.push(format!("ACTIVE_HOURS={}", self.active_hours));
-        lines.push(format!("TZ={}", self.tz));
+        let hours = self.active_hours.iter().map(Window::to_string);
+        lines.push(format!(
+            "ACTIVE_HOURS={}",
+            hours.collect::<Vec<_>>().join(",")
+        ));
+        lines.push(format!("TZ={}", self.tz.iana_name().unwrap_or_default()));
         lines.push(format!("ACCESS_LOG={}", render_bool(self.access_log)));
         lines.join("\n")
     }
@@ -777,10 +765,9 @@ impl<'a> Parser<'a> {
         let file = self.path(file_name)?;
         Ok(match file {
             Some(path) if !path.as_os_str().is_empty() => {
-                let contents = Zeroizing::new(
-                    fs::read_to_string(&path)
-                        .map_err(|_| config_error(file_name, "could not be read"))?,
-                );
+                let contents = read_secret(&path).map_err(|error| {
+                    config_error(file_name, &format!("could not be read: {error}"))
+                })?;
                 #[cfg(unix)]
                 if let Ok(metadata) = fs::metadata(&path) {
                     use std::os::unix::fs::PermissionsExt;
@@ -837,18 +824,21 @@ impl<'a> Parser<'a> {
         Ok(Secret::from(token.as_str()))
     }
 
-    fn pledged_mbps(&mut self) -> Result<f64, ConfigError> {
+    fn pledged_mbps(&self) -> Result<f64, ConfigError> {
         for name in ["PLEDGED_MBPS", "RATE_LIMIT_MBPS", "MAX_MBPS"] {
             if let Some(raw) = self.string(name)? {
                 if raw.trim_start().starts_with('-') {
                     return Err(config_error(name, "must not be negative"));
                 }
-                return Ok(leading_mbps(&raw).unwrap_or_else(|| {
-                    self.warnings.push(format!(
-                        "{name} does not start with a number, using {DEFAULT_MBPS} Mbps"
+                if has_thousands_comma(&raw) {
+                    return Err(config_error(
+                        name,
+                        "a number such as 1,000 can mean 1 or 1000. Write 1000 or 1.0",
                     ));
-                    DEFAULT_MBPS
-                }));
+                }
+                return leading_mbps(&raw).ok_or_else(|| {
+                    config_error(name, "must start with a number, such as 50 or 12.5")
+                });
             }
         }
         Ok(DEFAULT_MBPS)
@@ -862,6 +852,18 @@ pub(crate) fn tmpdir_from_env() -> Result<PathBuf, ConfigError> {
 pub(crate) fn is_file_system_root(path: &Path) -> bool {
     path.canonicalize()
         .is_ok_and(|resolved| resolved.parent().is_none())
+}
+
+fn read_secret(path: &Path) -> io::Result<Zeroizing<String>> {
+    // The text never grows: a string that moves leaves a copy of the secret in memory.
+    let mut contents = Zeroizing::new(String::with_capacity(MAX_SECRET_BYTES.saturating_add(1)));
+    fs::File::open(path)?
+        .take((MAX_SECRET_BYTES as u64).saturating_add(1))
+        .read_to_string(&mut contents)?;
+    if contents.len() > MAX_SECRET_BYTES {
+        return Err(io::Error::other("too large"));
+    }
+    Ok(contents)
 }
 
 fn config_error(variable: &str, message: &str) -> ConfigError {
@@ -883,11 +885,16 @@ pub fn parse_bool(raw: &str) -> Option<bool> {
     }
 }
 
-pub fn parse_pledged_mbps(raw: Option<&str>, default: f64) -> f64 {
-    raw.and_then(leading_mbps).unwrap_or(default)
+fn has_thousands_comma(raw: &str) -> bool {
+    let digits = |text: &str| text.bytes().take_while(u8::is_ascii_digit).count();
+    raw.trim_start()
+        .split_once(',')
+        .is_some_and(|(whole, rest)| {
+            !whole.is_empty() && digits(whole) == whole.len() && digits(rest) == 3
+        })
 }
 
-fn leading_mbps(raw: &str) -> Option<f64> {
+pub fn leading_mbps(raw: &str) -> Option<f64> {
     let mut chars = raw.trim_start().chars().peekable();
     let mut number = String::new();
     while chars.peek().is_some_and(|ch| ch.is_ascii_digit()) {
@@ -1023,22 +1030,22 @@ fn hub_error(message: &str) -> ConfigError {
     config_error("HUB_URL", message)
 }
 
-fn valid_tz(value: &str) -> bool {
-    if value.is_empty()
-        || value.starts_with('/')
-        || value.ends_with('/')
-        || value.contains("..")
-        || value.contains("//")
+fn time_zone(name: &str) -> Option<TimeZone> {
+    if name.is_empty()
+        || name.starts_with('/')
+        || name.ends_with('/')
+        || name.contains("..")
+        || name.contains("//")
     {
-        return false;
+        return None;
     }
-    if !value
+    if !name
         .chars()
         .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '+' | '/' | '.'))
     {
-        return false;
+        return None;
     }
-    jiff::tz::TimeZone::get(value).is_ok()
+    TimeZone::get(name).ok()
 }
 
 fn render_bool(value: bool) -> &'static str {

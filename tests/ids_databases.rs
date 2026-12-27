@@ -316,6 +316,36 @@ fn truncated_databases_return_none() {
 }
 
 #[test]
+fn a_value_that_is_longer_than_any_path_is_not_read() {
+    const LONGEST_PATH_IN_LINUX: usize = 4095;
+    let temp = tempfile::tempdir().unwrap();
+    let plex_path = temp.path().join("plex.db");
+    plex_database(&plex_path, true, false);
+    let jellyfin_path = temp.path().join("jellyfin.db");
+    jellyfin_database(&jellyfin_path, true, false);
+    for (length, is_read) in [
+        (LONGEST_PATH_IN_LINUX, true),
+        (2 * LONGEST_PATH_IN_LINUX, false),
+    ] {
+        let film = format!("/{:d>1$}", "/film.mkv", length - 1);
+        for (database, change) in [
+            (&plex_path, "UPDATE media_parts SET file = ?"),
+            (
+                &jellyfin_path,
+                "UPDATE BaseItems SET Path = ? WHERE Id = 'movie-id'",
+            ),
+        ] {
+            let connection = Connection::open(database).unwrap();
+            assert_eq!(connection.execute(change, [&film]).unwrap(), 1);
+        }
+        for index in [plex::load(&plex_path), jellyfin::load(&jellyfin_path)] {
+            let found = index.unwrap().lookup(&film, 100);
+            assert_eq!(found.is_some(), is_read, "{length}");
+        }
+    }
+}
+
+#[test]
 fn locked_database_is_an_error() {
     let temp = tempfile::tempdir().unwrap();
     let database = temp.path().join("plex.db");

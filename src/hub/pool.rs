@@ -1,12 +1,11 @@
 use std::cell::Cell;
 use std::collections::HashMap;
-use std::collections::hash_map::RandomState;
-use std::hash::{BuildHasher, Hasher};
 use std::io;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use crate::config::Config;
+use crate::heartbeat::random_fraction;
 use crate::hub::tunnel::{ConnectError, RefusedCommand, TlsSetup, Tunnel, TunnelCloser, connect};
 use crate::shutdown::Stop;
 use crate::types::Verdict;
@@ -73,7 +72,7 @@ pub struct PoolState {
     backoff_until: Option<Instant>,
     auth_until: Option<Instant>,
     auth_probe_needed: bool,
-    probe_in_flight: bool,
+    refusals_count_from: u64,
     probe_attempt: Option<u64>,
     pending_probe: Option<PendingProbe>,
     short_lifetime: Duration,
@@ -91,7 +90,6 @@ pub struct PoolState {
     attempts: HashMap<u64, ConnectAttempt>,
     idle: usize,
     active: usize,
-    last_auth_code: Option<u16>,
 }
 
 impl PoolState {
@@ -113,7 +111,7 @@ impl PoolState {
             backoff_until: None,
             auth_until: None,
             auth_probe_needed: false,
-            probe_in_flight: false,
+            refusals_count_from: 0,
             probe_attempt: None,
             pending_probe: None,
             short_lifetime: SHORT_TUNNEL_LIFETIME,
@@ -131,7 +129,6 @@ impl PoolState {
             attempts: HashMap::new(),
             idle: 0,
             active: 0,
-            last_auth_code: None,
         }
     }
 
@@ -160,7 +157,7 @@ impl PoolState {
                 None => self.missing(),
             },
             PoolPhase::Probing => {
-                if self.probe_in_flight || self.pending_probe.is_some() {
+                if self.probe_attempt.is_some() || self.pending_probe.is_some() {
                     0
                 } else {
                     1
@@ -215,17 +212,10 @@ impl PoolState {
         }
     }
 
-    pub fn try_start_connect(&mut self, now: Instant) -> Option<ConnectAttempt> {
-        if self.wanted(now) == 0 {
-            return None;
-        }
-        Some(self.start_connect(now))
-    }
-
     pub fn start_connect(&mut self, now: Instant) -> ConnectAttempt {
         self.refresh(now);
         let probe = self.phase == PoolPhase::Probing
-            && !self.probe_in_flight
+            && self.probe_attempt.is_none()
             && self.pending_probe.is_none();
         let replaces_held = self.held > 0 && self.unheld() == 0;
         let id = self.next_attempt;
@@ -237,7 +227,6 @@ impl PoolState {
             probe,
         };
         if probe {
-            self.probe_in_flight = true;
             self.probe_attempt = Some(id);
         }
         if replaces_held {
@@ -305,18 +294,6 @@ impl PoolState {
 
     pub fn short_idle_failed(&mut self, now: Instant, factor: f64) -> Duration {
         self.refresh(now);
-        self.pending_probe = None;
-        self.fail(now, now, factor)
-    }
-
-    fn short_idle_failed_for(&mut self, now: Instant, attempt_id: u64, factor: f64) -> Duration {
-        self.refresh(now);
-        if self
-            .pending_probe
-            .is_some_and(|pending| pending.attempt.id() == attempt_id)
-        {
-            self.pending_probe = None;
-        }
         self.fail(now, now, factor)
     }
 
@@ -347,7 +324,6 @@ impl PoolState {
             _ => until,
         });
         self.phase = PoolPhase::Backoff;
-        self.probe_in_flight = false;
         self.probe_attempt = None;
         self.recovery = self.recovery.wrapping_add(1);
         if self
@@ -363,14 +339,16 @@ impl PoolState {
         &mut self,
         now: Instant,
         attempt: ConnectAttempt,
-        code: u16,
         random: f64,
     ) -> bool {
         self.remove_attempt(attempt);
-        self.auth_rejected_with_jitter(now, code, random)
+        if attempt.id < self.refusals_count_from {
+            return false;
+        }
+        self.auth_rejected_with_jitter(now, random)
     }
 
-    pub fn auth_rejected_with_jitter(&mut self, now: Instant, code: u16, random: f64) -> bool {
+    pub fn auth_rejected_with_jitter(&mut self, now: Instant, random: f64) -> bool {
         self.refresh(now);
         let was_paused =
             self.phase == PoolPhase::AuthPaused || self.auth_until.is_some_and(|until| now < until);
@@ -389,11 +367,9 @@ impl PoolState {
         });
         self.auth_probe_needed = true;
         self.phase = PoolPhase::AuthPaused;
-        self.probe_in_flight = false;
         self.probe_attempt = None;
         self.clear_loss();
         self.recovery = self.recovery.wrapping_add(1);
-        self.last_auth_code = Some(code);
         !was_paused
     }
 
@@ -406,6 +382,7 @@ impl PoolState {
             return;
         }
         self.auth_until = None;
+        self.refusals_count_from = self.next_attempt;
         if self.auth_probe_needed || self.failures > 0 {
             self.phase = PoolPhase::Probing;
         } else {
@@ -413,24 +390,16 @@ impl PoolState {
         }
     }
 
-    pub fn idle_ended(&mut self, now: Instant) {
-        self.idle_ended_for(now, None);
-    }
-
-    fn idle_ended_for(&mut self, now: Instant, attempt_id: Option<u64>) -> bool {
+    pub fn idle_ended(&mut self, now: Instant, attempt_id: u64) -> bool {
         let proven = self.finish_idle(now, attempt_id, true);
         self.hold_one();
         proven
     }
 
-    pub fn idle_lost(&mut self, now: Instant, lived: Duration, random: f64) -> bool {
-        self.idle_lost_for(now, None, lived, random)
-    }
-
-    fn idle_lost_for(
+    pub fn idle_lost(
         &mut self,
         now: Instant,
-        attempt_id: Option<u64>,
+        attempt_id: u64,
         lived: Duration,
         random: f64,
     ) -> bool {
@@ -477,10 +446,9 @@ impl PoolState {
         self.loss_attempt = None;
     }
 
-    fn finish_idle(&mut self, now: Instant, attempt_id: Option<u64>, allow_proof: bool) -> bool {
+    fn finish_idle(&mut self, now: Instant, attempt_id: u64, allow_proof: bool) -> bool {
         self.refresh(now);
-        let pending_id = self.pending_probe.map(|pending| pending.attempt.id());
-        let is_pending = pending_id.is_some() && (attempt_id.is_none() || attempt_id == pending_id);
+        let is_pending = self.is_pending(attempt_id);
         let proven = if allow_proof && is_pending {
             if let Some(attempt) = self.due_probe(now) {
                 self.prove_pending(now, attempt.id())
@@ -500,15 +468,7 @@ impl PoolState {
         proven
     }
 
-    pub fn command_received(&mut self, now: Instant) {
-        self.refresh(now);
-        if let Some(pending) = self.pending_probe {
-            self.prove_pending(now, pending.attempt.id());
-        }
-        self.account_command();
-    }
-
-    fn command_received_for(&mut self, now: Instant, attempt_id: u64) -> bool {
+    pub fn command_received(&mut self, now: Instant, attempt_id: u64) -> bool {
         self.refresh(now);
         let proven = self.prove_pending(now, attempt_id);
         self.account_command();
@@ -616,10 +576,6 @@ impl PoolState {
         self.failures
     }
 
-    pub fn last_auth_code(&self) -> Option<u16> {
-        self.last_auth_code
-    }
-
     pub fn auth_pause(&self) -> Duration {
         self.auth_pause
     }
@@ -647,7 +603,6 @@ impl PoolState {
         self.backoff_until = None;
         self.auth_until = None;
         self.auth_probe_needed = false;
-        self.probe_in_flight = false;
         self.probe_attempt = None;
         self.held = self.missing();
         self.recovered_at = Some(now);
@@ -716,7 +671,6 @@ impl PoolState {
         let removed = self.attempts.remove(&attempt.id).is_some();
         if removed && self.probe_attempt == Some(attempt.id) {
             self.probe_attempt = None;
-            self.probe_in_flight = false;
         }
         removed
     }
@@ -736,7 +690,7 @@ fn is_recent(at: Option<Instant>, now: Instant) -> bool {
     at.is_some_and(|at| now.saturating_duration_since(at) < LOSS_QUIET_TIME)
 }
 
-fn random_fraction(random: f64) -> f64 {
+fn clamp_fraction(random: f64) -> f64 {
     if random.is_finite() {
         random.clamp(0.0, 1.0)
     } else {
@@ -745,11 +699,11 @@ fn random_fraction(random: f64) -> f64 {
 }
 
 fn random_duration(min: Duration, max: Duration, random: f64) -> Duration {
-    min.saturating_add((max - min).mul_f64(random_fraction(random)))
+    min.saturating_add((max - min).mul_f64(clamp_fraction(random)))
 }
 
 fn auth_pause_duration(base: Duration, random: f64) -> Duration {
-    base.mul_f64(1.0 + random_fraction(random) * 0.2)
+    base.mul_f64(1.0 + clamp_fraction(random) * 0.2)
 }
 
 pub type BoolCallback = Arc<dyn Fn() -> bool + Send + Sync>;
@@ -810,6 +764,12 @@ struct SharedInner {
     recovery_log_pending: bool,
 }
 
+impl SharedInner {
+    fn busy_workers(&self) -> usize {
+        self.workers.saturating_sub(self.pool.connecting())
+    }
+}
+
 #[derive(Debug)]
 struct Shared {
     inner: Mutex<SharedInner>,
@@ -817,11 +777,7 @@ struct Shared {
 }
 
 impl Shared {
-    fn new(config: &Config) -> Self {
-        Self::with_pool(PoolState::from_config(config))
-    }
-
-    fn with_pool(pool: PoolState) -> Self {
+    fn new(pool: PoolState) -> Self {
         Self {
             inner: Mutex::new(SharedInner {
                 pool,
@@ -852,20 +808,12 @@ pub struct PoolHandle {
 }
 
 impl PoolHandle {
-    pub fn new(config: &Config) -> Self {
-        Self {
-            shared: Arc::new(Shared::new(config)),
-            stop: Stop::new(),
-        }
-    }
-
     pub fn auth_rejected(&self, code: u16) {
         let (new_pause, pause) = {
             let mut inner = lock(&self.shared.inner);
-            let new_pause =
-                inner
-                    .pool
-                    .auth_rejected_with_jitter(Instant::now(), code, random_unit());
+            let new_pause = inner
+                .pool
+                .auth_rejected_with_jitter(Instant::now(), random_fraction());
             inner.recovery_log_pending = true;
             let pause = inner.pool.auth_pause();
             self.shared.notify_change(&mut inner);
@@ -903,25 +851,14 @@ impl PoolHandle {
 
     pub fn wait_stopped(&self, timeout: Duration) -> bool {
         self.notify();
-        let started = Instant::now();
-        let mut inner = lock(&self.shared.inner);
-        loop {
-            if self.stop.is_set() && inner.supervisor_done && inner.workers == 0 {
-                return true;
-            }
-            let elapsed = started.elapsed();
-            if elapsed >= timeout {
-                return false;
-            }
-            let remaining = timeout.saturating_sub(elapsed).min(CONTROL_WAIT);
-            match self.shared.changed.wait_timeout(inner, remaining) {
-                Ok((next, _)) => inner = next,
-                Err(poisoned) => {
-                    let (next, _) = poisoned.into_inner();
-                    inner = next;
-                }
-            }
-        }
+        let (_inner, waited) = self
+            .shared
+            .changed
+            .wait_timeout_while(lock(&self.shared.inner), timeout, |inner| {
+                !(self.stop.is_set() && inner.supervisor_done && inner.busy_workers() == 0)
+            })
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        !waited.timed_out()
     }
 }
 
@@ -949,7 +886,7 @@ impl Supervisor {
         let mut pool = PoolState::from_config(runtime.config.as_ref());
         pool.short_lifetime = short_lifetime;
         pool.young_lifetime = young_lifetime;
-        let shared = Arc::new(Shared::with_pool(pool));
+        let shared = Arc::new(Shared::new(pool));
         let handle = PoolHandle {
             shared: Arc::clone(&shared),
             stop: runtime.stop.clone(),
@@ -1038,7 +975,7 @@ impl Drop for WorkerGuard {
         let now = Instant::now();
         let mut inner = lock(&self.shared.inner);
         if inner.idle.remove(&self.attempt.id()).is_some() {
-            let _ = inner.pool.finish_idle(now, Some(self.attempt.id()), false);
+            let _ = inner.pool.finish_idle(now, self.attempt.id(), false);
         } else if inner.pool.attempts.contains_key(&self.attempt.id()) {
             inner.pool.connect_cancelled(now, self.attempt);
         }
@@ -1213,7 +1150,7 @@ fn wait_connect_gap(runtime: &Runtime, shared: &Shared, first: bool) -> bool {
     if inner.pool.wanted(started) == 0 {
         return false;
     }
-    let gap = inner.pool.connect_gap(random_unit());
+    let gap = inner.pool.connect_gap(random_fraction());
     if !inner.pool.is_paced() {
         drop(inner);
         if !first {
@@ -1375,8 +1312,7 @@ fn worker_main(worker: WorkerCtx) {
                 let new_pause = inner.pool.connect_auth_rejected_with_jitter(
                     Instant::now(),
                     attempt,
-                    code,
-                    random_unit(),
+                    random_fraction(),
                 );
                 inner.recovery_log_pending = true;
                 let pause = inner.pool.auth_pause();
@@ -1435,8 +1371,7 @@ fn worker_main(worker: WorkerCtx) {
         return;
     };
     let own_close = inner.stopping || inner.blocked || blocked_now || stop.is_set();
-    let auth_paused = inner.pool.phase == PoolPhase::AuthPaused
-        || inner.pool.auth_until.is_some_and(|until| now < until);
+    let auth_paused = inner.pool.phase(now) == PoolPhase::AuthPaused;
     let lived = now.saturating_duration_since(idle.started);
     let short_lived = lived < inner.pool.short_lifetime;
     let refused = command == IdleCommand::Refused;
@@ -1450,7 +1385,7 @@ fn worker_main(worker: WorkerCtx) {
         _ => None,
     };
     if let Some(bytes) = command {
-        let proven = inner.pool.command_received_for(now, attempt.id());
+        let proven = inner.pool.command_received(now, attempt.id());
         let held = inner.pool.hold_for_answer(now);
         let recovered = note_good_tunnel(&mut inner, proven);
         shared.notify_change(&mut inner);
@@ -1468,7 +1403,7 @@ fn worker_main(worker: WorkerCtx) {
                 let mut inner = lock(&shared.inner);
                 inner
                     .pool
-                    .command_judged(Instant::now(), verdict, held, lived, random_unit());
+                    .command_judged(Instant::now(), verdict, held, lived, random_fraction());
                 shared.notify_change(&mut inner);
                 inner.pool.take_loss_warning()
             };
@@ -1482,16 +1417,14 @@ fn worker_main(worker: WorkerCtx) {
         let proven = if lost {
             inner
                 .pool
-                .idle_lost_for(now, Some(attempt.id()), lived, random_unit())
+                .idle_lost(now, attempt.id(), lived, random_fraction())
         } else {
-            inner.pool.idle_ended_for(now, Some(attempt.id()))
+            inner.pool.idle_ended(now, attempt.id())
         };
         let recovered = note_good_tunnel(&mut inner, proven);
         let loss_warning = inner.pool.take_loss_warning();
         let failure = if failed {
-            let delay = inner
-                .pool
-                .short_idle_failed_for(now, attempt.id(), random_factor());
+            let delay = inner.pool.short_idle_failed(now, random_factor());
             note_connect_failure(
                 &mut inner,
                 now,
@@ -1517,13 +1450,8 @@ fn worker_main(worker: WorkerCtx) {
     }
 }
 
-fn random_unit() -> f64 {
-    let value = RandomState::new().build_hasher().finish();
-    (value >> 11) as f64 / 9_007_199_254_740_992.0
-}
-
 fn random_factor() -> f64 {
-    0.5 + random_unit() * 0.5
+    0.5 + random_fraction() * 0.5
 }
 
 fn close_idle(shared: &Shared) {
@@ -1533,7 +1461,7 @@ fn close_idle(shared: &Shared) {
         let count = idle.len();
         let now = Instant::now();
         for id in idle.keys() {
-            let _ = inner.pool.finish_idle(now, Some(*id), false);
+            let _ = inner.pool.finish_idle(now, *id, false);
         }
         if count > 0 {
             shared.notify_change(&mut inner);
@@ -1607,25 +1535,13 @@ fn wait_changed(shared: &Shared, generation: u64, next: Option<Instant>) {
 }
 
 fn wait_for_workers(shared: &Shared, timeout: Duration) {
-    let started = Instant::now();
-    let mut inner = lock(&shared.inner);
-    loop {
-        if inner.workers == 0 {
-            return;
-        }
-        let elapsed = started.elapsed();
-        if elapsed >= timeout {
-            return;
-        }
-        let remaining = timeout.saturating_sub(elapsed);
-        match shared.changed.wait_timeout(inner, remaining) {
-            Ok((next, _)) => inner = next,
-            Err(poisoned) => {
-                let (next, _) = poisoned.into_inner();
-                inner = next;
-            }
-        }
-    }
+    drop(
+        shared
+            .changed
+            .wait_timeout_while(lock(&shared.inner), timeout, |inner| {
+                inner.busy_workers() > 0
+            }),
+    );
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

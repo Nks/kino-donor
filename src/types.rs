@@ -1,6 +1,26 @@
+use std::path::Path;
+
 use serde::{Deserialize, Serialize};
 
 pub(crate) const VIDEO_EXTENSIONS: [&str; 7] = ["mkv", "mp4", "m4v", "avi", "ts", "webm", "mov"];
+const SUBTITLE_EXTENSIONS: [&str; 4] = ["srt", "ass", "ssa", "vtt"];
+
+pub(crate) fn is_video_name(path: &str) -> bool {
+    has_extension(path, &VIDEO_EXTENSIONS)
+}
+
+pub(crate) fn is_subtitle_name(path: &str) -> bool {
+    has_extension(path, &SUBTITLE_EXTENSIONS)
+}
+
+fn has_extension(path: &str, extensions: &[&str]) -> bool {
+    let extension = Path::new(path).extension().and_then(|value| value.to_str());
+    extension.is_some_and(|extension| {
+        extensions
+            .iter()
+            .any(|candidate| candidate.eq_ignore_ascii_case(extension))
+    })
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -27,8 +47,6 @@ impl Kind {
         }
     }
 }
-
-pub const ALL: [Kind; 2] = Kind::ALL;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {

@@ -11,7 +11,7 @@
 mod landlock;
 
 use std::fs;
-use std::io::Read;
+use std::io::{BufRead, Read};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -19,6 +19,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use kino_donor::config::Config;
+use kino_donor::landlock::{LandlockMode, Policy, enforce};
 use kino_donor::usage::{PauseReason, Usage};
 use serde_json::Value;
 use tempfile::TempDir;
@@ -309,7 +310,7 @@ fn check_config_agrees_with_run_about_starting() {
             "CA file",
             vec![("HUB_CA_FILE", missing)],
             false,
-            "would not start: hub TLS",
+            "would not start: hub TLS: HUB_CA_FILE /nonexistent/path: No such file",
         ),
         (
             "read-only state",
@@ -362,6 +363,29 @@ fn check_config_agrees_with_run_about_starting() {
         for path in [&fixture.movies, &fixture.state] {
             set_mode(path, 0o700);
         }
+    }
+}
+
+#[test]
+fn run_names_a_ca_file_that_it_cannot_use() {
+    let fixture = Fixture::new();
+    let empty = fixture.tmp.join("empty.pem");
+    fs::write(&empty, "").unwrap();
+    let empty = empty.to_str().unwrap();
+    let damaged = fixture.tmp.join("damaged.pem");
+    let marks = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+    fs::write(&damaged, marks).unwrap();
+    let damaged = damaged.to_str().unwrap();
+    for (path, reason) in [
+        ("/nonexistent/path", "No such file"),
+        (empty, "no certificate"),
+        (damaged, "invalid peer certificate"),
+    ] {
+        let extra = [("DONOR_TOKEN", "check-token"), ("HUB_CA_FILE", path)];
+        let run = fixture.output(&["run"], &extra);
+        assert_eq!(run.status.code(), Some(1), "{run:?}");
+        let expected = format!("could not initialize hub TLS: HUB_CA_FILE {path}: {reason}");
+        assert!(text(&run.stderr).contains(&expected), "{run:?}");
     }
 }
 
@@ -861,9 +885,17 @@ fn scan_reports_ignore_files_over_a_limit_as_errors() {
 fn scan_shows_invisible_characters_in_names() {
     let fixture = Fixture::new();
     fs::write(fixture.movies.join("a\u{202e}b\u{2069}c\u{200b}.txt"), "").unwrap();
+    fs::File::create(fixture.movies.join("a\u{202e}b.mkv"))
+        .unwrap()
+        .set_len(1_048_576)
+        .unwrap();
     let stdout = text(&fixture.output(&["scan"], &[]).stdout);
     assert!(
         stdout.contains("exclude\tmovies\tnot a video file\ta\\u202eb\\u2069c\\u200b.txt\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("publish\tmovies\t1048576\ta\\u202eb.mkv\n"),
         "{stdout}"
     );
 }
@@ -1046,4 +1078,123 @@ fn scan_names_the_rules_that_matched_nothing() {
     );
     let output = fixture.output(&["scan"], &[("EXCLUDE_DIRS", "Family")]);
     assert!(!text(&output.stdout).contains("warning"), "{output:?}");
+}
+
+#[test]
+fn the_start_says_why_landlock_cannot_be_enforced() {
+    if landlock::skip_requested() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let mut run = fixture.command(&["run"], &[("DONOR_TOKEN", "test-token")]);
+    let output = thread::spawn(move || {
+        let everything = vec![PathBuf::from("/")];
+        let policy = Policy {
+            read: everything.clone(),
+            execute: everything.clone(),
+            write: everything,
+            ..Policy::default()
+        };
+        // Linux allows only 16 of them on top of each other, and the agent inherits those of this thread.
+        while enforce(&policy, LandlockMode::Require).is_ok() {}
+        run.output().unwrap()
+    })
+    .join()
+    .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let errors = text(&output.stderr);
+    assert!(errors.contains("could not enforce landlock: "), "{errors}");
+    assert!(errors.contains("Argument list too long"), "{errors}");
+}
+
+#[test]
+fn the_log_says_that_damaged_counters_start_again_at_0() {
+    let fixture = Fixture::new();
+    fs::write(fixture.state.join("usage.json"), "{broken").unwrap();
+    let log = fixture.temp.path().join("log");
+    let _agent = Agent(
+        fixture
+            .command(&["run"], &[("DONOR_TOKEN", "test-token")])
+            .stdout(fs::File::create(&log).unwrap())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut written = String::new();
+    while !written.contains("damaged usage file") && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+        written = fs::read_to_string(&log).unwrap();
+    }
+    assert!(written.contains("counting from 0 again"), "{written}");
+}
+
+#[test]
+fn relay_locks_itself_in_and_takes_64_connections() {
+    let fixture = Fixture::new();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let hub = format!("https://localhost:{port}");
+    let mut relay = Agent(
+        fixture
+            .command(&["relay"], &[("HUB_URL", &hub)])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut log = std::io::BufReader::new(relay.0.stdout.take().unwrap()).lines();
+    let limits = log.next().unwrap().unwrap();
+    if !landlock::skip_requested() {
+        assert!(limits.contains(" files=true network=true "), "{limits}");
+    }
+    assert!(log.next().unwrap().unwrap().contains("passes connections"));
+    let mut open = (0..70)
+        .map(|_| {
+            let stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            stream.set_nonblocking(true).unwrap();
+            stream
+        })
+        .collect::<Vec<_>>();
+    let mut drop_refused = || {
+        open.retain_mut(|stream| {
+            stream
+                .read(&mut [0])
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::WouldBlock)
+        });
+        open.len()
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while drop_refused() > 64 {
+        assert!(Instant::now() < deadline, "more than 64 connections");
+        thread::sleep(Duration::from_millis(20));
+    }
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(drop_refused(), 64);
+}
+
+#[test]
+fn check_config_names_state_files_that_the_agent_cannot_use() {
+    let mut fixture = Fixture::new();
+    let token = [("DONOR_TOKEN", "check-token")];
+    let closed = fixture.state.join("usage.json");
+    fs::write(&closed, "{}").unwrap();
+    let good = text(&fixture.output(&["check-config"], &token).stdout);
+    assert!(good.ends_with("\nrun would start\n"), "{good}");
+    assert!(!good.contains("down --volumes"), "{good}");
+    set_mode(&closed, 0o000);
+    let unreadable = text(&fixture.output(&["check-config"], &token).stdout);
+    fixture.state = "/kino-old-state".into();
+    let of_another_user = text(&fixture.output(&["check-config"], &token).stdout);
+    for (shown, file) in [
+        (unreadable, closed.to_str().unwrap()),
+        (of_another_user, "/kino-old-state/catalog.v1.jsonl"),
+    ] {
+        assert!(shown.contains(&format!("cannot use {file}: ")), "{shown}");
+        assert!(shown.contains("`docker compose down --volumes`"), "{shown}");
+        assert!(!shown.ends_with("\nrun would start\n"), "{shown}");
+    }
+    assert_eq!(fs::read_dir("/kino-old-state").unwrap().count(), 1);
 }

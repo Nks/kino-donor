@@ -23,6 +23,7 @@ use crate::types::Kind;
 use crate::usage::{BYTES_PER_GB, PAUSE_FILE, PauseReason, Usage};
 
 const USAGE: &str = "usage: kino-donor [run|check-config|check-isolation|healthcheck [relay]|scan|pause|resume|stats [--json]|relay|version]";
+const OLD_FILES_HELP: &str = "Did another user run the agent before? Remove the old files with `docker compose down --volumes`. This also resets the traffic counters and a pause";
 const RESUME_WAIT: Duration = Duration::from_secs(5);
 const RESUME_POLL: Duration = Duration::from_millis(100);
 
@@ -69,7 +70,7 @@ pub fn check_config() -> ExitCode {
     }
     if let Some(container) = container {
         let mut found = container.check(&config, limits.as_ref());
-        found.extend(Isolation::new(&config).check());
+        found.extend(Isolation::new(&config).check(true));
         for line in found {
             if line.level == Level::Fail {
                 blockers.push(line.text);
@@ -84,7 +85,7 @@ pub fn check_config() -> ExitCode {
     ] {
         lines.push(verdict(name, path, "readable", &readable(kind, path)));
     }
-    let state = writable(&config.state_dir).and_then(|()| match Usage::peek(&config)? {
+    let state = writable(&config.state_dir).and_then(|()| match Usage::peek(&config) {
         (usage, Some(error)) if usage.blocked() == Some(PauseReason::StateUnwritable) => Err(error),
         _ => Ok(()),
     });
@@ -93,6 +94,10 @@ pub fn check_config() -> ExitCode {
         blockers.push(state_line.clone());
     }
     lines.push(state_line);
+    let old_files = usable_files(&config.state_dir);
+    if let Err(error) = &old_files {
+        lines.push(format!("warning: STATE_DIR: {error}. {OLD_FILES_HELP}"));
+    }
     for (name, path) in [
         ("FFMPEG_PATH", &config.ffmpeg_path),
         ("FFPROBE_PATH", &config.ffprobe_path),
@@ -108,7 +113,10 @@ pub fn check_config() -> ExitCode {
         );
     }
     if blockers.is_empty() {
-        lines.push("run would start".to_owned());
+        lines.push(match old_files {
+            Ok(()) => "run would start".to_owned(),
+            Err(_) => "run would start, but cannot use its old files: see STATE_DIR".to_owned(),
+        });
     }
     lines.extend(
         blockers
@@ -127,7 +135,7 @@ pub fn check_isolation() -> ExitCode {
     let container = Container::read();
     let limits = run::enforce(&config).ok();
     let mut found = container.check(&config, limits.as_ref());
-    found.extend(Isolation::new(&config).check());
+    found.extend(Isolation::new(&config).check(true));
     let written = print(&found.iter().map(Line::to_string).collect::<Vec<_>>());
     ExitCode::from(u8::from(failed(&found) || !written))
 }
@@ -218,7 +226,7 @@ pub fn pause() -> ExitCode {
             Err(error) if !path.exists() => return Err(error),
             _ => {}
         }
-        Ok(vec![Stats::read(config)?.state_line()])
+        Ok(vec![Stats::read(config).state_line()])
     })
 }
 
@@ -235,7 +243,7 @@ pub fn resume() -> ExitCode {
             resumed_at = 0;
         }
         let confirmed = agent_confirms_resume(config, resumed_at);
-        let mut stats = Stats::read(config)?;
+        let mut stats = Stats::read(config);
         if confirmed {
             return Ok(vec![stats.state_line()]);
         }
@@ -251,7 +259,7 @@ pub fn resume() -> ExitCode {
 
 pub fn stats(as_json: bool) -> ExitCode {
     with_state("stats", |config| {
-        let stats = Stats::read(config)?;
+        let stats = Stats::read(config);
         if as_json {
             Ok(vec![serde_json::to_string(&stats)?])
         } else {
@@ -315,8 +323,8 @@ struct Traffic {
 }
 
 impl Stats {
-    fn read(config: &Config) -> io::Result<Self> {
-        let (usage, problem) = Usage::peek(config)?;
+    fn read(config: &Config) -> Self {
+        let (usage, problem) = Usage::peek(config);
         if let Some(problem) = problem {
             eprintln!("usage counters: {problem}");
         }
@@ -338,7 +346,7 @@ impl Stats {
             },
         };
         let snapshot = usage.snapshot();
-        Ok(Self {
+        Self {
             state,
             lost_for,
             reason: reasons.first().copied(),
@@ -350,7 +358,7 @@ impl Stats {
                 month_limit_bytes: (config.monthly_limit_gb * BYTES_PER_GB) as u64,
             },
             status,
-        })
+        }
     }
 
     fn state_line(&self) -> String {
@@ -440,6 +448,35 @@ fn writable(path: &Path) -> io::Result<()> {
     let probe = folder.join(format!(".kino-donor-check.{}", std::process::id()));
     File::create_new(&probe)?;
     fs::remove_file(&probe)
+}
+
+fn usable_files(folder: &Path) -> io::Result<()> {
+    if !folder.exists() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(folder)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let file = entry.path();
+        match File::open(&file).and_then(|_| replaceable(&file)) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                let message = format!("cannot use {}: {error}", shown(&file));
+                return Err(io::Error::new(error.kind(), message));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+// The kernel checks the right to remove an entry before it refuses rmdir for a file.
+fn replaceable(file: &Path) -> io::Result<()> {
+    match fs::remove_dir(file) {
+        Err(error) if error.kind() == io::ErrorKind::NotADirectory => Ok(()),
+        result => result,
+    }
 }
 
 fn executable(path: &Path) -> io::Result<()> {

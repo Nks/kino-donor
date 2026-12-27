@@ -40,10 +40,13 @@ pub struct TestCert {
 }
 
 pub fn make_cert() -> TestCert {
+    make_cert_for(&["127.0.0.1", "localhost"])
+}
+
+pub fn make_cert_for(names: &[&str]) -> TestCert {
     let temp = tempfile::tempdir().unwrap();
-    let certified =
-        rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned(), "localhost".to_owned()])
-            .unwrap();
+    let names = names.iter().map(ToString::to_string).collect::<Vec<_>>();
+    let certified = rcgen::generate_simple_self_signed(names).unwrap();
     let ca_file = temp.path().join("ca.pem");
     std::fs::write(&ca_file, certified.cert.pem()).unwrap();
     TestCert {
@@ -90,7 +93,6 @@ pub fn make_config(cert: &TestCert, port: u16) -> Config {
         plex_db: None,
         jellyfin_db: None,
         probe_cache: None,
-        allowlist_cache: None,
         log_level: log::LevelFilter::Info,
         state_dir: PathBuf::from("/state"),
         tmpdir: PathBuf::from("/tmp"),
@@ -110,8 +112,8 @@ pub fn make_config(cert: &TestCert, port: u16) -> Config {
         child_memory_limit_mb: 512,
         daily_limit_gb: 0.0,
         monthly_limit_gb: 0.0,
-        active_hours: String::new(),
-        tz: String::new(),
+        active_hours: Vec::new(),
+        tz: jiff::tz::TimeZone::UTC,
         access_log: true,
     }
 }

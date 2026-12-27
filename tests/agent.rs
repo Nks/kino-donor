@@ -1040,6 +1040,25 @@ fn stop_does_not_wait_for_a_transfer_that_nobody_reads() {
 }
 
 #[test]
+fn stop_does_not_wait_for_a_hub_that_does_not_answer() {
+    let cert = make_cert();
+    let hub = AgentHub::start_hold(&cert);
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("https://{}", silent.local_addr().unwrap());
+    let dirs = AgentDirs::new();
+    let extra = [("LOG_LEVEL", "info"), ("HUB_URL", url.as_str())];
+    let mut child = spawn_agent(&dirs, &hub, &cert, &extra);
+    let _status_and_tunnels = [(); 3].map(|()| silent.accept().unwrap());
+    let stopping = Instant::now();
+    let (status, stdout, stderr) = stop_agent(&mut child);
+    let elapsed = stopping.elapsed();
+    let output = format!("{stdout}{stderr}");
+    assert!(status.success(), "agent exit status was {status}");
+    assert!(elapsed < Duration::from_secs(5), "stop took {elapsed:?}");
+    assert!(output.contains("stopped cleanly"), "{output}");
+}
+
+#[test]
 fn daily_limit_cuts_transfer_and_survives_restart() {
     let cert = make_cert();
     let hub = AgentHub::start_hold(&cert);

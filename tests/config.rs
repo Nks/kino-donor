@@ -12,7 +12,8 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use kino_donor::config::{Config, ConfigError, LandlockMode, LogFormat, parse_pledged_mbps};
+use kino_donor::config::{Config, ConfigError, LandlockMode, LogFormat, leading_mbps};
+use kino_donor::usage::{Window, parse_active_hours};
 use log::LevelFilter;
 use serde_json::Value;
 
@@ -61,7 +62,6 @@ fn defaults_cover_every_variable() {
     assert_eq!(config.plex_db, None);
     assert_eq!(config.jellyfin_db, None);
     assert_eq!(config.probe_cache, None);
-    assert_eq!(config.allowlist_cache, None);
     assert_eq!(config.log_level, LevelFilter::Info);
     assert_eq!(config.state_dir, PathBuf::from("/state"));
     assert_eq!(config.tmpdir, PathBuf::from("/tmp"));
@@ -79,8 +79,8 @@ fn defaults_cover_every_variable() {
     assert_eq!(config.child_memory_limit_mb, 512);
     assert_eq!(config.daily_limit_gb, 0.0);
     assert_eq!(config.monthly_limit_gb, 0.0);
-    assert_eq!(config.active_hours, "");
-    assert_eq!(config.tz, "UTC");
+    assert!(config.active_hours.is_empty());
+    assert_eq!(config.tz.iana_name(), Some("UTC"));
     assert!(config.access_log);
 }
 
@@ -186,7 +186,6 @@ fn bad_values_name_the_variable() {
     for name in booleans {
         let error = parse_with_token(&[(name, "maybe")]).unwrap_err();
         assert_eq!(error.variable, name);
-        assert_eq!(error.exit_code(), 2);
     }
     let numbers = [
         "POOL_SIZE",
@@ -254,7 +253,6 @@ fn folders_must_not_be_the_root_folder() {
                 error.to_string(),
                 format!("{name}: must not be the root folder /")
             );
-            assert_eq!(error.exit_code(), 2);
         }
         assert!(parse_with_token(&[(name, temp.path().to_str().unwrap())]).is_ok());
         let in_root = link.join("kino-missing");
@@ -360,31 +358,48 @@ fn pledged_aliases_and_precedence_match_python() {
 }
 
 #[test]
-fn unusable_speed_limits_warn_about_the_default() {
+fn a_speed_limit_that_cannot_be_read_stops_the_start() {
     for name in ["PLEDGED_MBPS", "RATE_LIMIT_MBPS", "MAX_MBPS"] {
-        for raw in [".5", "~50", "fast"] {
-            let (config, warnings) = parse_with_token(&[(name, raw)]).unwrap();
-            assert_eq!(config.pledged_mbps, 300.0);
-            assert_eq!(warnings.len(), 1, "{warnings:?}");
-            assert!(warnings[0].contains(name) && warnings[0].contains("300"));
+        for raw in [".5", "~50", "fast", "+5", ","] {
+            let error = parse_with_token(&[(name, raw)]).unwrap_err();
+            assert_eq!(error.variable, name, "{raw}");
+            assert!(error.message.contains("start with a number"), "{error}");
+        }
+        for raw in ["1,000", " 1,000 ", "12,345 mbps", "1,000,000", "0,500"] {
+            let error = parse_with_token(&[(name, raw)]).unwrap_err();
+            assert_eq!(error.variable, name, "{raw}");
+            assert!(error.message.contains("1 or 1000"), "{error}");
         }
     }
-    for raw in ["", "0", "50 mbps"] {
-        let (_, warnings) = parse_with_token(&[("PLEDGED_MBPS", raw)]).unwrap();
+    for (raw, expected) in [
+        ("", 300.0),
+        ("0", 0.0),
+        ("50 mbps", 50.0),
+        ("1,5", 1.5),
+        ("1,25", 1.25),
+        ("1,0000", 1.0),
+        ("1.000", 1.0),
+        ("1,", 1.0),
+        ("50 to 1,000", 50.0),
+    ] {
+        let (config, warnings) = parse_with_token(&[("PLEDGED_MBPS", raw)]).unwrap();
+        assert_eq!(config.pledged_mbps, expected, "{raw}");
         assert!(warnings.is_empty(), "{warnings:?}");
     }
 }
 
 #[test]
 fn active_hours_follow_the_usage_parser() {
-    for raw in [
-        "18:00-24:00",
-        "00:00-24:00",
-        "22:00-02:00, 09:00-10:00",
-        " ",
+    for (raw, shown) in [
+        ("18:00-24:00", "18:00-24:00"),
+        ("00:00-24:00", "00:00-24:00"),
+        ("22:00-02:00, 09:05-10:00", "22:00-02:00,09:05-10:00"),
+        (" ", ""),
     ] {
         let (config, _) = parse_with_token(&[("ACTIVE_HOURS", raw)]).unwrap();
-        assert_eq!(config.active_hours, raw.trim());
+        let line = format!("\nACTIVE_HOURS={shown}\n");
+        assert!(config.render().contains(&line), "{raw}");
+        assert_eq!(config.active_hours, parse_active_hours(shown).unwrap());
     }
     for (raw, reason) in [
         ("00:00-00:00", "empty"),
@@ -412,7 +427,7 @@ fn all_pledged_vector_cases_pass() {
             _ => panic!("unsupported vector input"),
         };
         assert_eq!(
-            parse_pledged_mbps(raw.as_deref(), default),
+            raw.as_deref().and_then(leading_mbps).unwrap_or(default),
             expected,
             "vector {vector}"
         );
@@ -594,7 +609,7 @@ fn blank_values_use_defaults() {
     .unwrap();
     assert_eq!(config.pool_size, 8);
     assert_eq!(config.log_level, LevelFilter::Info);
-    assert_eq!(config.tz, "UTC");
+    assert_eq!(config.tz.iana_name(), Some("UTC"));
     assert_eq!(config.landlock, LandlockMode::Auto);
     assert_eq!(config.log_format, LogFormat::Text);
     assert!(config.rate_limit_enabled);
@@ -686,10 +701,11 @@ fn typed_formats_log_levels_and_time_zones_are_validated() {
     assert_eq!(config.log_format, LogFormat::Json);
     assert_eq!(config.landlock, LandlockMode::Require);
     assert_eq!(config.log_level, LevelFilter::Error);
-    assert_eq!(config.tz, "America/New_York");
-    assert_eq!(config.active_hours, "01:00-02:00");
+    assert_eq!(config.tz.iana_name(), Some("America/New_York"));
+    assert_eq!(config.active_hours, [Window::new(60, 120)]);
     assert!(config.render().contains("LOG_FORMAT=json"));
     assert!(config.render().contains("LANDLOCK=require"));
+    assert!(config.render().contains("\nTZ=America/New_York\n"));
     for (raw, expected) in [
         ("CRITICAL", LevelFilter::Error),
         ("FATAL", LevelFilter::Error),
@@ -724,6 +740,24 @@ fn rejected_tokens_do_not_echo_their_values() {
     .unwrap_err();
     assert_eq!(error.variable, "DONOR_TOKEN_FILE");
     assert!(!error.to_string().contains("super-secret"));
+    assert!(error.message.contains("No such file"), "{error}");
+    let folder = temp.path().to_str().unwrap();
+    let error = parse(&[("DONOR_TOKEN_FILE", folder)]).unwrap_err();
+    assert!(error.message.contains("Is a directory"), "{error}");
+}
+
+#[test]
+fn a_token_file_is_read_up_to_a_limit() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("token");
+    let read = |bytes: usize| {
+        std::fs::write(&path, "x".repeat(bytes)).unwrap();
+        parse(&[("DONOR_TOKEN_FILE", path.to_str().unwrap())])
+    };
+    assert_eq!(read(16 * 1024).unwrap().0.token.expose().len(), 16 * 1024);
+    let error = read(16 * 1024 + 1).unwrap_err();
+    assert_eq!(error.variable, "DONOR_TOKEN_FILE");
+    assert!(error.message.contains("too large"), "{error}");
 }
 
 #[cfg(unix)]
