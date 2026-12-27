@@ -64,6 +64,10 @@ To use a database, mount its folder read-only and name the file:
         read_only: true
 ```
 
+Mount the folder, not the single file: the server keeps its newest entries in a second file beside it. The database must lie on the same machine, not on a network share.
+
+**The Jellyfin database also contains password hashes and access tokens.** If you mount it, the agent can read them, but not change them.
+
 ### Rules in .kinoignore
 
 - One rule per line. A line that starts with `#` is a comment.
@@ -81,6 +85,7 @@ Never published: files smaller than 1 MiB, hidden files, samples, extras and tra
 | --- | --- | --- |
 | `RESCAN_INTERVAL_SEC` | `86400` | Time between full scans, at least 60. |
 | `MTIME_CHECK_INTERVAL_SEC` | `3600` | Time between quick checks for changed folders, at least 30. |
+| `MEDIA_DB_CHECK_INTERVAL_SEC` | `60` | Time between looks into `PLEX_DB` and `JELLYFIN_DB` for changed films, at least 10. `0` switches it off. |
 | `SCAN_YIELD_TO_STREAMS` | `true` | Slows the scan down while streams run. |
 | `PROBE_TIMEOUT_SEC` | `20` | Time limit to read the details of one film, at least 1. |
 | `PROBE_FAIL_RETRY_SEC` | `600` | Wait before such a film is tried again, at least 30. |
@@ -89,6 +94,16 @@ Never published: files smaller than 1 MiB, hidden files, samples, extras and tra
 | `PAUSED_CATALOG_RETRY_SEC` | `600` | Wait before the list is offered again when the hub does not take it, at least 60. |
 
 If the log says `media process ... is still there after the kill`, a disk does not answer. No other film is read until it does, so check the disk.
+
+### Find new films faster
+
+A new film is normally found within an hour. With `PLEX_DB` or `JELLYFIN_DB` it takes about a minute after the server has added it: the agent sees new and removed films, and new film numbers. Playing a film starts nothing.
+
+Scans that start this way keep 5 minutes distance, so many new films share one scan.
+
+If the database cannot be read, the log says so once, the timed scans go on, and the films keep the numbers from the last list. A film that was replaced by one with another size does not keep them. If it was locked only during a scan, the agent scans again after 5 minutes. It waits twice as long after each further failure.
+
+A film that was written to in the hour before a scan may still be copied. The agent looks at it every 5 minutes, and scans again when it has stopped changing. So the right size is on the list 5 to 10 minutes after the copy has ended, also if the copy stood still for up to an hour. After a longer stop the next timed scan finds it. A recording starts no scans while it runs.
 
 ## Subtitles
 

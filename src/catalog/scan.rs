@@ -1,3 +1,4 @@
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::Read;
@@ -10,6 +11,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use cap_std::fs::{MetadataExt, OpenOptions, OpenOptionsExt};
 use log::{info, warn};
 
+use crate::catalog::ids::merge::merge;
+use crate::catalog::ids::watch::DatabaseWatch;
 use crate::catalog::ignore::{
     KinoIgnore, PathCheck, Rule, is_excluded, parse_env, parse_kinoignore,
 };
@@ -26,6 +29,9 @@ const MAX_WALK_DEPTH: usize = 64;
 const WRITE_RETRY_BASE_SEC: u64 = 60;
 const WRITE_RETRY_MAX_SEC: u64 = 120;
 const MIN_ACTION_WAIT: Duration = Duration::from_secs(1);
+pub const TRIGGER_DISTANCE: Duration = Duration::from_secs(300);
+const COPY_WATCH: Duration = Duration::from_secs(3_600);
+const MAX_RECENT: usize = 1_000;
 const YIELD_MAX_SEC: u64 = 30;
 const YIELD_POLL_MS: u64 = 100;
 const UNREADABLE_MTIME: i64 = i64::MIN;
@@ -63,6 +69,7 @@ pub struct Walk {
     pub files: Vec<WalkedFile>,
     pub dirs: Vec<ScannedDir>,
     pub unreadable_dirs: HashSet<String>,
+    pub recent: Vec<(String, i64)>,
     pub counts: WalkCounts,
 }
 
@@ -83,10 +90,17 @@ pub struct ScanSummary {
     pub published: bool,
     pub completed: bool,
     pub changed_meanwhile: bool,
+    pub unread_databases: Vec<&'static str>,
     pub aborted: bool,
 }
 
-pub type ProviderIdsFn = Box<dyn Fn(&MediaRoot, &str, u64) -> ProviderIds + Send + Sync>;
+#[derive(Debug, Default)]
+pub struct FilmNumbers {
+    pub ids: ProviderIds,
+    pub unread_databases: Vec<&'static str>,
+}
+
+pub type ProviderIdsFn = Box<dyn Fn(&MediaRoot, &str, u64) -> FilmNumbers + Send + Sync>;
 
 pub struct ScanCtx {
     pub config: Arc<Config>,
@@ -100,13 +114,21 @@ pub struct ScanCtx {
     pub transfers_in_use: Box<dyn Fn() -> usize + Send + Sync>,
     pub on_published: Box<dyn Fn() + Send + Sync>,
     pub end_pass: Box<dyn Fn(bool) + Send + Sync>,
+    pub trigger_distance: Duration,
 }
 
 type FailedMap = HashMap<(Kind, String), Instant>;
 
+#[derive(Debug)]
+struct RecentFilm {
+    scanned: i64,
+    seen: i64,
+}
+
 #[derive(Debug, Default)]
 struct ScannerState {
     saved_dirs: HashMap<String, i64>,
+    recent: HashMap<(Kind, String), RecentFilm>,
     failed: FailedMap,
     first_missing: HashMap<Kind, Instant>,
     read_kinds: HashSet<Kind>,
@@ -116,6 +138,7 @@ struct ScannerState {
 pub struct Scanner {
     ctx: ScanCtx,
     state: Mutex<ScannerState>,
+    databases: Mutex<DatabaseWatch>,
     write_failed: AtomicBool,
 }
 
@@ -133,6 +156,7 @@ struct WalkState<'a> {
     files: Vec<WalkedFile>,
     dirs: Vec<ScannedDir>,
     unreadable_dirs: HashSet<String>,
+    recent: Vec<(String, i64)>,
     unreadable_parents: HashSet<String>,
     counts: WalkCounts,
     ignore_cache: HashMap<String, IgnoreLoad>,
@@ -354,6 +378,8 @@ impl<'a> CatalogPlan<'a> {
 enum ScanAction {
     FullPass,
     MtimeCheck,
+    DatabaseCheck,
+    CopyCheck,
     RetryFailed,
 }
 
@@ -361,6 +387,10 @@ enum ScanAction {
 struct Schedule {
     full_pass: Instant,
     mtime_check: Instant,
+    database_check: Option<Instant>,
+    copy_check: Option<Instant>,
+    numbers_wait: Option<Duration>,
+    quiet_until: Instant,
     failed_probes: Option<Instant>,
     write_retry: Option<(ScanAction, Instant)>,
     write_delay: Option<Duration>,
@@ -381,6 +411,14 @@ impl Schedule {
     fn write_succeeded(&mut self) {
         self.write_retry = None;
         self.write_delay = None;
+    }
+
+    fn trigger(&mut self, found: &str, now: Instant) {
+        let at = self.quiet_until.max(now);
+        if at < self.full_pass {
+            info!("{found}; scanning in {} s", (at - now).as_secs());
+            self.full_pass = at;
+        }
     }
 }
 
@@ -409,7 +447,9 @@ fn action_rank(action: ScanAction) -> u8 {
     match action {
         ScanAction::RetryFailed => 0,
         ScanAction::MtimeCheck => 1,
-        ScanAction::FullPass => 2,
+        ScanAction::DatabaseCheck => 2,
+        ScanAction::CopyCheck => 3,
+        ScanAction::FullPass => 4,
     }
 }
 
@@ -445,6 +485,12 @@ fn next_action(schedule: &Schedule, now: Instant) -> (ScanAction, Instant) {
         }
     };
     earliest = earlier_action(earliest, (ScanAction::MtimeCheck, schedule.mtime_check));
+    if let Some(at) = schedule.database_check {
+        earliest = earlier_action(earliest, (ScanAction::DatabaseCheck, at));
+    }
+    if let Some(at) = schedule.copy_check {
+        earliest = earlier_action(earliest, (ScanAction::CopyCheck, at));
+    }
     match earliest {
         Some(action) => action,
         None => (ScanAction::FullPass, now),
@@ -471,6 +517,7 @@ impl Scanner {
             ctx.index.store(index);
         }
         Self {
+            databases: Mutex::new(DatabaseWatch::new(&ctx.config)),
             ctx,
             state: Mutex::new(state),
             write_failed: AtomicBool::new(false),
@@ -486,6 +533,7 @@ impl Scanner {
             };
         }
         let started = Instant::now();
+        lock(&self.databases).begin_pass();
         let summary = self.run_pass(|pass| self.scan_library(pass));
         if summary.completed {
             if summary.excluded_dirs > 0 {
@@ -532,6 +580,7 @@ impl Scanner {
             )
         };
         let mut dirs: HashMap<String, i64> = HashMap::new();
+        let mut recent = HashMap::new();
         let mut plan = CatalogPlan::new(&self.ctx.state);
         let mut any_root = false;
 
@@ -544,6 +593,13 @@ impl Scanner {
                 pass.summary.scan_errors += walked.counts.scan_errors;
                 pass.summary.dirs += walked.dirs.len();
                 pass.summary.excluded_dirs += walked.counts.excluded_dirs;
+                for (rel, mtime_ns) in walked.recent {
+                    let film = RecentFilm {
+                        scanned: mtime_ns,
+                        seen: mtime_ns,
+                    };
+                    recent.insert((kind, rel), film);
+                }
                 for dir in walked.dirs {
                     dirs.insert(encode_dir_key(kind, &dir.rel), dir.mtime_ns);
                 }
@@ -606,7 +662,7 @@ impl Scanner {
                         } else {
                             pass.summary.reused += 1;
                             let record = Record {
-                                ids: (self.ctx.provider_ids)(root, &key.1, file.size),
+                                ids: self.numbers(&mut pass, root, &key.1, file.size, Some(old)),
                                 ..old.clone()
                             };
                             self.carry_failed(&mut pass, &record);
@@ -671,6 +727,7 @@ impl Scanner {
         }
         self.finish_pass(pass, plan, previous_index.len(), had_catalog, |state| {
             state.saved_dirs = dirs;
+            state.recent = recent;
             state.read_kinds = read_kinds;
             state.completed = true;
         })
@@ -840,7 +897,7 @@ impl Scanner {
             return Checked::Aborted;
         }
         let (kind, path, size, mtime_ns) = key;
-        let ids = (self.ctx.provider_ids)(root, &path, size);
+        let ids = self.numbers(pass, root, &path, size, old);
         let record = Record {
             kind,
             path,
@@ -861,6 +918,26 @@ impl Scanner {
             warn!("failed to journal probe result");
         }
         Checked::Record(record)
+    }
+
+    fn numbers(
+        &self,
+        pass: &mut Pass,
+        root: &MediaRoot,
+        path: &str,
+        size: u64,
+        old: Option<&Record>,
+    ) -> ProviderIds {
+        let found = (self.ctx.provider_ids)(root, path, size);
+        if found.unread_databases.is_empty() {
+            return found.ids;
+        }
+        pass.summary.unread_databases = found.unread_databases;
+        let old = old
+            .filter(|old| old.size == size)
+            .map(|old| old.ids.clone())
+            .unwrap_or_default();
+        merge(&[found.ids, old])
     }
 
     fn open_journal<'p>(&self, pass: &'p mut Pass) -> Option<&'p Journal> {
@@ -911,6 +988,10 @@ impl Scanner {
         let mut schedule = Schedule {
             full_pass: finished,
             mtime_check: finished + self.ctx.config.mtime_check_interval,
+            database_check: self.next_database_check(finished),
+            copy_check: None,
+            numbers_wait: None,
+            quiet_until: finished,
             failed_probes: self.failed_due_instant(),
             write_retry: None,
             write_delay: None,
@@ -938,7 +1019,9 @@ impl Scanner {
                     if self.ctx.stop.is_set() || summary.aborted {
                         return;
                     }
-                    self.after_full(&mut schedule, &summary, Instant::now());
+                    let finished = Instant::now();
+                    schedule.quiet_until = finished + self.ctx.trigger_distance;
+                    self.after_full(&mut schedule, &summary, finished);
                 }
                 ScanAction::MtimeCheck => {
                     let changed = self.mtime_changed();
@@ -947,6 +1030,22 @@ impl Scanner {
                     if changed {
                         log_early_rescan();
                         schedule.full_pass = finished;
+                    }
+                }
+                ScanAction::DatabaseCheck => {
+                    let changed = lock(&self.databases).changed();
+                    let finished = Instant::now();
+                    schedule.database_check = self.next_database_check(finished);
+                    if changed {
+                        schedule.trigger("The media server database has changed", finished);
+                    }
+                }
+                ScanAction::CopyCheck => {
+                    let ended = self.copy_ended();
+                    let finished = Instant::now();
+                    schedule.copy_check = self.next_copy_check(finished);
+                    if ended {
+                        schedule.trigger("The copy of a film has ended", finished);
                     }
                 }
                 ScanAction::RetryFailed => {
@@ -960,6 +1059,33 @@ impl Scanner {
         }
     }
 
+    fn next_database_check(&self, now: Instant) -> Option<Instant> {
+        let interval = self.ctx.config.media_db_check_interval;
+        let watched = !interval.is_zero() && !lock(&self.databases).is_empty();
+        watched.then(|| now + interval)
+    }
+
+    fn next_copy_check(&self, now: Instant) -> Option<Instant> {
+        let copying = !lock(&self.state).recent.is_empty();
+        copying.then(|| now + self.ctx.trigger_distance)
+    }
+
+    fn copy_ended(&self) -> bool {
+        let mut ended = false;
+        lock(&self.state).recent.retain(|(kind, rel), film| {
+            let root = self.ctx.roots.get(*kind);
+            let Some(metadata) = root.and_then(|root| root.dir().metadata(rel).ok()) else {
+                return written_lately(film.seen);
+            };
+            let mtime_ns = mtime_from(&metadata);
+            let still = mtime_ns == film.seen;
+            ended |= still && mtime_ns != film.scanned;
+            film.seen = mtime_ns;
+            !still || written_lately(mtime_ns)
+        });
+        ended
+    }
+
     fn after_full(&self, schedule: &mut Schedule, summary: &ScanSummary, finished: Instant) {
         schedule.full_pass = finished
             + if summary.changed_meanwhile {
@@ -970,6 +1096,21 @@ impl Scanner {
             } else {
                 schedule.write_base
             };
+        schedule.copy_check = self.next_copy_check(finished);
+        let lost = lock(&self.databases).lost(&summary.unread_databases);
+        schedule.numbers_wait = lost.map(|database| {
+            let wait = match schedule.numbers_wait {
+                Some(wait) => (wait * 2).min(self.ctx.config.rescan_interval),
+                None => {
+                    warn!(
+                        "{database} could not be read during the scan; films keep their last numbers, and the agent scans again soon"
+                    );
+                    self.ctx.trigger_distance
+                }
+            };
+            schedule.full_pass = schedule.full_pass.min(finished + wait);
+            wait
+        });
         self.after_pass(schedule, ScanAction::FullPass, finished);
     }
 
@@ -1220,6 +1361,9 @@ fn walk_state(root: &MediaRoot, mut state: WalkState<'_>) -> Walk {
     let mut path = PathBuf::new();
     let mut rules = state.env_rules.to_vec();
     visit_dir(root, &mut state, &mut path, &mut rules, 0);
+    let newest_first = |(_, mtime_ns): &(String, i64)| Reverse(*mtime_ns);
+    state.recent.sort_unstable_by_key(newest_first);
+    state.recent.truncate(MAX_RECENT);
     state.counts.files = state.files.len();
     state.counts.dirs = state.dirs.len();
     state.counts.unreadable_dirs = state.unreadable_dirs.len();
@@ -1227,6 +1371,7 @@ fn walk_state(root: &MediaRoot, mut state: WalkState<'_>) -> Walk {
         files: state.files,
         dirs: state.dirs,
         unreadable_dirs: state.unreadable_dirs,
+        recent: state.recent,
         counts: state.counts,
     }
 }
@@ -1371,6 +1516,7 @@ fn visit_entry(
         let size = metadata.len();
         if size < MIN_FILE_SIZE {
             state.counts.too_small += 1;
+            state.watch_if_recent(path, &metadata);
             state.exclude(path, "smaller than 1 MiB");
             return;
         }
@@ -1383,6 +1529,7 @@ fn visit_entry(
             state.exclude_by_rule(path, false, Some(size));
             return;
         }
+        state.watch_if_recent(path, &metadata);
         state.files.push(WalkedFile {
             rel: path.to_string_lossy().into_owned(),
             size,
@@ -1445,6 +1592,7 @@ fn handle_symlink(
     let size = target_metadata.len();
     if size < MIN_FILE_SIZE {
         state.counts.too_small += 1;
+        state.watch_if_recent(child_path, &target_metadata);
         state.exclude(child_path, "smaller than 1 MiB");
         return;
     }
@@ -1462,6 +1610,7 @@ fn handle_symlink(
         state.exclude(child_path, "link to an excluded file");
         return;
     }
+    state.watch_if_recent(child_path, &target_metadata);
     state.files.push(WalkedFile {
         rel: child_path.to_string_lossy().into_owned(),
         size,
@@ -1754,7 +1903,22 @@ fn note_unreadable_entry(state: &mut WalkState<'_>, path: &Path) {
         .insert(path.to_string_lossy().into_owned());
 }
 
+fn written_lately(mtime_ns: i64) -> bool {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    now.abs_diff(u128::try_from(mtime_ns).unwrap_or(0)) < COPY_WATCH.as_nanos()
+}
+
 impl WalkState<'_> {
+    fn watch_if_recent(&mut self, path: &Path, metadata: &cap_std::fs::Metadata) {
+        let mtime_ns = mtime_from(metadata);
+        if written_lately(mtime_ns) {
+            let rel = path.to_string_lossy().into_owned();
+            self.recent.push((rel, mtime_ns));
+        }
+    }
+
     fn exclude(&mut self, path: &Path, reason: &'static str) {
         if let Some(on_excluded) = self.on_excluded.as_mut() {
             on_excluded(path, reason);
@@ -1792,6 +1956,7 @@ fn new_walk_state(env_rules: &[Rule]) -> WalkState<'_> {
         files: Vec::new(),
         dirs: Vec::new(),
         unreadable_dirs: HashSet::new(),
+        recent: Vec::new(),
         unreadable_parents: HashSet::new(),
         counts: WalkCounts::default(),
         ignore_cache: HashMap::new(),
@@ -1950,6 +2115,10 @@ mod schedule_tests {
         Schedule {
             full_pass: now + Duration::from_secs(60),
             mtime_check: now + Duration::from_secs(30),
+            database_check: None,
+            copy_check: None,
+            numbers_wait: None,
+            quiet_until: now,
             failed_probes: Some(now + Duration::from_secs(10)),
             write_retry: None,
             write_delay: None,

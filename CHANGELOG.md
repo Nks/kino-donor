@@ -14,7 +14,8 @@ First release. It replaces the Python donor agent 2.2 and works with the same hu
 - The speed limit now covers subtitles too.
 - After a problem, the agent comes back to the hub slowly and at random times.
 - A wrong setting stops the start. The Python agent used the default.
-- Plex and Jellyfin databases are read only if you set `PLEX_DB` or `JELLYFIN_DB`.
+- Plex and Jellyfin databases are read only if you set `PLEX_DB` or `JELLYFIN_DB`. New films, removed films and new film numbers in them then start a scan within about a minute.
+- A film that was still being copied during a scan gets its right size a few minutes after the copy, not a day later.
 - Files that the agent cannot open, and links with an absolute target, are not published.
 - When a media folder disappears, its films stay on the list for 6 hours, not for ever.
 - The cache of the Python agent is not imported. The first scan reads the details of every film again.

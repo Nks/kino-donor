@@ -1675,6 +1675,48 @@ fn every_scan_reads_the_media_server_ids_again() {
     assert!(second, "a new id did not arrive: {saved}");
 }
 
+#[cfg(feature = "media-dbs")]
+#[test]
+fn number_added_by_a_running_media_server_reaches_the_hub_soon() {
+    let cert = make_cert();
+    let dirs = AgentDirs::new();
+    let folder = dirs.state.parent().unwrap().join("server");
+    std::fs::create_dir(&folder).unwrap();
+    let database = folder.join("jellyfin.db");
+    let server = jellyfin_database(&database, &dirs);
+    server
+        .execute_batch("PRAGMA journal_mode = WAL; DELETE FROM BaseItemProviders;")
+        .unwrap();
+    let hub = AgentHub::start(&cert);
+    let mut agent = spawn_agent(
+        &dirs,
+        &hub,
+        &cert,
+        &[
+            ("JELLYFIN_DB", database.to_str().unwrap()),
+            ("MEDIA_DB_CHECK_INTERVAL_SEC", "10"),
+            ("LOG_LEVEL", "info"),
+        ],
+    );
+    assert!(wait_until(|| hub.catalog_seen(), Duration::from_secs(25)));
+    server
+        .execute_batch("INSERT INTO BaseItemProviders VALUES ('movie-id', 'imdb', 'tt3333333');")
+        .unwrap();
+    let arrived = wait_until(
+        || {
+            hub.heartbeats()
+                .iter()
+                .any(|(_, body)| item_paths(body).is_some_and(|items| items.contains("tt3333333")))
+        },
+        Duration::from_secs(25),
+    );
+    let (status, stdout, stderr) = stop_agent(&mut agent);
+    assert!(status.success(), "agent exit status was {status}: {stderr}");
+    assert!(arrived, "the number did not arrive: {stdout}");
+    assert_eq!(stdout.matches("Catalog scan finished").count(), 2);
+    assert!(!stdout.contains("JELLYFIN_DB"), "{stdout}");
+}
+
 #[test]
 fn missing_media_folder_below_the_file_system_root_is_named() {
     if landlock::skip_requested() {

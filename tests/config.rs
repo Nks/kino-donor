@@ -46,6 +46,7 @@ fn defaults_cover_every_variable() {
     assert_eq!(config.heartbeat_interval, Duration::from_secs(60));
     assert_eq!(config.rescan_interval, Duration::from_secs(86_400));
     assert_eq!(config.mtime_check_interval, Duration::from_secs(3_600));
+    assert_eq!(config.media_db_check_interval, Duration::from_secs(60));
     assert_eq!(config.catalog_refresh_interval, Duration::from_secs(86_400));
     assert_eq!(config.paused_catalog_retry, Duration::from_secs(600));
     assert_eq!(config.probe_cache_flush_every, 25);
@@ -119,6 +120,7 @@ fn duration_field(config: &Config, name: &str) -> Duration {
         "HEARTBEAT_INTERVAL_SEC" => config.heartbeat_interval,
         "RESCAN_INTERVAL_SEC" => config.rescan_interval,
         "MTIME_CHECK_INTERVAL_SEC" => config.mtime_check_interval,
+        "MEDIA_DB_CHECK_INTERVAL_SEC" => config.media_db_check_interval,
         "CATALOG_REFRESH_INTERVAL_SEC" => config.catalog_refresh_interval,
         "PAUSED_CATALOG_RETRY_SEC" => config.paused_catalog_retry,
         "PROBE_FAIL_RETRY_SEC" => config.probe_fail_retry,
@@ -140,6 +142,8 @@ fn duration_clamps_warn_and_bounds_are_applied() {
         ("HEARTBEAT_INTERVAL_SEC", "1", 10.0),
         ("RESCAN_INTERVAL_SEC", "1", 60.0),
         ("MTIME_CHECK_INTERVAL_SEC", "1", 30.0),
+        ("MEDIA_DB_CHECK_INTERVAL_SEC", "1", 10.0),
+        ("MEDIA_DB_CHECK_INTERVAL_SEC", "-1", 10.0),
         ("CATALOG_REFRESH_INTERVAL_SEC", "1", 300.0),
         ("PAUSED_CATALOG_RETRY_SEC", "1", 60.0),
         ("PROBE_FAIL_RETRY_SEC", "1", 30.0),
@@ -156,6 +160,18 @@ fn duration_clamps_warn_and_bounds_are_applied() {
         );
         assert!(warnings.iter().any(|warning| warning.contains(name)));
     }
+}
+
+#[test]
+fn zero_switches_the_database_check_off() {
+    let (config, warnings) = parse_with_token(&[("MEDIA_DB_CHECK_INTERVAL_SEC", "0")]).unwrap();
+    assert_eq!(config.media_db_check_interval, Duration::ZERO);
+    assert!(warnings.is_empty());
+    assert!(
+        config
+            .render()
+            .contains("\nMEDIA_DB_CHECK_INTERVAL_SEC=0\n")
+    );
 }
 
 #[test]
@@ -180,6 +196,7 @@ fn bad_values_name_the_variable() {
         "HEARTBEAT_INTERVAL_SEC",
         "RESCAN_INTERVAL_SEC",
         "MTIME_CHECK_INTERVAL_SEC",
+        "MEDIA_DB_CHECK_INTERVAL_SEC",
         "CATALOG_REFRESH_INTERVAL_SEC",
         "PAUSED_CATALOG_RETRY_SEC",
         "PROBE_CACHE_FLUSH_EVERY",
@@ -418,6 +435,7 @@ fn blank_values_use_defaults() {
         "HEARTBEAT_INTERVAL_SEC",
         "RESCAN_INTERVAL_SEC",
         "MTIME_CHECK_INTERVAL_SEC",
+        "MEDIA_DB_CHECK_INTERVAL_SEC",
         "CATALOG_REFRESH_INTERVAL_SEC",
         "PAUSED_CATALOG_RETRY_SEC",
         "PROBE_CACHE_FLUSH_EVERY",
@@ -504,6 +522,7 @@ fn positive_minimums_and_duration_maximum_are_enforced() {
         "HEARTBEAT_INTERVAL_SEC",
         "RESCAN_INTERVAL_SEC",
         "MTIME_CHECK_INTERVAL_SEC",
+        "MEDIA_DB_CHECK_INTERVAL_SEC",
         "CATALOG_REFRESH_INTERVAL_SEC",
         "PAUSED_CATALOG_RETRY_SEC",
         "PROBE_FAIL_RETRY_SEC",

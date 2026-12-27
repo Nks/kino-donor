@@ -17,7 +17,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use kino_donor::catalog::ignore::{KinoIgnore, is_excluded, parse_env, parse_kinoignore};
 use kino_donor::catalog::index::{Index, SharedIndex};
-use kino_donor::catalog::scan::{ProviderIdsFn, ScanCtx, Scanner, walk, walk_explained};
+use kino_donor::catalog::scan::{
+    FilmNumbers, ProviderIdsFn, ScanCtx, Scanner, TRIGGER_DISTANCE, walk, walk_explained,
+};
 use kino_donor::catalog::state::{
     CATALOG_FILE, DIRS_FILE, JOURNAL_FILE, PUBLISH_FILE, PUBLISH_META_FILE, Record, StateDir,
 };
@@ -209,10 +211,14 @@ fn build_scanner_with_config(config: Arc<Config>, mode: ProbeMode) -> (Scanner, 
     let provider_count = Arc::clone(&counters.provider_calls);
     let provider_ids: ProviderIdsFn = Box::new(move |_root, rel, _size| {
         provider_count.fetch_add(1, Ordering::SeqCst);
-        ProviderIds {
+        let ids = ProviderIds {
             imdb: Some(format!("tt-{rel}")),
             tmdb: None,
             tvdb: None,
+        };
+        FilmNumbers {
+            ids,
+            ..FilmNumbers::default()
         }
     });
     let transfers = Arc::clone(&counters.transfers);
@@ -238,6 +244,7 @@ fn build_scanner_with_config(config: Arc<Config>, mode: ProbeMode) -> (Scanner, 
             transfers_in_use,
             on_published,
             end_pass,
+            trigger_distance: TRIGGER_DISTANCE,
         }),
         counters,
         stop,
@@ -359,6 +366,28 @@ fn walk_limits_nested_folder_depth() {
         vec!["keep.mkv"]
     );
     assert!(found.counts.excluded_dirs >= 1);
+}
+
+#[test]
+fn walk_remembers_the_newest_thousand_recent_films() {
+    let temp = tempfile::tempdir().unwrap();
+    let hour = Duration::from_secs(3_600);
+    for number in 0..1_010 {
+        let film = File::create(temp.path().join(format!("{number}.mkv"))).unwrap();
+        let age = if number % 101 == 0 {
+            hour / 60
+        } else {
+            hour / 2
+        };
+        film.set_modified(SystemTime::now() - age).unwrap();
+    }
+    let root = MediaRoot::open(Kind::Movies, temp.path()).unwrap();
+    let found = walk(&root, &[]);
+    assert_eq!(found.recent.len(), 1_000);
+    for number in (0..1_010).step_by(101) {
+        let name = format!("{number}.mkv");
+        assert!(found.recent.iter().any(|(rel, _)| *rel == name), "{name}");
+    }
 }
 
 #[cfg(unix)]

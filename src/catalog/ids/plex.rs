@@ -5,19 +5,25 @@ use std::time::Duration;
 use super::database::{self, IntegerValue, TextValue};
 use super::merge::ProviderIndex;
 use super::nfo::parse_guid_ids;
+use super::watch::Fingerprint;
 use crate::types::ProviderIds;
 
 const METADATA_ITEMS: &str = "SELECT id, metadata_type, parent_id, COALESCE(guid, '') FROM metadata_items WHERE metadata_type IN (1, 2, 3, 4) OR metadata_type IS NULL";
 const TAGGINGS: &str = "SELECT tg.metadata_item_id, t.tag FROM taggings tg JOIN tags t ON t.id = tg.tag_id WHERE t.tag LIKE 'imdb://%' OR t.tag LIKE 'tmdb://%' OR t.tag LIKE 'tvdb://%'";
-const MEDIA_PARTS_WITH_SIZE: &str = "SELECT mp.file, COALESCE(mp.size, 0), mi.metadata_item_id FROM media_parts mp JOIN media_items mi ON mi.id = mp.media_item_id WHERE mp.file IS NOT NULL";
-const MEDIA_PARTS_WITHOUT_SIZE: &str = "SELECT mp.file, mi.metadata_item_id FROM media_parts mp JOIN media_items mi ON mi.id = mp.media_item_id WHERE mp.file IS NOT NULL";
+const MEDIA_PARTS_WITH_SIZE: &str = "SELECT mp.file, COALESCE(mp.size, 0), mi.metadata_item_id FROM media_parts mp JOIN media_items mi ON mi.id = mp.media_item_id JOIN metadata_items md ON md.id = mi.metadata_item_id WHERE mp.file IS NOT NULL AND (md.metadata_type IN (1, 2, 3, 4) OR md.metadata_type IS NULL)";
+const MEDIA_PARTS_WITHOUT_SIZE: &str = "SELECT mp.file, mi.metadata_item_id FROM media_parts mp JOIN media_items mi ON mi.id = mp.media_item_id JOIN metadata_items md ON md.id = mi.metadata_item_id WHERE mp.file IS NOT NULL AND (md.metadata_type IN (1, 2, 3, 4) OR md.metadata_type IS NULL)";
+
+pub fn fingerprint(path: &Path) -> Option<Fingerprint> {
+    let parts: &[&str] = &[MEDIA_PARTS_WITH_SIZE, MEDIA_PARTS_WITHOUT_SIZE];
+    database::fingerprint(path, &[&[METADATA_ITEMS], &[TAGGINGS], parts])
+}
 
 pub fn load(path: &Path) -> Option<ProviderIndex> {
     load_with_timeout(path, database::LOAD_TIMEOUT)
 }
 
 pub fn load_with_timeout(path: &Path, timeout: Duration) -> Option<ProviderIndex> {
-    let connection = database::open_database(path, timeout)?;
+    let connection = database::open_database(path, timeout)?.connection;
     let mut index = ProviderIndex::new();
     let mut item_guids: HashMap<i64, ProviderIds> = HashMap::new();
     let mut parent_map: HashMap<i64, i64> = HashMap::new();

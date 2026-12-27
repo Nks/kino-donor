@@ -158,6 +158,7 @@ pub struct Config {
     pub heartbeat_interval: Duration,
     pub rescan_interval: Duration,
     pub mtime_check_interval: Duration,
+    pub media_db_check_interval: Duration,
     pub catalog_refresh_interval: Duration,
     pub paused_catalog_retry: Duration,
     pub probe_cache_flush_every: usize,
@@ -216,6 +217,8 @@ impl Config {
         let heartbeat_interval = parser.duration("HEARTBEAT_INTERVAL_SEC", 60.0, 10.0)?;
         let rescan_interval = parser.duration("RESCAN_INTERVAL_SEC", 86_400.0, 60.0)?;
         let mtime_check_interval = parser.duration("MTIME_CHECK_INTERVAL_SEC", 3_600.0, 30.0)?;
+        let media_db_check_interval =
+            parser.duration_or_off("MEDIA_DB_CHECK_INTERVAL_SEC", 60.0, 10.0)?;
         let catalog_refresh_interval =
             parser.duration("CATALOG_REFRESH_INTERVAL_SEC", 86_400.0, 300.0)?;
         let paused_catalog_retry = parser.duration("PAUSED_CATALOG_RETRY_SEC", 600.0, 60.0)?;
@@ -316,6 +319,7 @@ impl Config {
             heartbeat_interval,
             rescan_interval,
             mtime_check_interval,
+            media_db_check_interval,
             catalog_refresh_interval,
             paused_catalog_retry,
             probe_cache_flush_every,
@@ -393,6 +397,10 @@ impl Config {
         lines.push(format!(
             "MTIME_CHECK_INTERVAL_SEC={}",
             render_duration(self.mtime_check_interval)
+        ));
+        lines.push(format!(
+            "MEDIA_DB_CHECK_INTERVAL_SEC={}",
+            render_duration(self.media_db_check_interval)
         ));
         lines.push(format!(
             "CATALOG_REFRESH_INTERVAL_SEC={}",
@@ -653,6 +661,18 @@ impl<'a> Parser<'a> {
         }
         Duration::try_from_secs_f64(seconds)
             .map_err(|_| config_error(name, "duration is out of range"))
+    }
+
+    fn duration_or_off(
+        &mut self,
+        name: &str,
+        default_seconds: f64,
+        minimum_seconds: f64,
+    ) -> Result<Duration, ConfigError> {
+        if self.float_value(name, default_seconds)? == 0.0 {
+            return Ok(Duration::ZERO);
+        }
+        self.duration(name, default_seconds, minimum_seconds)
     }
 
     fn log_format(&self) -> Result<LogFormat, ConfigError> {

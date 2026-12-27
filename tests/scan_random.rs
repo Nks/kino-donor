@@ -16,12 +16,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use kino_donor::catalog::index::SharedIndex;
-use kino_donor::catalog::scan::{ScanCtx, Scanner};
+use kino_donor::catalog::scan::{FilmNumbers, ScanCtx, Scanner, TRIGGER_DISTANCE};
 use kino_donor::catalog::state::{PUBLISH_FILE, StateDir};
 use kino_donor::config::Config;
 use kino_donor::fsroot::Roots;
 use kino_donor::shutdown::Stop;
-use kino_donor::types::{Kind, ProbeMeta, ProbeOutcome, ProviderIds};
+use kino_donor::types::{Kind, ProbeMeta, ProbeOutcome};
 
 const TREES: u64 = 400;
 const WORKERS: usize = 8;
@@ -474,11 +474,12 @@ fn scanner(
         provider_ids: Box::new(move |root, _, _| {
             let library = usize::from(root.kind() == Kind::Tv);
             world.lock().unwrap().film_checked(library);
-            ProviderIds::default()
+            FilmNumbers::default()
         }),
         transfers_in_use: Box::new(|| 0),
         on_published: Box::new(|| {}),
         end_pass: Box::new(|_| {}),
+        trigger_distance: TRIGGER_DISTANCE,
     })
 }
 

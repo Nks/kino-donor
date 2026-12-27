@@ -74,6 +74,7 @@ pub fn make_config(cert: &TestCert, port: u16) -> Config {
         heartbeat_interval: Duration::from_secs(60),
         rescan_interval: Duration::from_secs(86400),
         mtime_check_interval: Duration::from_secs(3600),
+        media_db_check_interval: Duration::from_secs(60),
         catalog_refresh_interval: Duration::from_secs(86400),
         paused_catalog_retry: Duration::from_secs(600),
         probe_cache_flush_every: 25,

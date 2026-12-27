@@ -11,7 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::app::App;
 use crate::catalog::ids::{self, merge};
-use crate::catalog::scan::{ScanCtx, Scanner};
+use crate::catalog::scan::{FilmNumbers, ScanCtx, Scanner, TRIGGER_DISTANCE};
 use crate::catalog::state::StateDir;
 use crate::config::{Config, is_file_system_root, parse_bool, tmpdir_from_env};
 use crate::fsroot::{MediaRoot, Roots};
@@ -29,7 +29,7 @@ use crate::logging;
 use crate::media::{probe, sandbox, subs};
 use crate::serve;
 use crate::shutdown::install_signal_handlers;
-use crate::types::{Kind, ProbeOutcome, ProviderIds};
+use crate::types::{Kind, ProbeOutcome};
 
 pub(crate) const ROOT_REFUSED: &str = "refusing to run as root; set ALLOW_ROOT=1";
 const POOL_STOP_TIMEOUT: Duration = Duration::from_secs(8);
@@ -284,23 +284,32 @@ fn make_scanner(
                 scanned();
             }
         }),
+        trigger_distance: TRIGGER_DISTANCE,
     })
 }
 
 struct MediaServerIds {
-    #[cfg(feature = "media-dbs")]
-    plex: Option<merge::ProviderIndex>,
-    #[cfg(feature = "media-dbs")]
-    jellyfin: Option<merge::ProviderIndex>,
+    databases: Vec<(&'static str, Option<merge::ProviderIndex>)>,
 }
 
 impl MediaServerIds {
+    #[cfg(feature = "media-dbs")]
+    fn load(config: &Config) -> Self {
+        let jellyfin = config.jellyfin_db.as_deref();
+        let plex = config.plex_db.as_deref();
+        let databases = [
+            jellyfin.map(|path| ("JELLYFIN_DB", ids::jellyfin::load(path))),
+            plex.map(|path| ("PLEX_DB", ids::plex::load(path))),
+        ];
+        Self {
+            databases: databases.into_iter().flatten().collect(),
+        }
+    }
+
+    #[cfg(not(feature = "media-dbs"))]
     fn load(_config: &Config) -> Self {
         Self {
-            #[cfg(feature = "media-dbs")]
-            plex: _config.plex_db.as_deref().and_then(ids::plex::load),
-            #[cfg(feature = "media-dbs")]
-            jellyfin: _config.jellyfin_db.as_deref().and_then(ids::jellyfin::load),
+            databases: Vec::new(),
         }
     }
 }
@@ -330,24 +339,21 @@ impl<T> PassCache<T> {
 
 fn provider_ids(
     media_ids: Arc<PassCache<MediaServerIds>>,
-) -> impl Fn(&MediaRoot, &str, u64) -> ProviderIds + Send + Sync + 'static {
+) -> impl Fn(&MediaRoot, &str, u64) -> FilmNumbers + Send + Sync + 'static {
     move |root, rel, size| {
-        let _loaded = media_ids.get();
+        let loaded = media_ids.get();
         let mut sources = vec![ids::nfo::for_video(root, rel)];
-        #[cfg(feature = "media-dbs")]
-        {
-            if let Some(index) = _loaded.jellyfin.as_ref()
-                && let Some(ids) = index.lookup_in_root(root.path(), rel, size)
-            {
-                sources.push(ids);
-            }
-            if let Some(index) = _loaded.plex.as_ref()
-                && let Some(ids) = index.lookup_in_root(root.path(), rel, size)
-            {
-                sources.push(ids);
+        let mut unread_databases = Vec::new();
+        for (name, index) in &loaded.databases {
+            match index {
+                Some(index) => sources.extend(index.lookup_in_root(root.path(), rel, size)),
+                None => unread_databases.push(*name),
             }
         }
-        merge::merge(&sources)
+        FilmNumbers {
+            ids: merge::merge(&sources),
+            unread_databases,
+        }
     }
 }
 
@@ -720,6 +726,9 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
+    #[cfg(feature = "media-dbs")]
+    use std::sync::atomic::AtomicBool;
+
     use super::*;
     use crate::landlock::LandlockMode;
 
@@ -878,6 +887,73 @@ mod tests {
         assert!(second.upgrade().is_none());
         assert_eq!(*cache.get(), 2);
         assert_eq!(loads.load(Ordering::SeqCst), 3);
+    }
+
+    #[cfg(feature = "media-dbs")]
+    #[test]
+    fn a_database_locked_only_while_it_is_loaded_takes_no_number_away() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = |name: &str| temp.path().join(name);
+        for folder in ["movies", "tv", "state"] {
+            std::fs::create_dir(path(folder)).unwrap();
+        }
+        let film = File::create(path("movies/film.mkv")).unwrap();
+        film.set_len(1_048_577).unwrap();
+        let database = path("jellyfin.db");
+        let server = rusqlite::Connection::open(&database).unwrap();
+        server
+            .execute_batch(
+                "CREATE TABLE BaseItemProviders (ItemId TEXT, ProviderId TEXT, ProviderValue TEXT);
+                 CREATE TABLE BaseItems (Id TEXT, Type TEXT, Path TEXT, SeriesId TEXT, Size INTEGER, IsVirtualItem INTEGER);
+                 INSERT INTO BaseItems VALUES ('film', 'MediaBrowser.Controller.Entities.Movies.Movie', '/movies/film.mkv', NULL, 1048577, 0);
+                 INSERT INTO BaseItemProviders VALUES ('film', 'Imdb', 'tt0000001');",
+            )
+            .unwrap();
+        let (config, _) = Config::from_lookup(&|name| match name {
+            "DONOR_TOKEN" => Some("test-token".into()),
+            "MOVIES_DIR" => Some(path("movies").into()),
+            "TV_DIR" => Some(path("tv").into()),
+            "STATE_DIR" => Some(path("state").into()),
+            "TMPDIR" => Some(path("tmp").into()),
+            "FFPROBE_PATH" => Some("/bin/false".into()),
+            "JELLYFIN_DB" => Some(database.clone().into()),
+            _ => None,
+        })
+        .unwrap();
+        let app = Arc::new(App::new(Arc::new(config)).unwrap());
+        let locked = Arc::new(AtomicBool::new(false));
+        let (load_config, lock_now) = (Arc::clone(&app.cfg), Arc::clone(&locked));
+        let media_ids = Arc::new(PassCache::new(move || {
+            let lock_now = lock_now.load(Ordering::SeqCst);
+            let server = rusqlite::Connection::open(&database).unwrap();
+            if lock_now {
+                server.execute_batch("BEGIN EXCLUSIVE").unwrap();
+            }
+            let loaded = MediaServerIds::load(&load_config);
+            if lock_now {
+                server
+                    .execute_batch(
+                        "UPDATE BaseItemProviders SET ProviderValue = 'tt0000002'; COMMIT",
+                    )
+                    .unwrap();
+            }
+            loaded
+        }));
+        let scanned: Arc<TickHandler> = Arc::new(|| {});
+        let heartbeat = Arc::new(SharedHeartbeat::new());
+        let scanner = make_scanner(&app, &heartbeat, &scanned, &media_ids);
+        let list = path("state").join(crate::catalog::state::PUBLISH_FILE);
+        for (lock_now, number) in [
+            (false, "tt0000001"),
+            (true, "tt0000001"),
+            (false, "tt0000002"),
+        ] {
+            locked.store(lock_now, Ordering::SeqCst);
+            let unread = scanner.scan_once().unread_databases;
+            assert_eq!(unread.contains(&"JELLYFIN_DB"), lock_now);
+            let list = std::fs::read_to_string(&list).unwrap();
+            assert!(list.contains(number), "{lock_now} {list}");
+        }
     }
 
     #[test]

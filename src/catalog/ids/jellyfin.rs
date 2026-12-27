@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use super::database::{self, IntegerValue, TextValue};
 use super::merge::ProviderIndex;
+use super::watch::Fingerprint;
 use crate::types::ProviderIds;
 
 const PROVIDERS: &str = concat!(
@@ -20,12 +21,17 @@ const PROVIDERS: &str = concat!(
 const BASE_ITEMS_WITH_SIZE: &str = "SELECT Id, Type, Path, SeriesId, COALESCE(Size, 0) FROM BaseItems WHERE IsVirtualItem=0 AND Path IS NOT NULL AND Type IN ('MediaBrowser.Controller.Entities.Movies.Movie','MediaBrowser.Controller.Entities.TV.Episode')";
 const BASE_ITEMS_WITHOUT_SIZE: &str = "SELECT Id, Type, Path, SeriesId FROM BaseItems WHERE IsVirtualItem=0 AND Path IS NOT NULL AND Type IN ('MediaBrowser.Controller.Entities.Movies.Movie','MediaBrowser.Controller.Entities.TV.Episode')";
 
+pub fn fingerprint(path: &Path) -> Option<Fingerprint> {
+    let items: &[&str] = &[BASE_ITEMS_WITH_SIZE, BASE_ITEMS_WITHOUT_SIZE];
+    database::fingerprint(path, &[&[PROVIDERS], items])
+}
+
 pub fn load(path: &Path) -> Option<ProviderIndex> {
     load_with_timeout(path, database::LOAD_TIMEOUT)
 }
 
 pub fn load_with_timeout(path: &Path, timeout: Duration) -> Option<ProviderIndex> {
-    let connection = database::open_database(path, timeout)?;
+    let connection = database::open_database(path, timeout)?.connection;
     let mut index = ProviderIndex::new();
     let mut providers: HashMap<String, ProviderIds> = HashMap::new();
 

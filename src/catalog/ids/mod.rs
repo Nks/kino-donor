@@ -5,11 +5,14 @@ pub mod nfo;
 pub mod jellyfin;
 #[cfg(feature = "media-dbs")]
 pub mod plex;
+#[cfg_attr(not(feature = "media-dbs"), allow(dead_code))]
+pub mod watch;
 
 pub use nfo::{parse_guid_ids, parse_provider_urls_only};
 
 #[cfg(feature = "media-dbs")]
 mod database {
+    use std::hash::{DefaultHasher, Hash, Hasher};
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
 
@@ -17,6 +20,8 @@ mod database {
     use rusqlite::limits::Limit;
     use rusqlite::types::ValueRef;
     use rusqlite::{Connection, OpenFlags, Row};
+
+    use super::watch::{Fingerprint, holds_data, wal_path};
 
     pub const MAX_VALUE_BYTES: usize = 4 * 1024;
     pub const LOAD_TIMEOUT: Duration = Duration::from_secs(30);
@@ -63,15 +68,55 @@ mod database {
         u64::try_from(value).ok().filter(|size| *size > 0)
     }
 
-    pub fn open_database(path: &Path, timeout: Duration) -> Option<Connection> {
+    pub struct Opened {
+        pub connection: Connection,
+        pub outdated: bool,
+    }
+
+    pub fn open_database(path: &Path, timeout: Duration) -> Option<Opened> {
         match open_path(path, timeout) {
-            Ok(connection) => Some(connection),
+            Ok(connection) => Some(Opened {
+                connection,
+                outdated: false,
+            }),
             Err(error) if cannot_open(&error) => {
-                let uri = immutable_uri(path)?;
-                open_immutable(uri, timeout).ok()
+                let absolute = path.canonicalize().ok()?;
+                let connection = open_immutable(immutable_uri(&absolute), timeout).ok()?;
+                Some(Opened {
+                    connection,
+                    outdated: holds_data(&wal_path(&absolute)),
+                })
             }
             Err(_) => None,
         }
+    }
+
+    pub fn fingerprint(path: &Path, queries: &[&[&str]]) -> Option<Fingerprint> {
+        let Opened {
+            connection,
+            outdated,
+        } = open_database(path, LOAD_TIMEOUT)?;
+        let mut sum = 0_u64;
+        for variants in queries {
+            let mut statement = variants
+                .iter()
+                .find_map(|query| connection.prepare(query).ok())?;
+            let columns = statement.column_count();
+            let mut rows = statement.query([]).ok()?;
+            while let Some(row) = rows.next().ok()? {
+                let mut hasher = DefaultHasher::new();
+                for column in 0..columns {
+                    match row.get_ref(column).ok()? {
+                        ValueRef::Null => hasher.write_u8(0),
+                        ValueRef::Integer(value) => value.hash(&mut hasher),
+                        ValueRef::Real(value) => value.to_bits().hash(&mut hasher),
+                        ValueRef::Text(bytes) | ValueRef::Blob(bytes) => bytes.hash(&mut hasher),
+                    }
+                }
+                sum = sum.wrapping_add(hasher.finish());
+            }
+        }
+        Some(Fingerprint { sum, outdated })
     }
 
     fn open_path(path: &Path, timeout: Duration) -> rusqlite::Result<Connection> {
@@ -111,12 +156,9 @@ mod database {
             || error.to_string().contains("cannot open")
     }
 
-    fn immutable_uri(path: &Path) -> Option<PathBuf> {
-        let absolute = path.canonicalize().ok()?;
+    fn immutable_uri(absolute: &Path) -> PathBuf {
         let encoded = encode_uri_path(absolute.as_os_str().as_encoded_bytes());
-        Some(PathBuf::from(format!(
-            "file://{encoded}?mode=ro&immutable=1"
-        )))
+        PathBuf::from(format!("file://{encoded}?mode=ro&immutable=1"))
     }
 
     fn encode_uri_path(bytes: &[u8]) -> String {
@@ -157,8 +199,9 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("test.db");
         drop(Connection::open(&path).unwrap());
-        let connection = database::open_database(&path, Duration::from_secs(1)).unwrap();
-        (temp, connection)
+        let opened = database::open_database(&path, Duration::from_secs(1)).unwrap();
+        assert!(!opened.outdated);
+        (temp, opened.connection)
     }
 
     #[test]
