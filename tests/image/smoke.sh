@@ -260,7 +260,7 @@ BEGIN {
 
   if (path == "state" || path == "tmp") {
     seen[path] = 1
-    if (mode != "drwxrwxrwt") {
+    if (mode != (path == "state" ? "drwxrwxrwx" : "drwxrwxrwt")) {
       printf "bad mode on /%s: %s\n", path, mode
       bad = 1
     }
@@ -332,27 +332,32 @@ tail -n +2 "$tmp_dir/licenses/third-party.txt" | while read -r name version _; d
 done || exit 1
 grep -q 'Rich Felker' "$tmp_dir/licenses/musl/COPYRIGHT" || fail "no licence text for musl"
 
-if ! docker_cmd run --rm --name "$writable_container" --network none \
-    --read-only \
-    --tmpfs /tmp:size=96m,nr_inodes=1024,noexec,nosuid,nodev \
-    --user 1000:1000 \
-    --cap-drop ALL \
-    --security-opt no-new-privileges:true \
-    --mount "type=volume,source=$write_state_volume,target=/state" \
-    --mount "type=volume,source=$helper_volume,target=/helper,readonly" \
-    --entrypoint "/helper/lib/$helper_loader" \
-    "$image" --library-path /helper/lib /helper/busybox sh -c '
-      set -eu
-      : > /state/.write-test
-      : > /tmp/.write-test
-      if (set +e; : > /.write-test) 2>/dev/null; then
-        printf "%s\n" "root is writable" >&2
-        exit 1
-      fi
-      exit 0
-    '; then
-  fail "user 1000:1000 write test failed"
-fi
+# The second user finds the files of the first one, as after a change of user: in compose.yaml.
+for user in 1000:1000 1002:1002; do
+  if ! docker_cmd run --rm --name "$writable_container" --network none \
+      --read-only \
+      --tmpfs /tmp:size=96m,nr_inodes=1024,noexec,nosuid,nodev \
+      --user "$user" \
+      --cap-drop ALL \
+      --security-opt no-new-privileges:true \
+      --mount "type=volume,source=$write_state_volume,target=/state" \
+      --mount "type=volume,source=$helper_volume,target=/helper,readonly" \
+      --entrypoint "/helper/lib/$helper_loader" \
+      "$image" --library-path /helper/lib /helper/busybox sh -c '
+        set -eu
+        busybox="$1 --library-path /helper/lib /helper/busybox"
+        : > /state/.write-test.new
+        $busybox mv -f /state/.write-test.new /state/.write-test
+        : > /tmp/.write-test
+        if (set +e; : > /.write-test) 2>/dev/null; then
+          printf "%s\n" "root is writable" >&2
+          exit 1
+        fi
+        exit 0
+      ' sh "/helper/lib/$helper_loader"; then
+    fail "user $user write test failed"
+  fi
+done
 
 save_file=$tmp_dir/save.tar
 gzip_file=$tmp_dir/save.tar.gz

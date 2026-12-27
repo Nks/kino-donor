@@ -112,7 +112,9 @@ FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c60
 # Alpine's musl package has no licence file; the text is in its source archive.
 ADD --checksum=sha256:d585fd3b613c66151fc3249e8ed44f77020cb5e6c1e635a616d3f9f82460512a https://distfiles.alpinelinux.org/distfiles/v3.25/musl-1.2.6.tar.gz /musl.tar.gz
 
-RUN install -d -m 1777 /out/state /out/tmp \
+# No sticky bit on /state: after a change of user: the agent has to replace the files of the old user.
+RUN install -d -m 0777 /out/state \
+ && install -d -m 1777 /out/tmp \
  && install -d /out/licenses/musl \
  && tar -xzOf /musl.tar.gz musl-1.2.6/COPYRIGHT > /out/licenses/musl/COPYRIGHT
 
