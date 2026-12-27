@@ -19,6 +19,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use kino_donor::config::Config;
+use kino_donor::landlock::{LandlockMode, Policy, enforce};
 use kino_donor::usage::{PauseReason, Usage};
 use serde_json::Value;
 use tempfile::TempDir;
@@ -1050,4 +1051,53 @@ fn paranoid_mode_ends_before_the_hub_hears_anything() {
         shown.contains("files: the root file system is writable"),
         "{shown}"
     );
+}
+
+#[test]
+fn the_start_says_why_landlock_cannot_be_enforced() {
+    if landlock::skip_requested() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let mut run = fixture.command(&["run"], &[("DONOR_TOKEN", "test-token")]);
+    let output = thread::spawn(move || {
+        let everything = vec![PathBuf::from("/")];
+        let policy = Policy {
+            read: everything.clone(),
+            execute: everything.clone(),
+            write: everything,
+            ..Policy::default()
+        };
+        // Linux allows only 16 of them on top of each other, and the agent inherits those of this thread.
+        while enforce(&policy, LandlockMode::Require).is_ok() {}
+        run.output().unwrap()
+    })
+    .join()
+    .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let errors = text(&output.stderr);
+    assert!(errors.contains("could not enforce landlock: "), "{errors}");
+    assert!(errors.contains("Argument list too long"), "{errors}");
+}
+
+#[test]
+fn the_log_says_that_damaged_counters_start_again_at_0() {
+    let fixture = Fixture::new();
+    fs::write(fixture.state.join("usage.json"), "{broken").unwrap();
+    let log = fixture.temp.path().join("log");
+    let _agent = Agent(
+        fixture
+            .command(&["run"], &[("DONOR_TOKEN", "test-token")])
+            .stdout(fs::File::create(&log).unwrap())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut written = String::new();
+    while !written.contains("damaged usage file") && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+        written = fs::read_to_string(&log).unwrap();
+    }
+    assert!(written.contains("counting from 0 again"), "{written}");
 }

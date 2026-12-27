@@ -29,6 +29,7 @@ const IFLA_INFO_KIND: u16 = 1;
 const IFA_ADDRESS: u16 = 1;
 const IFA_LOCAL: u16 = 2;
 const RTA_VIA: u16 = 18;
+const RTM_F_CLONED: u32 = 0x200;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinkKind {
@@ -221,7 +222,7 @@ fn parse_link(reply: &[u8]) -> Option<Link> {
     let carries_ip_only = u16_at(reply, 2)? == libc::ARPHRD_NONE;
     let kind = match driver.as_deref() {
         _ if u32_at(reply, 8)? & IFF_LOOPBACK != 0 => LinkKind::Loopback,
-        Some("tun" | "wireguard") if carries_ip_only => LinkKind::Tunnel,
+        Some("tun" | "wireguard" | "ovpn" | "ovpn-dco") if carries_ip_only => LinkKind::Tunnel,
         None | Some("bridge") => LinkKind::Host,
         Some("macvlan" | "ipvlan") => LinkKind::Shared,
         Some(_) => LinkKind::Other,
@@ -248,14 +249,23 @@ fn parse_address(reply: &[u8]) -> Option<Address> {
 }
 
 fn parse_exit(reply: &[u8]) -> Option<Route> {
-    parse_route(reply).filter(|route| route.leaves)
+    parse_route(reply).filter(|route| route.leaves && !is_cached(reply))
 }
 
 fn parse_attached(reply: &[u8]) -> Option<Route> {
     let unicast = *reply.get(7)? == libc::RTN_UNICAST;
     parse_route(reply).filter(|route| {
-        unicast && !route.leaves && !route.target.is_some_and(|ip| ip.is_multicast())
+        unicast
+            && !route.leaves
+            && !is_cached(reply)
+            && !route.target.is_some_and(|ip| ip.is_multicast())
     })
+}
+
+/// What the kernel has learned about one address on the way of a real route, for example from an
+/// ICMP packet that a neighbour sent.
+fn is_cached(reply: &[u8]) -> bool {
+    u32_at(reply, 8).is_some_and(|flags| flags & RTM_F_CLONED != 0)
 }
 
 fn parse_route(reply: &[u8]) -> Option<Route> {
@@ -367,7 +377,10 @@ mod tests {
         for (hardware, flags, driver, kind) in [
             (libc::ARPHRD_NONE, 0, Some("wireguard"), LinkKind::Tunnel),
             (libc::ARPHRD_NONE, 0, Some("tun"), LinkKind::Tunnel),
+            (libc::ARPHRD_NONE, 0, Some("ovpn"), LinkKind::Tunnel),
+            (libc::ARPHRD_NONE, 0, Some("ovpn-dco"), LinkKind::Tunnel),
             (ethernet, 0, Some("tun"), LinkKind::Other),
+            (ethernet, 0, Some("ovpn"), LinkKind::Other),
             (ethernet, 0, Some("veth"), LinkKind::Other),
             (ethernet, 0, Some("macvlan"), LinkKind::Shared),
             (ethernet, 0, Some("ipvlan"), LinkKind::Shared),
@@ -409,6 +422,23 @@ mod tests {
             assert!(exit.is_none_or(|exit| {
                 (exit.link, exit.target, exit.prefix) == (Some(9), ip(&[10, 9, 0, 0]), prefix)
             }));
+        }
+    }
+
+    #[test]
+    fn a_route_that_the_kernel_only_remembers_is_no_way_out() {
+        let gateway = attribute(libc::RTA_GATEWAY, &[172, 18, 0, 9]);
+        for (flags, is_real) in [(0u32, true), (0x10, true), (0x200, false), (0x210, false)] {
+            for extra in [&[][..], &gateway] {
+                let mut reply = vec![0, 32, 0, 0, 0, 0, 0, libc::RTN_UNICAST];
+                reply.extend(flags.to_ne_bytes());
+                reply.extend(attribute(libc::RTA_DST, &[172, 18, 0, 3]));
+                reply.extend(attribute(libc::RTA_OIF, &9u32.to_ne_bytes()));
+                reply.extend(extra);
+                let found = parse_exit(&reply).or_else(|| parse_attached(&reply));
+                assert_eq!(found.is_some(), is_real, "{flags:#x} {extra:?}");
+                assert_eq!(parse_route(&reply).unwrap().link, Some(9));
+            }
         }
     }
 
@@ -463,6 +493,14 @@ mod tests {
         );
         let way = netlink.way_to(home).unwrap().unwrap();
         assert_eq!((way.link, way.leaves), (Some(own.index), false));
+        let mut flags = None;
+        let question = route_question(home);
+        netlink
+            .ask(libc::RTM_GETROUTE, NLM_F_REQUEST, &question, &mut |reply| {
+                flags = u32_at(reply, 8)
+            })
+            .unwrap();
+        assert_eq!(flags.unwrap() & RTM_F_CLONED, RTM_F_CLONED);
         assert_eq!(netlink.way_to(IpAddr::from([0; 16])).ok().flatten(), None);
         let routes = std::fs::read_to_string("/proc/net/route").unwrap();
         let default = routes

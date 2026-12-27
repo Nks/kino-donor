@@ -1,15 +1,17 @@
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
 use jiff::{Timestamp, civil::Date, tz::TimeZone};
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
+use crate::health::read_small;
 use crate::heartbeat::random_fraction;
 
 const REASON_OWNER: u8 = 1;
@@ -109,6 +111,17 @@ impl Window {
         self.start != self.end
             && ((self.start < self.end && minute >= self.start && minute < self.end)
                 || (self.start > self.end && (minute >= self.start || minute < self.end)))
+    }
+}
+
+impl fmt::Display for Window {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let [start, end] = [self.start, self.end].map(|at| (at / 60, at % 60));
+        write!(
+            formatter,
+            "{:02}:{:02}-{:02}:{:02}",
+            start.0, start.1, end.0, end.1
+        )
     }
 }
 
@@ -216,7 +229,7 @@ impl Usage {
         Self::open_at(config, SystemClock)
     }
 
-    pub fn peek(config: &Config) -> io::Result<(Self, Option<io::Error>)> {
+    pub fn peek(config: &Config) -> (Self, Option<io::Error>) {
         let (days, error) = match read_days(&config.state_dir.join(USAGE_FILE)) {
             Ok(days) => (days, None),
             Err(error) => (BTreeMap::new(), Some(error)),
@@ -224,10 +237,10 @@ impl Usage {
         let unreadable = error
             .as_ref()
             .is_some_and(|error| error.kind() != io::ErrorKind::InvalidData);
-        let mut usage = Self::with_days(config, SystemClock, days, unreadable)?;
+        let mut usage = Self::with_days(config, SystemClock, days, unreadable);
         usage.memory_only = true;
         usage.tick();
-        Ok((usage, error))
+        (usage, error)
     }
 
     fn with_days(
@@ -235,25 +248,16 @@ impl Usage {
         clock: impl Clock + 'static,
         days: BTreeMap<String, u64>,
         unreadable: bool,
-    ) -> io::Result<Self> {
-        let windows = parse_active_hours(&config.active_hours)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-        let zone_name = if config.tz.trim().is_empty() {
-            "UTC"
-        } else {
-            config.tz.trim()
-        };
-        let timezone = TimeZone::get(zone_name)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
+    ) -> Self {
         let state_dir = config.state_dir.clone();
         let usage_path = state_dir.join(USAGE_FILE);
         let pause_path = state_dir.join(PAUSE_FILE);
         let start = clock.instant();
-        Ok(Self {
+        Self {
             daily_limit_gb: config.daily_limit_gb,
             monthly_limit_gb: config.monthly_limit_gb,
-            windows,
-            timezone,
+            windows: config.active_hours.clone(),
+            timezone: config.tz.clone(),
             state_dir,
             usage_path,
             pause_path,
@@ -269,7 +273,7 @@ impl Usage {
             }),
             write_lock: Mutex::new(()),
             memory_only: unreadable,
-        })
+        }
     }
 
     pub fn open_at(config: &Config, clock: impl Clock + 'static) -> io::Result<Self> {
@@ -281,7 +285,7 @@ impl Usage {
             Ok(days) => (days, None),
             Err(error) => (BTreeMap::new(), Some(error)),
         };
-        let usage = Self::with_days(config, clock, days, load_error.is_some())?;
+        let usage = Self::with_days(config, clock, days, load_error.is_some());
         if let Some(error) = load_error {
             if usage.has_limit() {
                 return Err(io::Error::other(format!(
@@ -329,14 +333,23 @@ impl Usage {
     }
 
     pub fn tick(&self) {
+        // A write takes long on a slow disk. Whoever finds one running leaves the rest to a later tick.
+        let writer = match self.write_lock.try_lock() {
+            Ok(writer) => Some(writer),
+            Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        };
         let instant = self.clock.instant();
-        let should_write = {
+        let due = {
             let mut state = lock(&self.state);
             let now = self.clock.now();
             self.refresh(&mut state, now);
             self.due(&state, instant)
         };
-        if should_write && let Err(error) = self.write(instant) {
+        if let Some(writer) = writer
+            && due
+            && let Err(error) = self.write(&writer, instant)
+        {
             log::warn!("could not flush usage counters: {error}");
         }
     }
@@ -370,14 +383,13 @@ impl Usage {
     }
 
     pub fn flush(&self) -> io::Result<()> {
-        self.write(self.clock.instant())
+        self.write(&lock(&self.write_lock), self.clock.instant())
     }
 
-    fn write(&self, instant: Instant) -> io::Result<()> {
+    fn write(&self, _writer: &MutexGuard<'_, ()>, instant: Instant) -> io::Result<()> {
         if self.memory_only {
             return Err(io::Error::other("usage state is unreadable"));
         }
-        let _writer = lock(&self.write_lock);
         let (days, dirty) = {
             let state = lock(&self.state);
             (state.days.clone(), state.unflushed)
@@ -464,7 +476,7 @@ fn load_days(usage_path: &Path, bad_path: &Path) -> io::Result<BTreeMap<String, 
 }
 
 fn read_days(usage_path: &Path) -> io::Result<BTreeMap<String, u64>> {
-    let data = match fs::read(usage_path) {
+    let data = match read_small(usage_path) {
         Ok(data) => data,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             return Ok(BTreeMap::new());
@@ -499,7 +511,7 @@ fn damaged(usage_path: &Path, bad_path: &Path, message: &str) -> io::Result<BTre
         return Err(error);
     }
     log::warn!(
-        "keeping damaged usage file {} aside as {}: {message}",
+        "keeping damaged usage file {} aside as {}, counting from 0 again: {message}",
         usage_path.display(),
         bad_path.display()
     );
@@ -589,4 +601,71 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use std::sync::mpsc;
+    use std::thread;
+
+    use super::*;
+
+    #[test]
+    fn a_tick_does_not_wait_for_a_running_write_and_no_byte_stays_unwritten() {
+        const WAIT: Duration = Duration::from_secs(5);
+        let folder = tempfile::tempdir().unwrap();
+        let (config, _) = Config::from_lookup(&|name| match name {
+            "DONOR_TOKEN" => Some("test-token".into()),
+            "STATE_DIR" => Some(folder.path().into()),
+            _ => None,
+        })
+        .unwrap();
+        let clock = ManualClock::new("2026-01-01T12:00:00Z".parse().unwrap());
+        let usage = Arc::new(Usage::open_at(&config, clock.clone()).unwrap());
+        let written = || {
+            read_days(&usage.usage_path)
+                .unwrap()
+                .get("2026-01-01")
+                .copied()
+        };
+        let start = |action: fn(&Usage)| {
+            let (done, ended) = mpsc::channel();
+            let usage = Arc::clone(&usage);
+            thread::spawn(move || {
+                action(&usage);
+                done.send(()).unwrap();
+            });
+            ended
+        };
+
+        usage.add(5);
+        clock.advance(FLUSH_INTERVAL);
+        let running = lock(&usage.write_lock);
+        for _ in 0..8 {
+            start(Usage::tick).recv_timeout(WAIT).unwrap();
+        }
+        let at_the_stop = start(|usage| usage.flush().unwrap());
+        assert!(
+            at_the_stop
+                .recv_timeout(Duration::from_millis(100))
+                .is_err()
+        );
+        usage.add(7);
+        assert_eq!(written(), None);
+        drop(running);
+        at_the_stop.recv_timeout(WAIT).unwrap();
+        assert_eq!(written(), Some(12));
+
+        usage.add(1);
+        clock.advance(FLUSH_INTERVAL);
+        let running = lock(&usage.write_lock);
+        usage.tick();
+        lock(&usage.state).flush_failed = true;
+        drop(running);
+        usage.tick();
+        assert_eq!(written(), Some(13));
+        assert_eq!(lock(&usage.state).unflushed, 0);
+    }
 }

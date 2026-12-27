@@ -27,7 +27,7 @@ The command `relay` is the other end of `HUB_RELAY`, see [paranoid mode](paranoi
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `PLEDGED_MBPS` | `300` | Speed that you promise to the hub, and the speed limit. `0` means no limit. |
+| `PLEDGED_MBPS` | `300` | Speed that you promise to the hub, and the speed limit. `0` means no limit. Write `1000`, not `1,000`. |
 | `RATE_LIMIT_MBPS`, `MAX_MBPS` | none | Old names, used when `PLEDGED_MBPS` is not set. `compose.yaml` always sets it. |
 | `RATE_LIMIT_ENABLED` | `true` | `false` removes the speed limit. |
 | `MAX_ACTIVE_TRANSFERS` | `8` | Video streams at the same time, at least 1. |
@@ -41,6 +41,8 @@ The command `relay` is the other end of `HUB_RELAY`, see [paranoid mode](paranoi
 Video, subtitles and error replies count as traffic. The film list and the regular status messages do not.
 
 When a traffic limit is reached or the hours end, the agent stops all streams and goes offline. It comes back by itself, up to a minute after the limit has ended.
+
+If the file with the counted traffic, `usage.json`, is damaged, the agent writes a warning to the log, keeps the file as `usage.json.bad` and counts from 0 again.
 
 ## Library
 

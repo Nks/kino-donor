@@ -1,5 +1,5 @@
 use std::fmt;
-use std::fs::File;
+use std::fs::{File, read_link};
 use std::io::{self, Read};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::os::unix::ffi::OsStringExt;
@@ -90,7 +90,7 @@ impl fmt::Display for Line {
 fn line(level: Level, text: impl Into<String>) -> Line {
     Line {
         level,
-        text: text.into(),
+        text: escape_text(&text.into()),
     }
 }
 
@@ -108,6 +108,8 @@ pub fn failed(lines: &[Line]) -> bool {
 
 pub struct Container {
     status: String,
+    process_ids: PathBuf,
+    shared_memory: PathBuf,
     mounts: String,
     webhook: bool,
 }
@@ -116,6 +118,8 @@ impl Container {
     pub fn read() -> Self {
         Self {
             status: read_proc("/proc/self/status"),
+            process_ids: read_link("/proc/self/ns/pid").unwrap_or_default(),
+            shared_memory: read_link("/proc/self/ns/ipc").unwrap_or_default(),
             mounts: read_proc("/proc/self/mountinfo"),
             // Not from the config: check-isolation does not read the password of the webhook.
             webhook: std::env::var_os("WEBHOOK_PORT")
@@ -125,6 +129,7 @@ impl Container {
 
     pub fn check(&self, config: &Config, enforced: Option<&Enforced>) -> Vec<Line> {
         let mut lines = judge_process(&self.status);
+        lines.extend(judge_namespaces(&self.process_ids, &self.shared_memory));
         lines.extend(judge_files(config, &self.mounts, &read_only, &Path::exists));
         lines.extend(judge_landlock(enforced));
         if self.webhook {
@@ -179,7 +184,7 @@ fn judge_files(
             std::iter::once(path)
                 .chain(below)
                 .filter(|path| !read_only(path))
-                .map(|path| shown(path)),
+                .map(|path| path.display().to_string()),
         );
     }
     writable.dedup();
@@ -196,7 +201,7 @@ fn judge_files(
             Level::Warning,
             format!(
                 "files: {} can contain password hashes and access tokens. Do without the database if you can",
-                shown(path)
+                path.display()
             ),
         )
     }));
@@ -253,6 +258,24 @@ fn judge_process(status: &str) -> Vec<Line> {
     ]
 }
 
+/// Linux gives the same numbers to the first namespaces on every machine.
+fn judge_namespaces(process_ids: &Path, shared_memory: &Path) -> [Line; 2] {
+    let own =
+        |found: &Path, first: &str| !found.as_os_str().is_empty() && found != Path::new(first);
+    [
+        choose(
+            own(process_ids, "pid:[4026531836]"),
+            "process: does not see the processes of the host",
+            "process: sees the processes of the host. Remove pid: host",
+        ),
+        choose(
+            own(shared_memory, "ipc:[4026531839]"),
+            "process: does not share memory with the host",
+            "process: shares memory with the host. Remove ipc: host",
+        ),
+    ]
+}
+
 fn judge_landlock(enforced: Option<&Enforced>) -> [Line; 2] {
     let ports = enforced.is_some_and(|enforced| enforced.network_enforced);
     [
@@ -298,10 +321,6 @@ fn unescape(field: &str) -> PathBuf {
     std::ffi::OsString::from_vec(bytes).into()
 }
 
-fn shown(path: &Path) -> String {
-    escape_text(&path.to_string_lossy())
-}
-
 pub struct Isolation {
     hub: HubAddress,
     relay: Option<HubRelay>,
@@ -319,9 +338,10 @@ impl Isolation {
         }
     }
 
-    pub fn check(&mut self) -> Vec<Line> {
+    /// Without `may_call_hub`, no connection to the hub is opened, and the line about it is missing.
+    pub fn check(&mut self, may_call_hub: bool) -> Vec<Line> {
         self.no_tunnel = false;
-        self.look().unwrap_or_else(|error| {
+        self.look(may_call_hub).unwrap_or_else(|error| {
             vec![line(
                 Level::Fail,
                 format!("network: the kernel does not show the network: {error}"),
@@ -332,14 +352,14 @@ impl Isolation {
     pub fn check_when_the_vpn_is_up(&mut self, stop: &Stop, wait: Duration) -> Vec<Line> {
         let started = Instant::now();
         loop {
-            let lines = self.check();
+            let lines = self.check(true);
             if !self.no_tunnel || started.elapsed() >= wait || stop.wait(VPN_START_POLL) {
                 return lines;
             }
         }
     }
 
-    fn look(&mut self) -> io::Result<Vec<Line>> {
+    fn look(&mut self, may_call_hub: bool) -> io::Result<Vec<Line>> {
         let netlink = Netlink::open()?;
         let links = netlink.links()?;
         if links.iter().any(|link| link.kind == LinkKind::Host) {
@@ -352,7 +372,7 @@ impl Isolation {
         let addresses = netlink.addresses()?;
         let foreign = foreign(netlink.attached()?, &addresses, &links);
         let Some(relay) = self.relay.clone() else {
-            let mut lines = self.look_at_vpn(&netlink, &links, &exits, &addresses)?;
+            let mut lines = self.look_at_vpn(&netlink, &links, &exits, &addresses, may_call_hub)?;
             lines.extend(judge_foreign(&foreign, &links));
             return Ok(lines);
         };
@@ -380,6 +400,7 @@ impl Isolation {
         links: &[Link],
         exits: &[Route],
         addresses: &[Address],
+        may_call_hub: bool,
     ) -> io::Result<Vec<Line>> {
         let port = self.hub.port;
         let found = look_up(&self.hub.host, port);
@@ -415,6 +436,7 @@ impl Isolation {
         }
         let hub = [IpAddr::is_ipv4, IpAddr::is_ipv6]
             .iter()
+            .filter(|_| may_call_hub)
             .filter_map(|family| self.known.iter().find(|ip| family(ip)))
             .map(|ip| SocketAddr::new(*ip, port))
             .collect::<Vec<_>>();
@@ -435,12 +457,12 @@ impl Isolation {
         {
             thread::sleep(REPLY_POLL);
         }
-        Ok(vec![
-            tunnel,
-            judge_routes(exits, &homes, links),
-            judge_bypasses(&tried(&mut bypasses), &tried(&mut through)),
-            judge_docker_host(&tried(&mut hosts)),
-        ])
+        let mut lines = vec![tunnel, judge_routes(exits, &homes, links)];
+        if may_call_hub {
+            lines.push(judge_bypasses(&tried(&mut bypasses), &tried(&mut through)));
+        }
+        lines.push(judge_docker_host(&tried(&mut hosts)));
+        Ok(lines)
     }
 
     fn suspects(&self, own: &[Address], gateways: &[IpAddr]) -> Vec<IpAddr> {
@@ -529,10 +551,7 @@ fn judge_containers(containers: &[IpAddr]) -> Option<Line> {
     (!containers.is_empty()).then(|| {
         line(
             Level::Warning,
-            format!(
-                "network: {} is another container. The agent can reach it, and through a fault in it all that it can reach",
-                list(containers)
-            ),
+            "network: there is another container at an address where Docker normally puts its host. The agent can reach it, and through a fault in it all that it can reach",
         )
     })
 }
@@ -732,7 +751,7 @@ fn judge_bypasses(past: &[Tried], through: &[Tried]) -> Line {
     };
     let unclear = past
         .iter()
-        .find(|(hub, _, reply)| matches!(reply, Reply::Silent | Reply::Pending) && !up(hub));
+        .any(|(hub, _, reply)| matches!(reply, Reply::Silent | Reply::Pending) && !up(hub));
     if let Some(link) = with(Reply::Connected) {
         line(
             Level::Fail,
@@ -752,12 +771,10 @@ fn judge_bypasses(past: &[Tried], through: &[Tried]) -> Line {
             Level::Warning,
             "network: cannot test the way past the VPN. It needs Linux 5.7",
         )
-    } else if let Some((hub, _, _)) = unclear {
+    } else if unclear {
         line(
             Level::Warning,
-            format!(
-                "network: cannot test the way past the VPN now: the hub ({hub}) does not answer through the VPN either"
-            ),
+            "network: cannot test the way past the VPN now: the hub does not answer through the VPN either",
         )
     } else {
         line(Level::Ok, "network: the hub answers only through the VPN")
@@ -765,21 +782,13 @@ fn judge_bypasses(past: &[Tried], through: &[Tried]) -> Line {
 }
 
 fn judge_docker_host(tried: &[Tried]) -> Line {
-    let found = tried
-        .iter()
-        .filter(|(_, _, reply)| answered(*reply))
-        .map(|(ip, _, _)| *ip)
-        .collect::<Vec<_>>();
-    if found.is_empty() {
-        return line(Level::Ok, "network: the Docker host does not answer");
+    if tried.iter().any(|(_, _, reply)| answered(*reply)) {
+        return line(
+            Level::Warning,
+            "network: the Docker host probably answers. The relay setup in docs/paranoid.md closes this",
+        );
     }
-    line(
-        Level::Warning,
-        format!(
-            "network: {} answers, probably the Docker host. The relay setup in docs/paranoid.md closes this",
-            list(&found)
-        ),
-    )
+    line(Level::Ok, "network: the Docker host does not answer")
 }
 
 fn list(ips: &[IpAddr]) -> String {
@@ -970,6 +979,70 @@ mod tests {
     }
 
     #[test]
+    fn a_name_of_an_interface_cannot_change_the_terminal() {
+        let links = [link(7, "e\u{1b}[31mX\n", LinkKind::Other)];
+        let away = route(7, "192.168.1.0", 24);
+        let hub = [ip("192.0.2.1")];
+        let bypass = [(hub[0], Some(links[0].name.clone()), Reply::Connected)];
+        for line in [
+            judge_routes(std::slice::from_ref(&away), &[], &links),
+            judge_exits(std::slice::from_ref(&away), &links),
+            judge_foreign(&[away], &links).unwrap(),
+            judge_ways(&hub, &[&links[0]]),
+            judge_bypasses(&bypass, &[]),
+        ] {
+            assert!(line.text.contains("e\\u001b[31mX\\n"), "{line}");
+            assert!(!line.text.contains(char::is_control), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_warning_stays_the_same_when_other_addresses_answer() {
+        let (first, second) = (ip("192.0.2.1"), ip("192.0.2.2"));
+        let silent = |hub| (hub, Some("eth0".to_owned()), Reply::Silent);
+        let refused = |host| (host, None, Reply::Refused);
+        let texts = |found: &[IpAddr]| {
+            [
+                judge_bypasses(&found.iter().map(|ip| silent(*ip)).collect::<Vec<_>>(), &[]),
+                judge_docker_host(&found.iter().map(|ip| refused(*ip)).collect::<Vec<_>>()),
+                judge_containers(found).unwrap(),
+            ]
+        };
+        let before = texts(&[first, second]);
+        assert_eq!(levels(&before), [Level::Warning; 3]);
+        for now in [&[second, first][..], &[first], &[second]] {
+            assert_eq!(texts(now), before);
+        }
+    }
+
+    #[test]
+    fn a_blocked_agent_checks_the_way_to_the_hub_without_a_connection_to_it() {
+        let hub = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        hub.set_nonblocking(true).unwrap();
+        let url = format!("https://{}", hub.local_addr().unwrap());
+        let (config, _) = Config::from_lookup(&|name| match name {
+            "DONOR_TOKEN" => Some("test-token".into()),
+            "HUB_URL" => Some(url.clone().into()),
+            _ => None,
+        })
+        .unwrap();
+        let netlink = Netlink::open().unwrap();
+        let mut links = netlink.links().unwrap();
+        for link in &mut links {
+            link.kind = LinkKind::Tunnel;
+        }
+        for (may_call_hub, calls) in [(false, 0), (true, 1)] {
+            let lines = Isolation::new(&config)
+                .look_at_vpn(&netlink, &links, &[], &[], may_call_hub)
+                .unwrap();
+            let about = |text: &str| lines.iter().any(|line| line.text.contains(text));
+            assert!(about("the way to the hub is the VPN"), "{lines:?}");
+            assert_eq!(about("answers only through the VPN"), may_call_hub);
+            assert_eq!(hub.incoming().map_while(Result::ok).count(), calls);
+        }
+    }
+
+    #[test]
     fn a_hardened_process_passes_and_each_missing_limit_fails() {
         assert_eq!(levels(&judge_process(STATUS)), [Level::Ok; 4]);
         for (from, to, about) in [
@@ -1002,6 +1075,18 @@ mod tests {
             assert!(fails[0].contains(about), "{from} -> {to}: {fails:?}");
         }
         assert_eq!(fails(&judge_process("")).len(), 4);
+    }
+
+    #[test]
+    fn the_first_namespaces_of_the_machine_fail() {
+        let judge =
+            |pid: &str, ipc: &str| levels(&judge_namespaces(Path::new(pid), Path::new(ipc)));
+        let (own_pid, own_ipc) = ("pid:[4026536194]", "ipc:[4026535404]");
+        let (first_pid, first_ipc) = ("pid:[4026531836]", "ipc:[4026531839]");
+        assert_eq!(judge(own_pid, own_ipc), [Level::Ok, Level::Ok]);
+        assert_eq!(judge(first_pid, own_ipc), [Level::Fail, Level::Ok]);
+        assert_eq!(judge(own_pid, first_ipc), [Level::Ok, Level::Fail]);
+        assert_eq!(judge("", ""), [Level::Fail, Level::Fail]);
     }
 
     #[test]
@@ -1157,7 +1242,6 @@ mod tests {
         assert!(judge_containers(&[]).is_none());
         let line = judge_containers(&[first]).unwrap();
         assert_eq!(line.level, Level::Warning);
-        assert!(line.text.contains("172.18.0.1"), "{line}");
     }
 
     #[test]

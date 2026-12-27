@@ -63,7 +63,7 @@ If there is no released image yet, [build it yourself](#build-it-yourself).
 
 - Your token and your settings keep working. Stop the old container first.
 - It no longer runs as root, so user 1000 must be able to read the library.
-- A wrong setting now stops the start. The log names the setting.
+- A wrong setting now stops the start, also a speed limit such as `.5` or `1,000`. The log names the setting.
 - The old cache is not used. The first scan reads the details of every film again.
 - Plex and Jellyfin databases are read only if you [set their path](docs/settings.md#library).
 
