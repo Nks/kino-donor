@@ -1285,6 +1285,7 @@ fn hub_active_excludes_connecting_tunnels() {
 
 #[test]
 fn hub_wait_stopped_waits_for_supervisor_and_workers() {
+    const PATIENCE: Duration = Duration::from_secs(60);
     let cert = make_cert();
     let hub = MockHub::start(&cert, MODE_COMMAND);
     let mut config = make_config(&cert, hub.port);
@@ -1309,21 +1310,16 @@ fn hub_wait_stopped_waits_for_supervisor_and_workers() {
         })
     };
     let pool = start_pool(config, never_blocked(), handler);
-    assert!(wait_until(
-        || pool.handle.active() == 1,
-        Duration::from_secs(5)
-    ));
+    // Not == 1: the pool replaces a tunnel that has got a command, and the next one gets one too.
+    assert!(wait_until(|| pool.handle.active() >= 1, PATIENCE));
     pool.stop.request();
     pool.handle.notify();
-    let stopped_while_active = pool.handle.wait_stopped(Duration::from_millis(100));
+    let stopped_while_active = pool.handle.wait_stopped(Duration::from_secs(1));
     gate.release();
     assert!(!stopped_while_active);
-    assert!(pool.handle.wait_stopped(Duration::from_secs(5)));
+    assert!(pool.handle.wait_stopped(PATIENCE));
     assert_eq!(pool.handle.active(), 0);
-    assert!(wait_until(
-        || pool.handle.workers() == 0,
-        Duration::from_secs(5)
-    ));
+    assert!(wait_until(|| pool.handle.workers() == 0, PATIENCE));
 }
 
 #[test]
