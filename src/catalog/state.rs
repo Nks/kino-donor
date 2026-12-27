@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::File;
@@ -124,15 +125,13 @@ impl StateDir {
         Journal::new(self, flush_every)
     }
 
-    pub fn save_dirs<I>(&self, entries: I) -> io::Result<()>
-    where
-        I: IntoIterator,
-        I::Item: IntoDirEntry,
-    {
+    pub fn save_dirs(&self, dirs: &HashMap<String, i64>) -> io::Result<()> {
         let mut output = AtomicWriter::create(self, DIRS_FILE)?;
-        for entry in entries {
-            let (path, mtime_ns) = entry.into_dir_entry();
-            let line = DirEntry { path, mtime_ns };
+        for (path, mtime_ns) in dirs {
+            let line = DirEntry {
+                path: path.as_str().into(),
+                mtime_ns: *mtime_ns,
+            };
             let mut bytes = serde_json::to_vec(&line).map_err(json_error)?;
             bytes.push(b'\n');
             output.write_all(&bytes)?;
@@ -743,62 +742,10 @@ impl Journal {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DirEntry {
-    pub path: String,
-    pub mtime_ns: i64,
-}
-
-pub trait IntoDirEntry {
-    fn into_dir_entry(self) -> (String, i64);
-}
-
-impl IntoDirEntry for DirEntry {
-    fn into_dir_entry(self) -> (String, i64) {
-        (self.path, self.mtime_ns)
-    }
-}
-
-impl IntoDirEntry for &DirEntry {
-    fn into_dir_entry(self) -> (String, i64) {
-        (self.path.clone(), self.mtime_ns)
-    }
-}
-
-impl<P> IntoDirEntry for (P, i64)
-where
-    P: AsRef<str>,
-{
-    fn into_dir_entry(self) -> (String, i64) {
-        (self.0.as_ref().to_owned(), self.1)
-    }
-}
-
-impl<P> IntoDirEntry for (P, &i64)
-where
-    P: AsRef<str>,
-{
-    fn into_dir_entry(self) -> (String, i64) {
-        (self.0.as_ref().to_owned(), *self.1)
-    }
-}
-
-impl<P> IntoDirEntry for &(P, i64)
-where
-    P: AsRef<str>,
-{
-    fn into_dir_entry(self) -> (String, i64) {
-        (self.0.as_ref().to_owned(), self.1)
-    }
-}
-
-impl<P> IntoDirEntry for &(P, &i64)
-where
-    P: AsRef<str>,
-{
-    fn into_dir_entry(self) -> (String, i64) {
-        (self.0.as_ref().to_owned(), *self.1)
-    }
+#[derive(Serialize, Deserialize)]
+struct DirEntry<'a> {
+    path: Cow<'a, str>,
+    mtime_ns: i64,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -991,8 +938,8 @@ fn read_dirs(state: &StateDir) -> io::Result<HashMap<String, i64>> {
             CappedLine::End => break,
             CappedLine::Oversized(_) => {}
             CappedLine::Line(line) => {
-                if let Ok(entry) = serde_json::from_slice::<DirEntry>(&line) {
-                    result.insert(entry.path, entry.mtime_ns);
+                if let Ok(entry) = serde_json::from_slice::<DirEntry<'_>>(&line) {
+                    result.insert(entry.path.into_owned(), entry.mtime_ns);
                 }
             }
         }
