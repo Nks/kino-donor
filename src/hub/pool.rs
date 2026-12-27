@@ -1,13 +1,15 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::io;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::config::Config;
 use crate::heartbeat::random_fraction;
 use crate::hub::tunnel::{ConnectError, RefusedCommand, TlsSetup, Tunnel, TunnelCloser, connect};
 use crate::shutdown::Stop;
+use crate::sync::{lock, wait_while};
+use crate::time::later;
 use crate::types::Verdict;
 
 const WORKER_STACK_SIZE: usize = 256 * 1024;
@@ -310,10 +312,7 @@ impl PoolState {
         }
         self.failures = self.failures.saturating_add(1);
         let delay = self.delay(self.failures, factor);
-        let until = match now.checked_add(delay) {
-            Some(until) => until,
-            None => now,
-        };
+        let until = later(now, delay);
         self.backoff_set_at = Some(now);
         self.backoff_until = Some(match self.backoff_until {
             Some(previous) if previous > until => previous,
@@ -353,10 +352,7 @@ impl PoolState {
         }
         let pause = auth_pause_duration(self.auth_retry, random);
         self.auth_pause = pause;
-        let until = match now.checked_add(pause) {
-            Some(until) => until,
-            None => now,
-        };
+        let until = later(now, pause);
         self.auth_until = Some(match self.auth_until {
             Some(previous) if previous > until => previous,
             _ => until,
@@ -538,10 +534,7 @@ impl PoolState {
 
     fn wait_after_loss(&mut self, now: Instant, bound: Duration, random: f64) {
         let delay = random_duration(Duration::ZERO, bound, random);
-        self.loss_wait_until = Some(match now.checked_add(delay) {
-            Some(until) => until,
-            None => now,
-        });
+        self.loss_wait_until = Some(later(now, delay));
     }
 
     fn account_command(&mut self) {
@@ -847,14 +840,16 @@ impl PoolHandle {
 
     pub fn wait_stopped(&self, timeout: Duration) -> bool {
         self.notify();
-        let (_inner, waited) = self
-            .shared
-            .changed
-            .wait_timeout_while(lock(&self.shared.inner), timeout, |inner| {
-                !(self.stop.is_set() && inner.supervisor_done && inner.busy_workers() == 0)
-            })
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        !waited.timed_out()
+        let running = |inner: &mut SharedInner| {
+            !(self.stop.is_set() && inner.supervisor_done && inner.busy_workers() == 0)
+        };
+        let inner = lock(&self.shared.inner);
+        !running(&mut wait_while(
+            &self.shared.changed,
+            inner,
+            timeout,
+            running,
+        ))
     }
 }
 
@@ -1154,16 +1149,9 @@ fn wait_connect_gap(runtime: &Runtime, shared: &Shared, first: bool) -> bool {
         }
         return true;
     }
-    while inner.pool.is_paced() && !inner.stopping && !runtime.stop.is_set() {
-        let left = gap.saturating_sub(started.elapsed());
-        if left.is_zero() {
-            break;
-        }
-        inner = match shared.changed.wait_timeout(inner, left) {
-            Ok((next, _)) => next,
-            Err(poisoned) => poisoned.into_inner().0,
-        };
-    }
+    drop(wait_while(&shared.changed, inner, gap, |inner| {
+        inner.pool.is_paced() && !inner.stopping && !runtime.stop.is_set()
+    }));
     true
 }
 
@@ -1490,59 +1478,20 @@ fn begin_shutdown(shared: &Shared) {
 }
 
 fn wait_changed(shared: &Shared, generation: u64, next: Option<Instant>) {
-    let mut inner = lock(&shared.inner);
-    if inner.generation != generation {
-        return;
-    }
-    let now = Instant::now();
-    let timeout = match next {
-        Some(deadline) => deadline.saturating_duration_since(now).min(CONTROL_WAIT),
-        None => CONTROL_WAIT,
-    };
-    if timeout.is_zero() {
-        return;
-    }
-    let started = Instant::now();
-    loop {
-        if inner.generation != generation {
-            return;
-        }
-        let elapsed = started.elapsed();
-        if elapsed >= timeout {
-            return;
-        }
-        let remaining = timeout.saturating_sub(elapsed);
-        match shared.changed.wait_timeout(inner, remaining) {
-            Ok((next_inner, result)) => {
-                inner = next_inner;
-                if result.timed_out() {
-                    return;
-                }
-            }
-            Err(poisoned) => {
-                let (next_inner, result) = poisoned.into_inner();
-                inner = next_inner;
-                if result.timed_out() {
-                    return;
-                }
-            }
-        }
-    }
+    let timeout = next.map_or(CONTROL_WAIT, |deadline| {
+        deadline
+            .saturating_duration_since(Instant::now())
+            .min(CONTROL_WAIT)
+    });
+    let inner = lock(&shared.inner);
+    drop(wait_while(&shared.changed, inner, timeout, |inner| {
+        inner.generation == generation
+    }));
 }
 
 fn wait_for_workers(shared: &Shared, timeout: Duration) {
-    drop(
-        shared
-            .changed
-            .wait_timeout_while(lock(&shared.inner), timeout, |inner| {
-                inner.busy_workers() > 0
-            }),
-    );
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    match mutex.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    }
+    let inner = lock(&shared.inner);
+    drop(wait_while(&shared.changed, inner, timeout, |inner| {
+        inner.busy_workers() > 0
+    }));
 }

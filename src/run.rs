@@ -6,9 +6,9 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use crate::app::App;
 use crate::catalog::ids::{self, merge};
@@ -31,6 +31,8 @@ use crate::logging;
 use crate::media::{probe, sandbox, subs};
 use crate::serve;
 use crate::shutdown::install_signal_handlers;
+use crate::sync::{lock, wait_while};
+use crate::time::unix_now;
 use crate::types::{Kind, ProbeOutcome};
 use crate::webhook;
 
@@ -796,49 +798,14 @@ impl WakeSignal {
         self.changed.notify_all();
     }
 
-    fn wait(&self, duration: Duration) -> bool {
-        let started = Instant::now();
-        let mut signaled = lock(&self.signaled);
-        loop {
-            if *signaled {
-                *signaled = false;
-                return true;
-            }
-            let elapsed = started.elapsed();
-            if elapsed >= duration {
-                return false;
-            }
-            let remaining = duration.saturating_sub(elapsed);
-            match self.changed.wait_timeout(signaled, remaining) {
-                Ok((next, result)) => {
-                    signaled = next;
-                    if result.timed_out() {
-                        return false;
-                    }
-                }
-                Err(poisoned) => {
-                    let (next, result) = poisoned.into_inner();
-                    signaled = next;
-                    if result.timed_out() {
-                        return false;
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0)
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    match mutex.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
+    fn wait(&self, timeout: Duration) -> bool {
+        let signaled = lock(&self.signaled);
+        std::mem::take(&mut *wait_while(
+            &self.changed,
+            signaled,
+            timeout,
+            |signaled| !*signaled,
+        ))
     }
 }
 

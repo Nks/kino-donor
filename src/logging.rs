@@ -1,11 +1,12 @@
 use std::io::{self, Write};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
 
 use jiff::Timestamp;
 use log::{Level, LevelFilter, Log, Metadata, Record};
 
 use crate::config::{Config, LogFormat};
+use crate::sync::lock;
 
 struct LoggerState {
     level: LevelFilter,
@@ -31,7 +32,7 @@ impl Logger {
     }
 
     fn update(&self, config: &Config) {
-        let mut state = lock_state(&self.state);
+        let mut state = lock(&self.state);
         state.level = config.log_level;
         state.format = config.log_format;
         state.access_log = config.access_log;
@@ -40,12 +41,12 @@ impl Logger {
 
 impl Log for Logger {
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-        let state = lock_state(&self.state);
+        let state = lock(&self.state);
         allows(metadata.level(), metadata.target(), &state) || access_allowed(metadata, &state)
     }
 
     fn log(&self, record: &Record<'_>) {
-        let state = lock_state(&self.state);
+        let state = lock(&self.state);
         let listed = allows(record.level(), record.target(), &state);
         if !listed && !access_allowed(record.metadata(), &state) {
             return;
@@ -100,12 +101,6 @@ pub fn init(config: &Config) {
     } else {
         config.log_level
     });
-}
-
-fn lock_state(state: &Mutex<LoggerState>) -> MutexGuard<'_, LoggerState> {
-    state
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn format_record(

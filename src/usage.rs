@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 use crate::config::Config;
 use crate::health::read_small;
 use crate::heartbeat::random_fraction;
+use crate::sync::lock;
+use crate::time::later;
 
 const REASON_OWNER: u8 = 1;
 const REASON_DAILY: u8 = 2;
@@ -575,10 +577,6 @@ fn day_month_bytes(days: &BTreeMap<String, u64>, date: Date) -> (u64, u64) {
     (day_bytes, month_bytes)
 }
 
-fn later(instant: Instant, wait: Duration) -> Instant {
-    instant.checked_add(wait).unwrap_or(instant)
-}
-
 fn quota_reached(bytes: u64, limit: f64) -> bool {
     limit > 0.0 && limit.is_finite() && bytes as f64 >= limit * BYTES_PER_GB
 }
@@ -595,12 +593,6 @@ fn reasons_from_bits(bits: u8) -> impl Iterator<Item = PauseReason> {
     .into_iter()
     .filter(move |(mask, _)| bits & mask != 0)
     .map(|(_, reason)| reason)
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 #[cfg(test)]

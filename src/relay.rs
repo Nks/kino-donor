@@ -18,6 +18,7 @@ use crate::logging;
 use crate::run;
 use crate::serve::permits::Permits;
 use crate::shutdown::{Stop, install_signal_handlers};
+use crate::sync::lock;
 
 const CHUNK: usize = 64 * 1024;
 const BUFFER: u32 = 128 * 1024;
@@ -280,10 +281,7 @@ struct LogGap {
 
 impl LogGap {
     fn is_over(&self) -> bool {
-        let mut last = self
-            .last
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut last = lock(&self.last);
         let over = last.is_none_or(|at| at.elapsed() >= LOG_GAP);
         if over {
             *last = Some(Instant::now());

@@ -1,12 +1,13 @@
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use crate::catalog::state::Publish;
 use crate::health::Status;
 use crate::hub::http::{Heartbeat, HeartbeatReply, HubError};
 use crate::shutdown::Stop;
+use crate::time::{later, unix_now};
 use crate::usage::PauseReason;
 
 const DEFAULT_RTT_MS: f64 = 20.0;
@@ -607,22 +608,8 @@ pub fn random_fraction() -> f64 {
     (value >> 11) as f64 / 9_007_199_254_740_992.0
 }
 
-fn unix_now() -> u64 {
-    match SystemTime::now().duration_since(UNIX_EPOCH) {
-        Ok(duration) => duration.as_secs(),
-        Err(_) => 0,
-    }
-}
-
 fn count_u64(value: usize) -> u64 {
     u64::try_from(value).unwrap_or(u64::MAX)
-}
-
-fn later(now: Instant, duration: Duration) -> Instant {
-    match now.checked_add(duration) {
-        Some(value) => value,
-        None => now,
-    }
 }
 
 fn spread(wait: Duration, random: f64) -> Duration {

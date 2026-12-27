@@ -1,5 +1,7 @@
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+
+use crate::sync::{lock, wait_while};
 
 #[derive(Debug)]
 struct Count {
@@ -37,30 +39,15 @@ impl Permits {
     }
 
     pub fn acquire(&self, timeout: Duration) -> Option<Permit> {
-        let started = Instant::now();
-        let mut count = lock(&self.semaphore.count);
-        loop {
-            if count.available > 0 {
-                count.available -= 1;
-                count.in_use += 1;
-                return Some(Permit {
-                    semaphore: Arc::clone(&self.semaphore),
-                });
-            }
-            let elapsed = started.elapsed();
-            if elapsed >= timeout {
-                return None;
-            }
-            let (next, result) = self
-                .semaphore
-                .changed
-                .wait_timeout(count, timeout - elapsed)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            count = next;
-            if result.timed_out() && count.available == 0 {
-                return None;
-            }
-        }
+        let count = lock(&self.semaphore.count);
+        let mut count = wait_while(&self.semaphore.changed, count, timeout, |count| {
+            count.available == 0
+        });
+        count.available = count.available.checked_sub(1)?;
+        count.in_use += 1;
+        Some(Permit {
+            semaphore: Arc::clone(&self.semaphore),
+        })
     }
 
     pub fn in_use(&self) -> usize {
@@ -77,10 +64,4 @@ impl Drop for Permit {
         }
         self.semaphore.changed.notify_one();
     }
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }

@@ -1,9 +1,11 @@
 use std::io;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
+
+use crate::sync::{lock, wait_while};
 
 #[derive(Debug)]
 struct StopInner {
@@ -47,29 +49,8 @@ impl Stop {
     }
 
     pub fn wait_or(&self, timeout: Duration, woken: impl Fn() -> bool) -> bool {
-        let started = Instant::now();
-        let mut set = lock(&self.inner.set);
-        loop {
-            if *set {
-                return true;
-            }
-            let elapsed = started.elapsed();
-            if elapsed >= timeout || woken() {
-                return false;
-            }
-            let (next, result) = self
-                .inner
-                .changed
-                .wait_timeout(set, timeout - elapsed)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            set = next;
-            if *set {
-                return true;
-            }
-            if result.timed_out() {
-                return false;
-            }
-        }
+        let set = lock(&self.inner.set);
+        *wait_while(&self.inner.changed, set, timeout, |set| !*set && !woken())
     }
 }
 
@@ -90,10 +71,4 @@ pub fn install_signal_handlers(stop: &Stop) -> io::Result<()> {
             }
         })
         .map(|_| ())
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }

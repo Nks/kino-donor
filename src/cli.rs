@@ -5,7 +5,7 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::process::ExitCode;
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
@@ -19,6 +19,7 @@ use crate::isolation::{Container, Isolation, Level, Line, failed};
 use crate::landlock::{self, Policy};
 use crate::logging::escape_text;
 use crate::run;
+use crate::time::unix_now;
 use crate::types::Kind;
 use crate::usage::{BYTES_PER_GB, PAUSE_FILE, PauseReason, Usage};
 
@@ -532,10 +533,4 @@ fn print(lines: &[String]) -> bool {
         output.line(line);
     }
     output.finish()
-}
-
-fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_secs())
 }

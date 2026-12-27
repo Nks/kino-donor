@@ -16,6 +16,8 @@ pub mod relay;
 pub mod run;
 pub mod serve;
 pub mod shutdown;
+pub mod sync;
+pub mod time;
 pub mod types;
 pub mod usage;
 pub mod webhook;
