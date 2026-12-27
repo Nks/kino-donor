@@ -133,9 +133,8 @@ pub fn run(
     landlock: LandlockMode,
     is_stopped: &dyn Fn() -> bool,
 ) -> Result<ChildOutput, ChildError> {
-    let deadline = Instant::now()
-        .checked_add(spec.timeout)
-        .unwrap_or_else(Instant::now);
+    let started = Instant::now();
+    let deadline = started.checked_add(spec.timeout).unwrap_or(started);
     let mut mark = [0u8; 16];
     let filled =
         rustix::rand::getrandom(&mut mark, GetRandomFlags::empty()).map_err(ChildError::Spawn)?;
@@ -203,7 +202,8 @@ pub fn run(
     let mut timed_out = false;
     let mut stopped = false;
     while !overflow.load(Ordering::Relaxed) && matches!(child.try_wait(), Ok(None)) {
-        if Instant::now() >= deadline {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
             timed_out = true;
             break;
         }
@@ -211,7 +211,12 @@ pub fn run(
             stopped = true;
             break;
         }
-        thread::sleep(Duration::from_millis(10));
+        let pause = if started.elapsed() < Duration::from_secs(1) {
+            Duration::from_millis(10)
+        } else {
+            Duration::from_millis(100)
+        };
+        thread::sleep(pause.min(left));
     }
     let status = reap(child);
     if stopped {

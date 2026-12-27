@@ -577,6 +577,53 @@ fn a_running_child_ends_when_the_agent_is_stopped_or_blocked() {
 }
 
 #[test]
+fn a_long_run_is_watched_less_often_but_ends_in_time() {
+    let looks = AtomicU64::new(0);
+    let run_sleep = |limit: Duration, is_stopped: &dyn Fn(Instant) -> bool| {
+        let (_dir, input) = write_input(b"");
+        ensure_sandbox_exe();
+        let slot = media_slot(&|| false, None).unwrap();
+        let started = Instant::now();
+        let spec = ChildSpec {
+            program: Path::new("/bin/sleep"),
+            args: vec![OsString::from("20")],
+            input,
+            out_dir: None,
+            timeout: limit,
+            max_stdout: 1024,
+            limits: Limits::default(),
+        };
+        looks.store(0, Ordering::Relaxed);
+        let result = run(&slot, spec, LandlockMode::Off, &|| {
+            looks.fetch_add(1, Ordering::Relaxed);
+            is_stopped(started)
+        });
+        (result.unwrap_err(), started.elapsed())
+    };
+    let limit = Duration::from_millis(3_050);
+    let least_delay = |error: ChildError, is_stopped: &dyn Fn(Instant) -> bool, limit: Duration| {
+        (0..3)
+            .map(|_| {
+                let (ended, took) = run_sleep(limit, is_stopped);
+                assert_eq!(ended, error);
+                assert!(looks.load(Ordering::Relaxed) < 140, "{looks:?} looks");
+                took.saturating_sub(Duration::from_millis(3_050))
+            })
+            .min()
+            .unwrap()
+    };
+    let most = Duration::from_millis(150);
+    let late = least_delay(ChildError::Timeout, &|_| false, limit);
+    assert!(late < most, "the time limit was {late:?} late");
+    let late = least_delay(
+        ChildError::Stopped,
+        &|started| started.elapsed() >= limit,
+        Duration::from_secs(10),
+    );
+    assert!(late < most, "the stop was {late:?} late");
+}
+
+#[test]
 fn the_readers_of_a_silent_child_sleep_until_it_writes() {
     let (_dir, input) = write_input(b"");
     let slot = media_slot(&|| false, None).unwrap();
