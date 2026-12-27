@@ -1,5 +1,10 @@
 # kino-donor
 
+> [!WARNING]
+> **Made by AI.** AI agents wrote all of this project: the code, the tests and the documents. AI agents also checked it, against these practices: [Idiomatic Rust](https://github.com/mre/idiomatic-rust), [Rust API Guidelines](https://rust-lang.github.io/api-guidelines/), [Rust Design Patterns](https://rust-unofficial.github.io/patterns/), [Canonical's Rust Best Practices](https://canonical.github.io/rust-best-practices/), [Pitfalls of Safe Rust](https://corrode.dev/blog/pitfalls-of-safe-rust/) and [Defensive Programming in Rust](https://corrode.dev/blog/defensive-programming/). The project's own rules are in [AGENTS.md](AGENTS.md).
+>
+> **No warranty.** The tool is provided "as is", and you use it at your own risk. The author is not responsible for any harm or damage that it causes. The [licence](LICENSE) has the full text.
+
 `kino-donor` shares the bandwidth of your film library with the hub at kino.vas3k.cloud. It sends the hub a list of your films and series. When the hub asks for a part of a film, it sends that part. This is an unofficial client, written in Rust. It replaces the Python donor agent.
 
 - **Small.** The agent needs about 7 MB of memory when idle and 13 MB with 8 streams. Reading film details and subtitles needs more for a short time.
