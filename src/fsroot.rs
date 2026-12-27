@@ -3,7 +3,7 @@ use std::fs::File;
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::MetadataExt as StdMetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use cap_std::fs::{Dir, Metadata, MetadataExt, OpenOptions, OpenOptionsExt};
@@ -33,6 +33,32 @@ pub fn normalize_rel(rel: &str) -> Option<String> {
     } else {
         Some(parts.join("/"))
     }
+}
+
+pub(crate) fn path_or_root(rel: &str) -> &Path {
+    Path::new(if rel.is_empty() { "." } else { rel })
+}
+
+pub(crate) fn canonical_relative(root: &MediaRoot, rel: &str) -> Result<String, FsError> {
+    let resolved = root
+        .dir
+        .canonicalize(path_or_root(rel))
+        .map_err(resolve_error)?;
+    let mut parts = Vec::new();
+    for component in resolved.components() {
+        match component {
+            Component::Normal(part) => {
+                let part = part.to_str().ok_or(FsError::NotAllowed)?;
+                if part.contains('\\') {
+                    return Err(FsError::NotAllowed);
+                }
+                parts.push(part);
+            }
+            Component::CurDir => {}
+            _ => return Err(FsError::NotAllowed),
+        }
+    }
+    Ok(parts.join("/"))
 }
 
 pub struct MediaRoot {
@@ -108,14 +134,12 @@ impl MediaRoot {
 
 fn open_no_link(parent: BorrowedFd<'_>, name: &str, flags: OFlags) -> Result<OwnedFd, FsError> {
     let flags = flags | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    rustix::fs::openat(parent, name, flags, Mode::empty()).map_err(|error| match error {
-        Errno::LOOP | Errno::NOTDIR => FsError::NotAllowed,
-        _ => map_open_error(error.into()),
-    })
+    rustix::fs::openat(parent, name, flags, Mode::empty())
+        .map_err(|error| resolve_error(error.into()))
 }
 
 fn opened_file(file: cap_std::fs::File) -> Result<OpenFile, FsError> {
-    let metadata = file.metadata().map_err(|_| FsError::Io)?;
+    let metadata = file.metadata().map_err(map_open_error)?;
     if !metadata.file_type().is_file() {
         return Err(FsError::NotAllowed);
     }
@@ -162,25 +186,32 @@ pub enum FsError {
 
 impl fmt::Display for FsError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let name = match self {
-            FsError::NotFound => "not found",
-            FsError::NotAllowed => "not allowed",
-            FsError::Io => "I/O error",
-        };
-        formatter.write_str(name)
+        match self {
+            FsError::NotFound => formatter.write_str("not found"),
+            FsError::NotAllowed => formatter.write_str("not allowed"),
+            FsError::Io => formatter.write_str("I/O error"),
+        }
     }
 }
 
 impl std::error::Error for FsError {}
 
-fn map_open_error(error: io::Error) -> FsError {
-    if error.raw_os_error().is_some_and(|raw| {
-        let errno = rustix::io::Errno::from_raw_os_error(raw);
-        errno == rustix::io::Errno::NOTDIR || errno == rustix::io::Errno::LOOP
-    }) {
-        return FsError::NotFound;
+pub(crate) fn resolve_error(error: io::Error) -> FsError {
+    match Errno::from_io_error(&error) {
+        Some(Errno::LOOP | Errno::NOTDIR) => FsError::NotAllowed,
+        _ => map_open_error(error),
     }
+}
+
+fn map_open_error(error: io::Error) -> FsError {
     match error.kind() {
+        _ if matches!(
+            Errno::from_io_error(&error),
+            Some(Errno::LOOP | Errno::NOTDIR)
+        ) =>
+        {
+            FsError::NotFound
+        }
         io::ErrorKind::NotFound => FsError::NotFound,
         io::ErrorKind::PermissionDenied => FsError::NotAllowed,
         _ => FsError::Io,

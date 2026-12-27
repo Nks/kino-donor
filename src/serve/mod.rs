@@ -1,6 +1,6 @@
 use std::cell::Cell;
 use std::io::{self, Write};
-use std::path::{Component, Path};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -9,7 +9,10 @@ use cap_std::fs::Metadata;
 use crate::app::App;
 use crate::catalog::ignore::PathCheck;
 use crate::catalog::scan::read_ignore;
-use crate::fsroot::{FileId, FsError, MediaRoot, OpenFile, normalize_rel};
+use crate::fsroot::{
+    FileId, FsError, MediaRoot, OpenFile, canonical_relative, normalize_rel, path_or_root,
+    resolve_error,
+};
 use crate::media::subs::{self, SubsCtx, SubsError, SubsReply};
 use crate::serve::command::{Command, WireError};
 use crate::serve::range::{RangeCtx, RangeOutcome, serve_file};
@@ -613,10 +616,7 @@ fn authorize_path(
     if require_index && index.get(kind, &normalized).is_none() {
         return Err(WireError::NotAllowed);
     }
-    let resolved = canonical_relative(root, &normalized)?;
-    if resolved.contains('\\') {
-        return Err(WireError::NotAllowed);
-    }
+    let resolved = canonical_relative(root, &normalized).map_err(fs_error)?;
     if require_index && index.get(kind, &resolved).is_none() {
         return Err(WireError::NotAllowed);
     }
@@ -626,7 +626,7 @@ fn authorize_path(
     let requested_metadata = root
         .dir()
         .metadata(path_or_root(&normalized))
-        .map_err(resolve_error)?;
+        .map_err(|error| fs_error(resolve_error(error)))?;
     require_type(&requested_metadata, is_dir)?;
     let checked = check_resolved(root, resolved, is_dir)?;
     if path_excluded(app, root, &checked.path, is_dir, checked.size)
@@ -642,7 +642,7 @@ fn check_resolved(root: &MediaRoot, path: String, is_dir: bool) -> Result<Checke
     let metadata = root
         .dir()
         .symlink_metadata(path_or_root(&path))
-        .map_err(resolve_error)?;
+        .map_err(|error| fs_error(resolve_error(error)))?;
     require_type(&metadata, is_dir)?;
     Ok(Checked {
         path,
@@ -657,47 +657,6 @@ fn require_type(metadata: &Metadata, is_dir: bool) -> Result<(), WireError> {
         Ok(())
     } else {
         Err(WireError::NotFound)
-    }
-}
-
-fn canonical_relative(root: &MediaRoot, rel: &str) -> Result<String, WireError> {
-    let resolved = root
-        .dir()
-        .canonicalize(path_or_root(rel))
-        .map_err(resolve_error)?;
-    let root_path = root
-        .dir()
-        .canonicalize(Path::new("."))
-        .map_err(resolve_error)?;
-    let relative = if resolved.is_absolute() {
-        resolved
-            .strip_prefix(&root_path)
-            .map_err(|_| WireError::NotAllowed)?
-    } else {
-        resolved.as_path()
-    };
-    let mut parts = Vec::new();
-    for component in relative.components() {
-        match component {
-            Component::Normal(part) => {
-                let part = part.to_str().ok_or(WireError::NotAllowed)?;
-                if part.contains('\\') {
-                    return Err(WireError::NotAllowed);
-                }
-                parts.push(part);
-            }
-            Component::CurDir => {}
-            _ => return Err(WireError::NotAllowed),
-        }
-    }
-    Ok(parts.join("/"))
-}
-
-fn path_or_root(path: &str) -> &Path {
-    if path.is_empty() {
-        Path::new(".")
-    } else {
-        Path::new(path)
     }
 }
 
@@ -755,14 +714,6 @@ fn fits_mode(path: &str, mode: PathMode) -> bool {
         PathMode::Video => is_video_name(path),
         PathMode::Subtitle => is_subtitle_name(path),
         PathMode::Any => true,
-    }
-}
-
-fn resolve_error(error: io::Error) -> WireError {
-    if error.kind() == io::ErrorKind::NotFound {
-        WireError::NotFound
-    } else {
-        WireError::NotAllowed
     }
 }
 

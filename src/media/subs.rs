@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read};
@@ -14,7 +14,10 @@ use serde_json::Value;
 use super::is_refusal;
 use super::sandbox::{self, ChildError, ChildSpec, Limits, MediaSlot, SlotError};
 use crate::config::Config;
-use crate::fsroot::{FileId, FsError, MediaRoot, OpenFile, normalize_rel};
+use crate::fsroot::{
+    FileId, FsError, MediaRoot, OpenFile, canonical_relative, normalize_rel, path_or_root,
+    resolve_error,
+};
 use crate::types::{Kind, SubTrack, is_subtitle_name, is_video_name};
 
 pub const MAX_SUB_TRACK_BYTES: usize = 5 * 1024 * 1024;
@@ -233,8 +236,9 @@ fn collect(
     let Some(normalized) = normalize_rel(rel) else {
         return Ok(error_reply("not_allowed", tracks));
     };
-    let Some(target) = resolve_path(root, &normalized) else {
-        return Ok(error_reply("not_found", tracks));
+    let target = match resolve_path(root, &normalized) {
+        Ok(target) => target,
+        Err(error) => return Ok(error_reply(film_error(&normalized, error), tracks)),
     };
     let target_excluded = (ctx.is_excluded)(&normalized, false)
         || (target.rel != normalized && (ctx.is_excluded)(&target.rel, false));
@@ -348,10 +352,13 @@ fn collect(
                 *left_out += 1;
                 continue;
             }
-            let Some(opened) = resolved.open(root).ok() else {
-                warn_refused(&resolved.rel);
-                *left_out += 1;
-                continue;
+            let opened = match resolved.open(root) {
+                Ok(opened) => opened,
+                Err(error) => {
+                    warn_refused(&resolved.rel, error);
+                    *left_out += 1;
+                    continue;
+                }
             };
             if opened.size == 0 {
                 continue;
@@ -379,17 +386,7 @@ fn collect(
     }
     let opened = match target.open(root) {
         Ok(opened) => opened,
-        Err(error) => {
-            let error = match error {
-                FsError::NotFound => "not_found",
-                FsError::NotAllowed => "not_allowed",
-                FsError::Io => {
-                    warn_failure("ffprobe", &target.rel, "ffprobe_failed", "");
-                    "ffprobe_failed"
-                }
-            };
-            return Ok(error_reply(error, tracks));
-        }
+        Err(error) => return Ok(error_reply(film_error(&target.rel, error), tracks)),
     };
     let key = FailureKey {
         kind: root.kind(),
@@ -841,57 +838,12 @@ pub fn subtitle_timeout(config: &Config, file_size: u64) -> Duration {
     Duration::from_nanos(desired_nanos as u64).min(maximum)
 }
 
-fn resolve_path(root: &MediaRoot, rel: &str) -> Option<ResolvedNode> {
-    let normalized = normalize_rel(rel)?;
-    let mut pending = normalized
-        .split('/')
-        .map(str::to_owned)
-        .collect::<VecDeque<_>>();
-    let mut parts = Vec::<String>::new();
-    let mut links = 0usize;
-    while let Some(component) = pending.pop_front() {
-        match component.as_str() {
-            "" | "." => continue,
-            ".." => {
-                parts.pop()?;
-            }
-            _ if component.contains('\\') => return None,
-            _ => {
-                let candidate = if parts.is_empty() {
-                    component.clone()
-                } else {
-                    format!("{}/{}", parts.join("/"), component)
-                };
-                let metadata = root.dir().symlink_metadata(Path::new(&candidate)).ok()?;
-                if metadata.file_type().is_symlink() {
-                    links += 1;
-                    if links > 40 {
-                        return None;
-                    }
-                    let target = root.dir().read_link(Path::new(&candidate)).ok()?;
-                    if target.is_absolute() {
-                        return None;
-                    }
-                    let target = target.into_os_string().into_string().ok()?;
-                    let mut replacement = target
-                        .split('/')
-                        .map(str::to_owned)
-                        .collect::<VecDeque<_>>();
-                    replacement.append(&mut pending);
-                    pending = replacement;
-                    continue;
-                }
-                parts.push(component);
-            }
-        }
-    }
-    let resolved_rel = parts.join("/");
-    let metadata_path = if resolved_rel.is_empty() {
-        "."
-    } else {
-        resolved_rel.as_str()
-    };
-    let metadata = root.dir().symlink_metadata(Path::new(metadata_path)).ok()?;
+fn resolve_path(root: &MediaRoot, rel: &str) -> Result<ResolvedNode, FsError> {
+    let rel = canonical_relative(root, rel)?;
+    let metadata = root
+        .dir()
+        .symlink_metadata(path_or_root(&rel))
+        .map_err(resolve_error)?;
     let file_type = metadata.file_type();
     let kind = if file_type.is_file() {
         NodeKind::File
@@ -900,8 +852,8 @@ fn resolve_path(root: &MediaRoot, rel: &str) -> Option<ResolvedNode> {
     } else {
         NodeKind::Other
     };
-    Some(ResolvedNode {
-        rel: resolved_rel,
+    Ok(ResolvedNode {
+        rel,
         kind,
         id: FileId::of(&metadata),
     })
@@ -948,14 +900,19 @@ fn list_entries_at(
         };
         if name.contains('\\') {
             if !is_video_name(&name) {
-                warn_refused(&rel);
+                warn_refused(&rel, FsError::NotAllowed);
             }
             continue;
         }
-        let resolved = resolve_path(root, &rel);
-        if resolved.is_none() && !is_video_name(&name) {
-            warn_refused(&rel);
-        }
+        let resolved = match resolve_path(root, &rel) {
+            Ok(resolved) => Some(resolved),
+            Err(error) => {
+                if !is_video_name(&name) {
+                    warn_refused(&rel, error);
+                }
+                None
+            }
+        };
         let is_dir = resolved
             .as_ref()
             .is_some_and(|resolved| resolved.kind == NodeKind::Directory);
@@ -1090,8 +1047,19 @@ fn warn_failure(tool: &str, rel: &str, error: &str, stderr: &str) {
     );
 }
 
-fn warn_refused(rel: &str) {
-    log::warn!("refused sidecar {}", escape_log(rel));
+fn film_error(rel: &str, error: FsError) -> &'static str {
+    match error {
+        FsError::NotFound => "not_found",
+        FsError::NotAllowed => "not_allowed",
+        FsError::Io => {
+            warn_failure("ffprobe", rel, "ffprobe_failed", "");
+            "ffprobe_failed"
+        }
+    }
+}
+
+fn warn_refused(rel: &str, error: FsError) {
+    log::warn!("refused sidecar {}: {error}", escape_log(rel));
 }
 
 pub fn cap_stderr(text: &str) -> &str {
