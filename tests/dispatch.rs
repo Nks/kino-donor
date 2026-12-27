@@ -655,6 +655,30 @@ fn dispatch_linked_subtitle_folder_checks_the_linked_path() {
 }
 
 #[test]
+fn dispatch_a_system_error_is_refused_and_its_cause_is_logged() {
+    let _guard = capture_access();
+    let temp = tempfile::tempdir().unwrap();
+    let app = single_file_app(&temp, "broken-disk.mkv", b"abcdef".to_vec(), false, None);
+    let film = temp.path().join("movies/broken-disk.mkv");
+    let warnings = |target: &str| {
+        fs::remove_file(&film).unwrap();
+        std::os::unix::fs::symlink(target, &film).unwrap();
+        let mut output = Vec::new();
+        let command = range_command("broken-disk.mkv", 0, 2);
+        handle_line(&app, &mut output, &command, &|_| {}).unwrap();
+        assert_eq!(output, b"{\"ok\": false, \"error\": \"not_allowed\"}\n");
+        let mut records = CAPTURE_LOGGER.records.lock().unwrap();
+        records.retain(|record| record.contains("broken-disk.mkv"));
+        std::mem::take(&mut *records)
+    };
+    let logged = warnings(&"x".repeat(300));
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    assert!(logged[0].contains("(os error 36)"), "{logged:?}");
+    assert!(warnings("broken-disk.mkv").is_empty());
+    assert!(warnings("../../outside.mkv").is_empty());
+}
+
+#[test]
 fn dispatch_failed_subtitle_send_counts_only_accepted_bytes() {
     let temp = tempfile::tempdir().unwrap();
     let app = single_file_app(&temp, "movie.mkv", b"abcdef".to_vec(), false, None);
@@ -699,7 +723,7 @@ static ACCESS_LOG_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 impl log::Log for CaptureLogger {
     fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-        metadata.level() == log::Level::Info
+        metadata.level() <= log::Level::Info
     }
 
     fn log(&self, record: &log::Record<'_>) {

@@ -95,7 +95,7 @@ fn prepare(app: &App, kind: Kind, path: &str) -> Result<Prepared, WireError> {
     let checked = authorize_path(app, root.as_ref(), kind, path, PathMode::Video, false, true)?;
     let opened = root
         .open_checked(&checked.path, checked.id)
-        .map_err(fs_error)?;
+        .map_err(|error| fs_error(&checked.path, error))?;
     Ok(Prepared {
         root,
         path: checked.path,
@@ -109,10 +109,14 @@ struct Checked {
     size: u64,
 }
 
-fn fs_error(error: FsError) -> WireError {
+fn fs_error(path: &str, error: FsError) -> WireError {
     match error {
         FsError::NotFound => WireError::NotFound,
-        FsError::NotAllowed | FsError::Io => WireError::NotAllowed,
+        FsError::NotAllowed => WireError::NotAllowed,
+        FsError::Io(_) => {
+            log::warn!("cannot open {path}: {error}");
+            WireError::NotAllowed
+        }
     }
 }
 
@@ -616,7 +620,8 @@ fn authorize_path(
     if require_index && index.get(kind, &normalized).is_none() {
         return Err(WireError::NotAllowed);
     }
-    let resolved = canonical_relative(root, &normalized).map_err(fs_error)?;
+    let resolved =
+        canonical_relative(root, &normalized).map_err(|error| fs_error(&normalized, error))?;
     if require_index && index.get(kind, &resolved).is_none() {
         return Err(WireError::NotAllowed);
     }
@@ -626,7 +631,7 @@ fn authorize_path(
     let requested_metadata = root
         .dir()
         .metadata(path_or_root(&normalized))
-        .map_err(|error| fs_error(resolve_error(error)))?;
+        .map_err(|error| fs_error(&normalized, resolve_error(error)))?;
     require_type(&requested_metadata, is_dir)?;
     let checked = check_resolved(root, resolved, is_dir)?;
     if path_excluded(app, root, &checked.path, is_dir, checked.size)
@@ -642,7 +647,7 @@ fn check_resolved(root: &MediaRoot, path: String, is_dir: bool) -> Result<Checke
     let metadata = root
         .dir()
         .symlink_metadata(path_or_root(&path))
-        .map_err(|error| fs_error(resolve_error(error)))?;
+        .map_err(|error| fs_error(&path, resolve_error(error)))?;
     require_type(&metadata, is_dir)?;
     Ok(Checked {
         path,

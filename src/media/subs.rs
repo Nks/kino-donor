@@ -1051,8 +1051,8 @@ fn film_error(rel: &str, error: FsError) -> &'static str {
     match error {
         FsError::NotFound => "not_found",
         FsError::NotAllowed => "not_allowed",
-        FsError::Io => {
-            warn_failure("ffprobe", rel, "ffprobe_failed", "");
+        FsError::Io(_) => {
+            warn_failure("ffprobe", rel, &error.to_string(), "");
             "ffprobe_failed"
         }
     }

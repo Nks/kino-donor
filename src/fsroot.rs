@@ -181,7 +181,7 @@ impl FileId {
 pub enum FsError {
     NotFound,
     NotAllowed,
-    Io,
+    Io(Errno),
 }
 
 impl fmt::Display for FsError {
@@ -189,7 +189,7 @@ impl fmt::Display for FsError {
         match self {
             FsError::NotFound => formatter.write_str("not found"),
             FsError::NotAllowed => formatter.write_str("not allowed"),
-            FsError::Io => formatter.write_str("I/O error"),
+            FsError::Io(errno) => write!(formatter, "{errno}"),
         }
     }
 }
@@ -204,17 +204,12 @@ pub(crate) fn resolve_error(error: io::Error) -> FsError {
 }
 
 fn map_open_error(error: io::Error) -> FsError {
+    let errno = Errno::from_io_error(&error).unwrap_or(Errno::IO);
     match error.kind() {
-        _ if matches!(
-            Errno::from_io_error(&error),
-            Some(Errno::LOOP | Errno::NOTDIR)
-        ) =>
-        {
-            FsError::NotFound
-        }
+        _ if matches!(errno, Errno::LOOP | Errno::NOTDIR) => FsError::NotFound,
         io::ErrorKind::NotFound => FsError::NotFound,
         io::ErrorKind::PermissionDenied => FsError::NotAllowed,
-        _ => FsError::Io,
+        _ => FsError::Io(errno),
     }
 }
 
