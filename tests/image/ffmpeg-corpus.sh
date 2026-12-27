@@ -19,6 +19,7 @@ fail() {
 grep -q -- '--disable-everything' ffmpeg-version.txt || fail "ffmpeg not built with --disable-everything"
 grep -q -- '--disable-network' ffmpeg-version.txt || fail "ffmpeg not built with --disable-network"
 grep -q -- '--disable-autodetect' ffmpeg-version.txt || fail "ffmpeg not built with --disable-autodetect"
+grep -q -- '--disable-iconv' ffmpeg-version.txt || fail "ffmpeg not built with --disable-iconv"
 grep -q -- '--enable-zlib' ffmpeg-version.txt || fail "ffmpeg not built with --enable-zlib"
 if grep -qE -- '--enable-(gpl|nonfree)' ffmpeg-version.txt; then fail "GPL or nonfree enabled"; fi
 if grep -q 'libx26\|libvpx' ffmpeg-version.txt; then fail "external encoder library present"; fi
@@ -29,6 +30,8 @@ for bin in "$KINO_FFMPEG" "$KINO_FFPROBE"; do
   if readelf -l "$bin" | grep -q 'INTERP'; then fail "$bin has an INTERP segment"; fi
   if readelf -d "$bin" | grep -q 'NEEDED'; then fail "$bin has a NEEDED entry"; fi
   readelf -h "$bin" | grep -q 'Type:.*DYN' || fail "$bin is not position independent"
+  # This name is in the table of musl's iconv only.
+  if grep -a -q -F 'ksc5601' "$bin"; then fail "$bin contains iconv"; fi
 done
 
 check_protocols() {
@@ -112,6 +115,9 @@ expect_refused() {
 
 mkdir -p corpus
 
+# A Russian word in CP1251, which is not valid UTF-8
+cp1251="$(printf '\317\360\350\342\345\362')"
+
 cat > subs.srt <<'EOF'
 1
 00:00:00,000 --> 00:00:01,500
@@ -151,6 +157,11 @@ CORPUS-VTT-MARKER
 CORPUS-VTT-SECOND
 
 EOF
+
+LC_ALL=C sed "s/CORPUS-SRT-SECOND/$cp1251/" subs.srt > cp1251.srt
+LC_ALL=C sed "s/CORPUS-ASS-SECOND/$cp1251/" subs.ass > cp1251.ass
+"$GEN_FFMPEG" -hide_banner -loglevel error -y -i cp1251.srt -i cp1251.ass \
+  -map 0 -map 1 -c copy cp1251.mkv
 
 "$GEN_FFMPEG" -hide_banner -loglevel error -y \
   -f lavfi -i testsrc2=size=320x240:rate=10:duration=2 \
@@ -289,6 +300,12 @@ grep -qF 'CORPUS-ASS-MARKER' out-h264-ssa.ssa || fail "extracted out-h264-ssa.ss
 extract_copy corpus/hevc-zlib.mkv 0:s:0 out-hevc.srt CORPUS-SRT-MARKER
 extract_convert corpus/movtext.mp4 0:s:0 out-movtext.srt CORPUS-SRT-MARKER
 extract_copy corpus/vp9.webm 0:s:0 out-vp9.vtt CORPUS-VTT-MARKER
+
+# ffmpeg leaves out a line that it would have to convert, and copies the others as they are
+extract_convert cp1251.mkv 0:s:0 out-cp1251.srt CORPUS-SRT-MARKER 2> /dev/null
+if grep -a -q -F "$cp1251" out-cp1251.srt; then fail "out-cp1251.srt is not UTF-8"; fi
+extract_copy cp1251.mkv 0:s:1 out-cp1251.ass CORPUS-ASS-MARKER
+grep -a -q -F "$cp1251" out-cp1251.ass || fail "out-cp1251.ass lost its CP1251 line"
 
 film="file:$WORK/corpus/h264.mkv"
 timeout 30 "$KINO_FFPROBE" -v error -protocol_whitelist file \

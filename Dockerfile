@@ -24,6 +24,7 @@ RUN ./configure \
       --disable-everything \
       --disable-network \
       --disable-autodetect \
+      --disable-iconv \
       --disable-gpl \
       --disable-nonfree \
       --disable-doc \
