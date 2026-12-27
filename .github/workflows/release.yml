@@ -19,6 +19,7 @@ jobs:
       contents: read
 
   prepare:
+    name: Version and image name
     needs: checks
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -61,12 +62,13 @@ jobs:
 
   # Native runners build each architecture without QEMU.
   build_amd64:
+    name: Image for amd64
     needs: prepare
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
       contents: read
-      packages: write
+      packages: write # Push the image.
     outputs:
       digest: ${{ steps.build.outputs.digest }}
     steps:
@@ -107,12 +109,13 @@ jobs:
             jq -e 'any(.. | objects; .name == "rustls")' > /dev/null
 
   build_arm64:
+    name: Image for arm64
     needs: prepare
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
     permissions:
       contents: read
-      packages: write
+      packages: write # Push the image.
     outputs:
       digest: ${{ steps.build.outputs.digest }}
     steps:
@@ -153,6 +156,7 @@ jobs:
             jq -e 'any(.. | objects; .name == "rustls")' > /dev/null
 
   merge_release:
+    name: Signed release
     needs:
       - prepare
       - build_amd64
@@ -160,9 +164,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
-      contents: write
-      packages: write
-      id-token: write
+      contents: write # Create the GitHub release.
+      packages: write # Push the tags and the signature.
+      id-token: write # Sign without a key.
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

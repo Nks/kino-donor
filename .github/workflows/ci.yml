@@ -80,10 +80,14 @@ jobs:
         with:
           persist-credentials: false
       - name: Build ffmpeg self-test stage
-        run: docker build --platform ${{ matrix.platform }} --target ffmpeg-test --tag kino-donor-ci:ffmpeg-test .
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: docker build --platform "$PLATFORM" --target ffmpeg-test --tag kino-donor-ci:ffmpeg-test .
       - name: Build final image
         # The Dockerfile's last stage is the public image.
-        run: docker build --platform ${{ matrix.platform }} --tag kino-donor-ci:final .
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: docker build --platform "$PLATFORM" --tag kino-donor-ci:final .
       - name: Smoke-test image
         run: bash tests/image/smoke.sh kino-donor-ci:final
       - name: Test paranoid mode

@@ -1,3 +1,4 @@
+# hadolint global ignore=DL3018 # Alpine deletes old package versions, so a pinned one would soon break the build.
 FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS ffmpeg
 
 SHELL ["/bin/ash", "-o", "pipefail", "-c"]
@@ -77,10 +78,12 @@ COPY . /src
 
 # The pinned image is the toolchain. With the file in place rustup would
 # download the toolchain that it names.
+# hadolint ignore=DL3003 # rustc has to run outside the folder of that file.
 RUN grep -qxF "channel = \"$(cd / && rustc -V | cut -d ' ' -f 2)\"" rust-toolchain.toml \
       || { echo "rust-toolchain.toml does not name the toolchain of the base image" >&2; exit 1; }; \
     rm rust-toolchain.toml
 
+# hadolint ignore=DL3003,SC2046 # The loop visits every crate, and cp gets the list of its licence files and fails without one.
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     cargo build --release --locked \

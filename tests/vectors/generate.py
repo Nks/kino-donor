@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Generate differential vectors by calling the donor Python implementation."""
 from __future__ import annotations
 
@@ -7,13 +6,12 @@ import fnmatch as py_fnmatch
 import importlib.util
 import json
 import os
-from pathlib import Path
 import sys
 import tempfile
 import threading
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
-
 
 HERE = Path(__file__).resolve().parent
 OUT_DIR = Path(os.environ.get("KINO_VECTOR_OUT", str(HERE)))

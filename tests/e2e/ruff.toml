@@ -1,0 +1,3 @@
+# A check reports every error as a failed check, whatever it is. A wrong answer of the agent is not a TypeError.
+[lint]
+ignore = ["BLE001", "TRY004"]

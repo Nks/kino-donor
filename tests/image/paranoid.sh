@@ -10,7 +10,7 @@ fi
 image=$1
 context=${DOCKER_CONTEXT:-$(docker context show)}
 project="${PARANOID_NAME:-kino-donor-paranoid-check}-$$"
-root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
 tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/kino-donor-paranoid.XXXXXX")
 failed=0
 
@@ -60,6 +60,7 @@ compose() {
     --progress quiet "$@"
 }
 
+# shellcheck disable=SC2329 # The trap calls it.
 cleanup() {
   compose "$tmp_dir/nothing.yaml" down --volumes --remove-orphans --timeout 5 >/dev/null 2>&1 || true
   # compose leaves the networks that no service of its files uses.

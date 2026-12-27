@@ -1,11 +1,10 @@
-#!/usr/bin/env python3
 """Namespace-aware metric readers for the E2E helper containers."""
 
 from __future__ import annotations
 
 import os
-from pathlib import Path
 import sys
+from pathlib import Path
 
 
 def read_uint(path: Path) -> int:

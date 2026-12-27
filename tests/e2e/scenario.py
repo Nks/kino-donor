@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Client-side checks for the mock-hub donor scenario."""
 
 from __future__ import annotations
@@ -10,15 +9,13 @@ import hashlib
 import http.client
 import json
 import os
-from pathlib import Path
 import re
-import socket
 import ssl
 import sys
 import threading
 import time
 import urllib.parse
-
+from pathlib import Path
 
 MAX_JSON_BYTES = 8 * 1024 * 1024
 MAX_REPLY_BYTES = 32 * 1024 * 1024
@@ -141,7 +138,7 @@ class HubClient:
                     digest.update(chunk)
                     if chunks is not None:
                         chunks.append(chunk)
-            except (socket.timeout, TimeoutError, ConnectionError, http.client.IncompleteRead):
+            except (TimeoutError, ConnectionError, http.client.IncompleteRead):
                 if not allow_partial or count >= length:
                     raise
             result.update({
@@ -744,7 +741,7 @@ def transfer(args) -> int:
         client.command(
             range_for(large, 0, int(large["size"]) - 1), timeout=180
         )
-    except Exception:
+    except Exception:  # noqa: S110 the agent is stopped in the middle of this transfer
         pass
     return 0
 

@@ -1,3 +1,4 @@
+# hadolint global ignore=DL3018 # Alpine deletes old package versions, so a pinned one would soon break the build.
 FROM rust:1.100.1-alpine@sha256:1906bb6dd3d6de828a5b0707f06fb35c1f1de4e79c3bceb0193df54e7caa6d32
 RUN apk add --no-cache musl-dev gcc ffmpeg python3 \
     && rustup component add rustfmt clippy \

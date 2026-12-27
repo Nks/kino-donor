@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Small TLS hub used by the donor end-to-end scenario."""
 
 from __future__ import annotations
@@ -8,7 +7,6 @@ import hmac
 import http.server
 import json
 import os
-from pathlib import Path
 import select
 import signal
 import socket
@@ -20,7 +18,7 @@ import time
 import urllib.parse
 import urllib.request
 from collections import deque
-
+from pathlib import Path
 
 MAX_HEARTBEAT_BYTES = 4 * 1024 * 1024
 MAX_COMMAND_BYTES = 64 * 1024

@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 SCRATCH=${E2E_SCRATCH:-$(mktemp -d)}
 mkdir -p "$SCRATCH"
 
@@ -556,6 +556,7 @@ read_compose() {
     [ -n "$COMPOSE_ARGS" ]
 }
 
+# shellcheck disable=SC2016 # The shell in the container expands it.
 make_secret() {
     docker_cmd volume create "$SECRET_VOL" >/dev/null || return 1
     docker_cmd run --rm --name "$SECRET_HELPER" --network none \
@@ -824,6 +825,7 @@ run_delay_helper() {
     [ "$rc" = 0 ]
 }
 
+# shellcheck disable=SC2016 # The shell in the container expands it.
 make_delay_files() {
     run_delay_helper 'mkdir -p /media/movies/scan-delay
 i=0
@@ -833,6 +835,7 @@ while [ "$i" -lt 3000 ]; do
 done'
 }
 
+# shellcheck disable=SC2016 # The shell in the container expands it.
 clear_delay_files() {
     run_delay_helper 'if [ -d /media/movies/scan-delay ]; then
 i=0
@@ -1003,6 +1006,7 @@ else
     TOOLS_BASE=${E2E_TOOLS_BASE:-python:3.12-alpine}
 fi
 
+# shellcheck disable=SC2016 # Docker expands it.
 printf '%s\n' \
     'ARG BASE_IMAGE=python:3.12-alpine' \
     'FROM ${BASE_IMAGE}' \

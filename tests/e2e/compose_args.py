@@ -1,11 +1,9 @@
-#!/usr/bin/env python3
 """Turn the resolved compose service into arguments for docker create."""
 
 from __future__ import annotations
 
 import json
 import sys
-
 
 TARGETS = {"/media/movies", "/media/tv", "/state"}
 SECRET = "/run/secrets/donor_token"
