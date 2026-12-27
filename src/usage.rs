@@ -597,7 +597,7 @@ fn reasons_from_bits(bits: u8) -> impl Iterator<Item = PauseReason> {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
+    #![allow(clippy::unwrap_used, clippy::disallowed_methods)]
 
     use std::sync::mpsc;
     use std::thread;

@@ -1,4 +1,9 @@
-#![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
+#![allow(
+    clippy::disallowed_methods,
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    clippy::panic
+)]
 
 #[path = "common/no_answer.rs"]
 mod no_answer;
@@ -208,7 +213,7 @@ fn a_peer_that_takes_nothing_is_ended() {
             .unwrap();
         let started = Instant::now();
         let error = loop {
-            if let Err(error) = writer.write_all(&[7; 65536]) {
+            if let Err(error) = writer.write_all(&[7; 16 * 1024]) {
                 break error;
             }
         };

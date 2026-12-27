@@ -1,0 +1,5 @@
+disallowed-methods = [
+    { path = "std::process::Command::new", reason = "a child starts only through media::sandbox::run" },
+    { path = "std::thread::spawn", reason = "it panics when no thread can start; use thread::Builder" },
+    { path = "std::thread::Scope::spawn", reason = "it panics when no thread can start; use Builder::spawn_scoped" },
+]

@@ -1,4 +1,5 @@
 #![allow(
+    clippy::disallowed_methods,
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::indexing_slicing,
@@ -163,7 +164,7 @@ fn oversized_content_is_cut_off_and_the_next_call_works() {
     stream
         .write_all(call("Content-Length: 999999999999\r\n").as_bytes())
         .unwrap();
-    let block = [b'x'; 65_536];
+    let block = vec![b'x'; 65_536];
     let started = Instant::now();
     let mut sent = 0;
     while stream.write_all(&block).is_ok() {

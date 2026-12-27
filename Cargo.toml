@@ -47,6 +47,9 @@ tempfile = "3.27.0"
 rcgen = "0.14.12"
 proptest = "1.12.0"
 
+[lints.rust]
+unsafe_code = "forbid"
+
 [lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"
@@ -54,6 +57,9 @@ indexing_slicing = "deny"
 panic = "deny"
 todo = "deny"
 unimplemented = "deny"
+unreachable = "deny"
+exit = "deny"
+large_stack_arrays = "deny"
 
 [profile.release]
 opt-level = 3

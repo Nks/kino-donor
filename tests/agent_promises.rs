@@ -1,5 +1,6 @@
 //! What the owner is promised, asked of the running program over the wire.
 #![allow(
+    clippy::disallowed_methods,
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::indexing_slicing,
