@@ -28,7 +28,7 @@ ureq = { version = "3.6.0", default-features = false, features = ["rustls-no-pro
 cap-std = "4.0.3"
 rustix = { version = "1.1.7", features = ["fs", "process", "param", "thread", "event", "net", "rand"] }
 socket2 = { version = "0.6.7", features = ["all"] }
-jiff = { version = "0.2", default-features = false, features = ["std", "tzdb-bundle-always"] }
+jiff = { version = "1.1", default-features = false, features = ["std", "tzdb-bundle-always"] }
 landlock = "0.4.8"
 seccompiler = "0.5"
 libc = "0.2"

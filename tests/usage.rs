@@ -123,6 +123,71 @@ fn day_rollover_uses_the_zones_dst_calendar() {
 }
 
 #[test]
+fn active_hours_follow_the_local_clock_when_it_changes() {
+    let directory = tempdir().expect("temporary directory");
+    let config = config(
+        directory.path(),
+        &[("TZ", "America/New_York"), ("ACTIVE_HOURS", "01:30-02:30")],
+    );
+    let clock = ManualClock::new(ts("2026-03-08T05:00:00Z"));
+    let usage = open_at(&config, &clock);
+    for (now, blocked) in [
+        // 02:00 becomes 03:00: the window ends early.
+        ("2026-03-08T06:29:59Z", true),
+        ("2026-03-08T06:30:00Z", false),
+        ("2026-03-08T06:59:59Z", false),
+        ("2026-03-08T07:00:00Z", true),
+        // 02:00 becomes 01:00: the window begins twice.
+        ("2026-11-01T05:29:59Z", true),
+        ("2026-11-01T05:30:00Z", false),
+        ("2026-11-01T05:59:59Z", false),
+        ("2026-11-01T06:00:00Z", true),
+        ("2026-11-01T06:30:00Z", false),
+        ("2026-11-01T07:29:59Z", false),
+        ("2026-11-01T07:30:00Z", true),
+    ] {
+        clock.set(ts(now));
+        usage.tick();
+        assert_eq!(usage.is_blocked(), blocked, "{now}");
+    }
+}
+
+#[test]
+fn daily_quota_lifts_at_local_midnight_when_the_clock_changes() {
+    for (midnight, last_second, next_midnight) in [
+        (
+            "2026-03-08T05:00:00Z",
+            "2026-03-09T03:59:59Z",
+            "2026-03-09T04:00:00Z",
+        ),
+        (
+            "2026-11-01T04:00:00Z",
+            "2026-11-02T04:59:59Z",
+            "2026-11-02T05:00:00Z",
+        ),
+    ] {
+        let directory = tempdir().expect("temporary directory");
+        let config = config(
+            directory.path(),
+            &[
+                ("TZ", "America/New_York"),
+                ("DAILY_LIMIT_GB", "0.000000001"),
+            ],
+        );
+        let clock = ManualClock::new(ts(midnight));
+        let usage = open_at(&config, &clock);
+        usage.add(1);
+        assert_eq!(usage.blocked(), Some(PauseReason::DailyQuota));
+        clock.set(ts(last_second));
+        usage.tick();
+        assert_eq!(usage.blocked(), Some(PauseReason::DailyQuota));
+        clock.set(ts(next_midnight));
+        usage.tick();
+        assert_eq!(usage.blocked(), None);
+    }
+}
+
+#[test]
 fn month_rollover_resets_both_counters() {
     let directory = tempdir().expect("temporary directory");
     let config = config(directory.path(), &[("TZ", "America/New_York")]);

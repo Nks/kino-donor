@@ -318,7 +318,7 @@ impl Usage {
     pub fn add(&self, bytes: u64) {
         let mut state = lock(&self.state);
         let now = self.clock.now();
-        let key = date_key(now.to_zoned(self.timezone.clone()).date());
+        let key = date_key(now.to_zoned_datetime(self.timezone.clone()).date());
         {
             let entry = state.days.entry(key.clone()).or_insert(0);
             *entry = entry.saturating_add(bytes);
@@ -355,7 +355,11 @@ impl Usage {
 
     pub fn snapshot(&self) -> UsageSnapshot {
         let state = lock(&self.state);
-        let date = self.clock.now().to_zoned(self.timezone.clone()).date();
+        let date = self
+            .clock
+            .now()
+            .to_zoned_datetime(self.timezone.clone())
+            .date();
         let (day_bytes, month_bytes) = day_month_bytes(&state.days, date);
         UsageSnapshot {
             day: date_key(date),
@@ -402,7 +406,7 @@ impl Usage {
     }
 
     fn refresh(&self, state: &mut State, now: Timestamp) {
-        let zoned = now.to_zoned(self.timezone.clone());
+        let zoned = now.to_zoned_datetime(self.timezone.clone());
         let (day_bytes, month_bytes) = day_month_bytes(&state.days, zoned.date());
         let minute = zoned.hour() as u32 * 60 + zoned.minute() as u32;
         let outside =

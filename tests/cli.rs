@@ -152,7 +152,7 @@ fn unix_now() -> u64 {
 
 fn used_today(bytes: u64) -> String {
     let date = jiff::Timestamp::now()
-        .to_zoned(jiff::tz::TimeZone::UTC)
+        .to_zoned_datetime(jiff::tz::TimeZone::UTC)
         .date();
     format!("{{\"{date}\":{bytes}}}")
 }
