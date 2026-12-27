@@ -53,16 +53,28 @@ pub struct ChildSpec<'a> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChildOutput {
+    pub status: ExitStatus,
     pub status_ok: bool,
     pub set_up_failed: bool,
     pub stdout: Vec<u8>,
     pub stderr_tail: String,
 }
 
+impl ChildOutput {
+    pub fn why_it_failed(&self) -> String {
+        let message = self.stderr_tail.trim();
+        if message.is_empty() {
+            self.status.to_string()
+        } else {
+            message.to_owned()
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChildError {
     Timeout,
-    Spawn,
+    Spawn(Errno),
     OutputTooLarge,
     Stopped,
 }
@@ -125,8 +137,10 @@ pub fn run(
         .checked_add(spec.timeout)
         .unwrap_or_else(Instant::now);
     let mut mark = [0u8; 16];
-    if rustix::rand::getrandom(&mut mark, GetRandomFlags::empty()) != Ok(mark.len()) {
-        return Err(ChildError::Spawn);
+    let filled =
+        rustix::rand::getrandom(&mut mark, GetRandomFlags::empty()).map_err(ChildError::Spawn)?;
+    if filled != mark.len() {
+        return Err(ChildError::Spawn(Errno::IO));
     }
     let mark = format!("{:032x}", u128::from_ne_bytes(mark));
     let mut cmd = Command::new(sandbox_exe());
@@ -157,10 +171,10 @@ pub fn run(
     cmd.stderr(Stdio::piped());
     cmd.env_clear();
     cmd.process_group(0);
-    let mut child = cmd.spawn().map_err(|_| ChildError::Spawn)?;
+    let mut child = cmd.spawn().map_err(|error| not_started(&error))?;
     let (Some(stdout_pipe), Some(stderr_pipe)) = (child.stdout.take(), child.stderr.take()) else {
         reap(child);
-        return Err(ChildError::Spawn);
+        return Err(ChildError::Spawn(Errno::PIPE));
     };
     set_nonblocking(&stdout_pipe);
     set_nonblocking(&stderr_pipe);
@@ -171,9 +185,9 @@ pub fn run(
         .spawn(move || read_stdout(stdout_pipe, spec.max_stdout, &stdout_overflow, deadline));
     let stdout_handle = match stdout_reader {
         Ok(handle) => handle,
-        Err(_) => {
+        Err(error) => {
             reap(child);
-            return Err(ChildError::Spawn);
+            return Err(not_started(&error));
         }
     };
     let stderr_reader = thread::Builder::new()
@@ -181,9 +195,9 @@ pub fn run(
         .spawn(move || read_stderr(stderr_pipe, deadline));
     let stderr_handle = match stderr_reader {
         Ok(handle) => handle,
-        Err(_) => {
+        Err(error) => {
             reap(child);
-            return Err(ChildError::Spawn);
+            return Err(not_started(&error));
         }
     };
     let mut timed_out = false;
@@ -217,11 +231,16 @@ pub fn run(
     let stderr_tail = String::from_utf8_lossy(&stderr_tail);
     let set_up_error = stderr_tail.strip_suffix(&format!("{mark}\n"));
     Ok(ChildOutput {
+        status,
         status_ok: status.success(),
         set_up_failed: set_up_error.is_some(),
         stdout,
         stderr_tail: set_up_error.unwrap_or(&stderr_tail).to_owned(),
     })
+}
+
+fn not_started(error: &std::io::Error) -> ChildError {
+    ChildError::Spawn(Errno::from_io_error(error).unwrap_or(Errno::IO))
 }
 
 fn reap(mut child: Child) -> Option<ExitStatus> {

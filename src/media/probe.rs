@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs::File;
+use std::os::fd::AsRawFd;
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -9,7 +10,8 @@ use serde::Deserializer;
 use serde::de::{MapAccess, Visitor};
 use serde_json::Value;
 
-use super::sandbox::{self, ChildSpec, Limits, SlotError};
+use super::sandbox::{self, ChildError, ChildSpec, Limits, SlotError};
+use super::subs::cap_stderr;
 use crate::config::Config;
 use crate::shutdown::Stop;
 use crate::types::{ProbeMeta, ProbeOutcome};
@@ -21,11 +23,10 @@ static SANDBOX_WARNING: Mutex<Option<Instant>> = Mutex::new(None);
 const SANDBOX_WARNING_INTERVAL: Duration = Duration::from_secs(60);
 
 fn warn_sandbox(stderr: &str) {
-    let message = stderr
-        .lines()
-        .rev()
-        .find(|line| !line.trim().is_empty())
-        .unwrap_or("unknown sandbox error");
+    let message = match last_line(stderr) {
+        "" => "unknown sandbox error",
+        line => line,
+    };
     let mut last = match SANDBOX_WARNING.lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
@@ -41,7 +42,50 @@ fn warn_sandbox(stderr: &str) {
     log::warn!("media sandbox setup failed: {message}");
 }
 
+struct FailureLog {
+    since: Option<Instant>,
+    failures: u32,
+}
+
+static FAILURE_LOG: Mutex<FailureLog> = Mutex::new(FailureLog {
+    since: None,
+    failures: 0,
+});
+const FAILURE_LOG_INTERVAL: Duration = Duration::from_secs(3600);
+const FAILURE_LOG_LINES: u32 = 20;
+
+fn warn_film(film: &str, reason: &str) {
+    let mut log = match FAILURE_LOG.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if log
+        .since
+        .is_none_or(|since| since.elapsed() >= FAILURE_LOG_INTERVAL)
+    {
+        *log = FailureLog {
+            since: Some(Instant::now()),
+            failures: 0,
+        };
+    }
+    log.failures = log.failures.saturating_add(1);
+    if log.failures <= FAILURE_LOG_LINES {
+        log::warn!("ffprobe failed for {film}: {reason}");
+    }
+    if log.failures == FAILURE_LOG_LINES {
+        log::warn!("more films on which ffprobe fails are not logged for an hour");
+    }
+}
+
+fn path_of(file: &File) -> String {
+    std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).map_or_else(
+        |_| "a film".to_owned(),
+        |path| path.to_string_lossy().into_owned(),
+    )
+}
+
 pub fn probe(cfg: &Config, stop: &Stop, input: File) -> ProbeOutcome {
+    let film = path_of(&input);
     let slot = match sandbox::media_slot(&|| stop.is_set(), None) {
         Ok(slot) => slot,
         Err(SlotError::Stopped) => return ProbeOutcome::Failed { at_unix: 0 },
@@ -80,26 +124,38 @@ pub fn probe(cfg: &Config, stop: &Stop, input: File) -> ProbeOutcome {
             ..Default::default()
         },
     };
-    let outcome = match sandbox::run(&slot, spec, cfg.landlock, &|| false) {
-        Ok(output) if output.status_ok => parse(&output.stdout),
-        Ok(output) => {
-            if output.set_up_failed {
-                warn_sandbox(&output.stderr_tail);
-            }
-            Err(ProbeError)
-        }
-        Err(sandbox::ChildError::Spawn) => {
-            warn_sandbox("sandbox-exec: could not start sandbox");
-            Err(ProbeError)
-        }
-        Err(_) => Err(ProbeError),
-    };
-    match outcome {
-        Ok(meta) => ProbeOutcome::Ok(meta),
-        Err(_) => ProbeOutcome::Failed {
-            at_unix: now_unix(),
+    let reason = match sandbox::run(&slot, spec, cfg.landlock, &|| false) {
+        Ok(output) if output.status_ok => match parse(&output.stdout) {
+            Ok(meta) => return ProbeOutcome::Ok(meta),
+            Err(ProbeError) => Some("its answer cannot be read".to_owned()),
         },
+        Ok(output) if output.set_up_failed => {
+            warn_sandbox(&output.stderr_tail);
+            None
+        }
+        Ok(output) => Some(last_line(&output.why_it_failed()).to_owned()),
+        Err(ChildError::Spawn(cause)) => {
+            warn_sandbox(&format!("could not start: {cause}"));
+            None
+        }
+        Err(ChildError::Timeout) => Some(format!(
+            "it did not end within {} s",
+            cfg.probe_timeout.as_secs()
+        )),
+        Err(ChildError::OutputTooLarge) => Some("its answer is too long".to_owned()),
+        Err(ChildError::Stopped) => None,
+    };
+    if let Some(reason) = reason {
+        warn_film(&film, &reason);
     }
+    ProbeOutcome::Failed {
+        at_unix: now_unix(),
+    }
+}
+
+fn last_line(text: &str) -> &str {
+    let line = text.lines().rev().find(|line| !line.trim().is_empty());
+    cap_stderr(line.unwrap_or_default())
 }
 
 pub fn parse(raw: &[u8]) -> Result<ProbeMeta, ProbeError> {

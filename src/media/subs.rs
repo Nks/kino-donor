@@ -700,16 +700,16 @@ fn run_tool(
     let started = Instant::now();
     let result = sandbox::run(slot, spec, ctx.config.landlock, ctx.is_stopped);
     let cost = started.elapsed();
-    let not_started = |stderr: &str| {
-        warn_failure(tool.name, &film.path, tool.not_started, stderr);
+    let not_started = |cause: &str| {
+        warn_failure(tool.name, &film.path, tool.not_started, cause);
         Err(tool.not_started.into())
     };
     let (failure, stderr) = match result {
         Ok(output) if output.status_ok => return Ok((output, cost)),
         Ok(output) if output.set_up_failed => return not_started(&output.stderr_tail),
-        Ok(output) => (tool.failed, output.stderr_tail),
+        Ok(output) => (tool.failed, output.why_it_failed()),
         Err(ChildError::Stopped) => return Err(Ended::Stopped),
-        Err(ChildError::Spawn) => return not_started(""),
+        Err(ChildError::Spawn(cause)) => return not_started(&cause.to_string()),
         Err(ChildError::Timeout) => (tool.timed_out, String::new()),
         Err(ChildError::OutputTooLarge) => (tool.failed, String::new()),
     };
