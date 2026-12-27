@@ -11,9 +11,9 @@ use super::schedule::{
     ScanAction, Schedule, WRITE_RETRY_BASE_SEC, WRITE_RETRY_MAX_SEC, action_wait, longer_wait,
 };
 use super::walk::{
-    UNREADABLE_MTIME, Walk, WalkState, WalkedFile, can_list, canonical_relative, holds_video,
-    kept_path_excluded, list_error, mtime_from, new_walk_state, open_refused, path_changed,
-    path_excluded, read_refused, walk, walk_explained, written_lately,
+    UNREADABLE_MTIME, Walk, WalkState, WalkedFile, can_list, canonical_relative, hidden_by,
+    holds_video, kept_path_excluded, list_error, mtime_from, new_walk_state, open_refused,
+    path_changed, path_excluded, read_refused, walk, walk_explained, written_lately,
 };
 use crate::catalog::ids::merge::merge;
 use crate::catalog::ids::watch::DatabaseWatch;
@@ -567,6 +567,9 @@ impl Scanner {
             let mut files = walked.files;
             files.sort_unstable_by(|left, right| left.rel.cmp(&right.rel));
             let mut missed_here = films_except(&previous_index, kind, &files);
+            missed_here.retain(|(_, rel, entry)| {
+                !walked.hidden_links.contains(rel) && !hidden_by(&walked.rules, rel, entry.size)
+            });
             let Some(root) = root.as_deref().filter(|_| !files.is_empty()) else {
                 if !read_kinds.contains(&kind) {
                     self.set_aside(&mut pass, &previous_index, kind);

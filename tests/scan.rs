@@ -2619,6 +2619,68 @@ fn grace_time_that_begins_in_a_retry_pass_ends() {
     assert_eq!(warnings.load(Ordering::SeqCst), 1);
 }
 
+#[cfg(unix)]
+#[test]
+fn film_hidden_in_the_scan_in_which_its_library_dies_leaves_the_list() {
+    for (rule, text) in [(".kinoignore", "secret\n"), ("secret/.kinoignore", "")] {
+        for folder_stays in [false, true] {
+            let (temp, movies, tv, state_path) = fixture();
+            for film in ["a/a.mkv", "secret/s.mkv", "z/z.mkv"] {
+                write_sparse(&movies.join(film), BIG);
+            }
+            std::os::unix::fs::symlink("../secret/s.mkv", movies.join("a/link.mkv")).unwrap();
+            let (scanner, _counters, _stop) =
+                build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
+            assert_eq!(scanner.scan_once().items, 4);
+            write_text(&movies.join(rule), text);
+            walk_marker(&movies.join("t"));
+            let (from, to) = (movies.clone(), temp.path().join("away"));
+            let hook = at_marker("t", move || {
+                move_all(&from, &to);
+                if !folder_stays {
+                    std::fs::remove_dir(&from).unwrap();
+                }
+            });
+            let summary = with_log(hook, || scanner.scan_once());
+            assert_eq!(summary.roots_failed, vec![Kind::Movies]);
+            assert_eq!(published_paths(&state_path), vec!["a/a.mkv", "z/z.mkv"]);
+            scanner.scan_once();
+            assert_eq!(published_paths(&state_path), vec!["a/a.mkv", "z/z.mkv"]);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn rule_that_the_dying_disk_does_not_return_hides_no_film() {
+    let (temp, movies, tv, state_path) = fixture();
+    let films = four_films(&movies);
+    write_text(&movies.join("y/.kinoignore"), "other\n");
+    let (scanner, _counters, _stop) = build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
+    assert!(scanner.scan_once().published());
+    walk_marker(&movies.join("m"));
+    let (from, to) = (movies.clone(), temp.path().join("away"));
+    let summary = std::thread::spawn(move || {
+        let mut fails = at_marker("m", || {
+            refuse_system_call(libc::SYS_read, libc::EIO);
+        });
+        let mut dies = at_marker("y", move || {
+            move_all(&from, &to);
+            std::fs::remove_dir(&from).unwrap();
+        });
+        let hook = move |line: &str| {
+            fails(line);
+            dies(line);
+        };
+        with_log(hook, || scanner.scan_once())
+    })
+    .join()
+    .unwrap();
+    assert!(temp.path().join("away").exists());
+    assert_eq!(summary.roots_failed, vec![Kind::Movies]);
+    assert_eq!(published_paths(&state_path), films);
+}
+
 #[test]
 fn folder_that_was_away_only_for_the_walk_is_looked_at_again() {
     let (temp, movies, tv, state_path) = fixture();

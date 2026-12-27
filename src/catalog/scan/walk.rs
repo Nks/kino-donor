@@ -48,7 +48,7 @@ pub struct WalkCounts {
     pub scan_errors: usize,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct Walk {
     pub files: Vec<WalkedFile>,
     pub dirs: Vec<ScannedDir>,
@@ -56,9 +56,11 @@ pub struct Walk {
     pub vanished: HashSet<String>,
     pub recent: Vec<(String, i64)>,
     pub counts: WalkCounts,
+    pub(super) rules: HashMap<String, IgnoreLoad>,
+    pub(super) hidden_links: HashSet<String>,
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub(crate) struct IgnoreLoad {
     pub(crate) ignore: KinoIgnore,
     pub(crate) unreadable: bool,
@@ -77,6 +79,7 @@ pub(super) struct WalkState<'a> {
     unreadable_parents: HashSet<String>,
     counts: WalkCounts,
     ignore_cache: HashMap<String, IgnoreLoad>,
+    hidden_links: HashSet<String>,
     depth_warned: bool,
 }
 
@@ -111,7 +114,24 @@ fn walk_state(root: &MediaRoot, mut state: WalkState<'_>) -> Walk {
         vanished: state.vanished,
         recent: state.recent,
         counts: state.counts,
+        rules: state.ignore_cache,
+        hidden_links: state.hidden_links,
     }
+}
+
+/// Asks only the rules that the walk could read, so that an error of the disk hides nothing.
+pub(super) fn hidden_by(rules: &HashMap<String, IgnoreLoad>, rel: &str, size: u64) -> bool {
+    let Some(parts) = path_part_refs(Path::new(rel)) else {
+        return true;
+    };
+    let mut check = PathCheck::default();
+    let folders = Path::new(rel).ancestors().skip(1).filter_map(Path::to_str);
+    folders
+        .filter_map(|folder| Some((folder, rules.get(folder)?)))
+        .any(|(folder, loaded)| {
+            (!loaded.unreadable && loaded.ignore.skip_all && !folder.is_empty())
+                || check.excludes(&parts, &loaded.ignore.rules, false, Some(size))
+        })
 }
 
 fn visit_dir(
@@ -335,6 +355,12 @@ fn handle_symlink(
     }
     if target_is_excluded(root, state, &resolved_rel, &resolved_parts, size) {
         state.counts.excluded_files += 1;
+        if is_excluded(&resolved_parts, state.env_rules, false, Some(size))
+            || hidden_by(&state.ignore_cache, &resolved_rel.to_string_lossy(), size)
+        {
+            let link = child_path.to_string_lossy().into_owned();
+            state.hidden_links.insert(link);
+        }
         state.exclude(child_path, "link to an excluded file");
         return;
     }
@@ -698,6 +724,7 @@ pub(super) fn new_walk_state(env_rules: &[Rule]) -> WalkState<'_> {
         unreadable_parents: HashSet::new(),
         counts: WalkCounts::default(),
         ignore_cache: HashMap::new(),
+        hidden_links: HashSet::new(),
         depth_warned: false,
     }
 }
