@@ -94,6 +94,12 @@ impl MediaRoot {
         &self.dir
     }
 
+    // A film of a folder counts even if its link leaves the library, where `dir` cannot look.
+    // Nothing is opened here.
+    pub(crate) fn leads_to_file(&self, rel: &str) -> bool {
+        std::fs::metadata(self.path.join(rel)).is_ok_and(|metadata| metadata.is_file())
+    }
+
     pub fn open_file(&self, rel: &str) -> Result<OpenFile, FsError> {
         let normalized = normalize_rel(rel).ok_or(FsError::NotAllowed)?;
         let mut options = OpenOptions::new();

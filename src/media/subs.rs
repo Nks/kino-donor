@@ -261,14 +261,11 @@ fn collect(
         max_bytes.clamp(MIN_MAX_TRACK_BYTES, MAX_SUB_TRACK_BYTES)
     };
     let parent_entries = list_entries(ctx, root, &parent);
-    let parent_path = root.path().join(&parent);
     let sibling_videos = parent_entries.as_ref().map_or(1, |entries| {
         entries
             .iter()
             .filter(|entry| {
-                is_video_name(&entry.name)
-                    && std::fs::metadata(parent_path.join(&entry.name))
-                        .is_ok_and(|metadata| metadata.is_file())
+                is_video_name(&entry.name) && root.leads_to_file(&join_rel(&parent, &entry.name))
             })
             .count()
     });
@@ -284,11 +281,7 @@ fn collect(
                     && is_subtitle_directory(&entry.name)
                     && !entry.excluded
                 {
-                    let alias = if parent.is_empty() {
-                        entry.name.clone()
-                    } else {
-                        format!("{parent}/{}", entry.name)
-                    };
+                    let alias = join_rel(&parent, &entry.name);
                     candidate_dirs.push((resolved.rel.clone(), alias, None));
                 }
             }
@@ -859,6 +852,14 @@ fn resolve_path(root: &MediaRoot, rel: &str) -> Result<ResolvedNode, FsError> {
     })
 }
 
+fn join_rel(folder: &str, name: &str) -> String {
+    if folder.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{folder}/{name}")
+    }
+}
+
 fn list_entries(ctx: &SubsCtx<'_>, root: &MediaRoot, dir: &str) -> Option<Vec<EntryInfo>> {
     list_entries_at(ctx, root, dir, dir)
 }
@@ -893,11 +894,7 @@ fn list_entries_at(
             );
             break;
         }
-        let rel = if logical_dir.is_empty() {
-            name.clone()
-        } else {
-            format!("{logical_dir}/{name}")
-        };
+        let rel = join_rel(logical_dir, &name);
         if name.contains('\\') {
             if !is_video_name(&name) {
                 warn_refused(&rel, FsError::NotAllowed);
