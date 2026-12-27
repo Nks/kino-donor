@@ -216,7 +216,7 @@ fn start_isolation(
     } else {
         isolation::VPN_START_WAIT
     };
-    lines.extend(isolation.check_when_the_vpn_is_up(&app.stop, wait, &|| is_online(app)));
+    lines.extend(isolation.check_when_the_vpn_is_up(&app.stop, wait));
     if app.stop.is_set() {
         return Err(ExitCode::SUCCESS);
     }

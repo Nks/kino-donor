@@ -349,15 +349,10 @@ impl Isolation {
         })
     }
 
-    pub fn check_when_the_vpn_is_up(
-        &mut self,
-        stop: &Stop,
-        wait: Duration,
-        may_call_hub: &dyn Fn() -> bool,
-    ) -> Vec<Line> {
+    pub fn check_when_the_vpn_is_up(&mut self, stop: &Stop, wait: Duration) -> Vec<Line> {
         let started = Instant::now();
         loop {
-            let lines = self.check(may_call_hub());
+            let lines = self.check(true);
             if !self.no_tunnel || started.elapsed() >= wait || stop.wait(VPN_START_POLL) {
                 return lines;
             }
