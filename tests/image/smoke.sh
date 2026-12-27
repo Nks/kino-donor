@@ -8,6 +8,7 @@ fi
 
 image=$1
 context=${DOCKER_CONTEXT:-$(docker context show)}
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
 run_id=$$
 state_volume="kino-donor-pack-smoke-state-$run_id"
 write_state_volume="kino-donor-pack-smoke-write-state-$run_id"
@@ -21,6 +22,8 @@ secret_container="kino-donor-pack-smoke-secret-$run_id"
 helper_container="kino-donor-pack-smoke-helper-container-$run_id"
 writable_container="kino-donor-pack-smoke-writable-$run_id"
 media_container="kino-donor-pack-smoke-media-$run_id"
+root_container="kino-donor-pack-smoke-root-$run_id"
+compose_container="kino-donor-pack-smoke-compose-$run_id"
 tmp_dir=
 
 docker_cmd() {
@@ -28,7 +31,7 @@ docker_cmd() {
 }
 
 cleanup() {
-  for name in "$version_container" "$config_container" "$sandbox_container" "$inspect_container" "$secret_container" "$helper_container" "$writable_container" "$media_container"; do
+  for name in "$version_container" "$config_container" "$sandbox_container" "$inspect_container" "$secret_container" "$helper_container" "$writable_container" "$media_container" "$root_container" "$compose_container"; do
     docker_cmd rm -f "$name" >/dev/null 2>&1 || true
   done
   for volume in "$state_volume" "$write_state_volume" "$secret_volume" "$helper_volume"; do
@@ -51,6 +54,32 @@ docker_cmd volume create "$state_volume" >/dev/null || fail "could not create st
 docker_cmd volume create "$write_state_volume" >/dev/null || fail "could not create write-test state volume"
 docker_cmd volume create "$secret_volume" >/dev/null || fail "could not create secret volume"
 docker_cmd volume create "$helper_volume" >/dev/null || fail "could not create helper volume"
+
+# check_compose <services> <compose files>
+check_compose() {
+  services=$1
+  shift
+  docker_cmd compose --env-file /dev/null "$@" config --format json > "$tmp_dir/compose.json" ||
+    fail "could not read the compose files"
+  # shellcheck disable=SC2086 # One argument for each service.
+  docker_cmd run --rm -i --name "$compose_container" --network none \
+    python:3.12-alpine@sha256:3ed2b2d6f92e4b4fce1ae0ea0e6759f05799626387ec288962e947565ab7d3dc \
+    python -c "$(cat "$root/tests/image/compose_limits.py")" $services < "$tmp_dir/compose.json" ||
+    fail "the compose files do not set the promised limits"
+}
+check_compose kino-donor -f "$root/compose.yaml"
+check_compose "kino-donor relay" -f "$root/compose.yaml" -f "$root/compose.paranoid.yaml"
+
+# The address is wrong, so that nothing starts if the refusal is missing.
+for command in run relay; do
+  code=0
+  output=$(docker_cmd run --rm --name "$root_container" --network none --user 0:0 \
+    --env HUB_URL=none "$image" "$command" 2>&1) || code=$?
+  case $code:$output in
+    1:*'refusing to run as root'*) ;;
+    *) fail "$command as root: exit $code: $output" ;;
+  esac
+done
 
 # The helper has a shell; the image under test does not. The token never
 # needs a host path, which also works when the Docker daemon is remote.
