@@ -13,7 +13,7 @@ use crate::fsroot::{
     FileId, FsError, MediaRoot, OpenFile, canonical_relative, normalize_rel, path_or_root,
     resolve_error,
 };
-use crate::media::subs::{self, SubsCtx, SubsError, SubsReply};
+use crate::media::subs::{self, SubsCtx, SubsError, SubsFailure, SubsReply};
 use crate::serve::command::{Command, WireError};
 use crate::serve::range::{RangeCtx, RangeOutcome, RangePlan, serve_file};
 use crate::types::{Kind, Verdict, is_subtitle_name, is_video_name};
@@ -469,7 +469,7 @@ enum AccessResult {
     ReadError,
     SendError,
     Refused(WireError),
-    Subtitles(&'static str),
+    Subtitles(SubsFailure),
 }
 
 impl AccessResult {
@@ -497,7 +497,7 @@ impl AccessResult {
             Self::ReadError => "read_error",
             Self::SendError => "send_error",
             Self::Refused(error) => error.as_str(),
-            Self::Subtitles(error) => error,
+            Self::Subtitles(error) => error.as_str(),
         }
     }
 }

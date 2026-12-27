@@ -18,8 +18,8 @@ use kino_donor::config::{Config, LandlockMode};
 use kino_donor::fsroot::MediaRoot;
 use kino_donor::media::sandbox::{media_slot, set_test_sandbox_exe};
 use kino_donor::media::subs::{
-    FailureMemory, MAX_SUB_TRACK_BYTES, SubsCtx, SubsError, SubsReply, cap_stderr, extract,
-    guess_lang, subtitle_timeout, sweep_leftovers,
+    FailureMemory, MAX_SUB_TRACK_BYTES, SubsCtx, SubsError, SubsFailure, SubsReply, cap_stderr,
+    extract, guess_lang, subtitle_timeout, sweep_leftovers,
 };
 use kino_donor::shutdown::Stop;
 use kino_donor::types::{Kind, SubTrack};
@@ -445,7 +445,7 @@ fn language_vectors_pass() {
 fn reply_json_matches_python_shape() {
     let reply = SubsReply {
         ok: false,
-        error: Some("ffmpeg_failed"),
+        error: Some(SubsFailure::FfmpegFailed),
         tracks: vec![sample_track()],
         partial: true,
     };
@@ -636,7 +636,7 @@ fn sidecar_rules_and_ffprobe_failure() {
 
     let first = extract(&ctx, &root, "movie.mkv", 65_536).unwrap();
     assert!(!first.ok);
-    assert_eq!(first.error, Some("ffprobe_failed"));
+    assert_eq!(first.error.map(SubsFailure::as_str), Some("ffprobe_failed"));
     let titles = first
         .tracks
         .iter()
@@ -652,7 +652,10 @@ fn sidecar_rules_and_ffprobe_failure() {
     assert_temp_empty(scratch.path());
 
     let second = extract(&ctx, &root, "movie.mkv", 65_536).unwrap();
-    assert_eq!(second.error, Some("ffprobe_failed"));
+    assert_eq!(
+        second.error.map(SubsFailure::as_str),
+        Some("ffprobe_failed")
+    );
     assert!(failures.is_empty());
     assert_temp_empty(scratch.path());
 }
@@ -716,10 +719,11 @@ fn empty_sidecar_does_not_make_reply_partial() {
 
 #[test]
 fn refusals_omit_partial_and_tracks() {
-    for error in ["not_allowed", "not_found"] {
+    for failure in [SubsFailure::NotAllowed, SubsFailure::NotFound] {
+        let error = failure.as_str();
         let reply = SubsReply {
             ok: false,
-            error: Some(error),
+            error: Some(failure),
             tracks: vec![sample_track()],
             partial: true,
         };
@@ -997,7 +1001,10 @@ fn a_request_that_waits_too_long_for_the_slot_is_busy_and_not_cached() {
     let reply = extract(&ctx(&config), &root, "movie.mp4", MAX_SUB_TRACK_BYTES).unwrap();
     assert!(started.elapsed() >= config.transfer_semaphore_timeout);
     assert!(started.elapsed() < Duration::from_secs(5));
-    assert_eq!((reply.ok, reply.error), (false, Some("busy")));
+    assert_eq!(
+        (reply.ok, reply.error.map(SubsFailure::as_str)),
+        (false, Some("busy"))
+    );
     assert!(reply.partial);
     assert_eq!(reply.tracks.len(), 1);
     assert_eq!(reply.tracks[0].source, "external");
@@ -1044,6 +1051,7 @@ fn a_film_that_timed_out_rests_for_ten_times_its_cost_unless_it_changed() {
         extract(&ctx, &root, "movie.mp4", MAX_SUB_TRACK_BYTES)
             .unwrap()
             .error
+            .map(SubsFailure::as_str)
     };
     assert_eq!(error(), Some("ffmpeg_timeout"));
     std::thread::sleep(Duration::from_secs(2));
@@ -1123,7 +1131,7 @@ fn a_sandbox_that_cannot_be_set_up_is_not_the_fault_of_the_film() {
     };
     for _ in 0..2 {
         let reply = extract(&ctx, &root, "movie.mp4", MAX_SUB_TRACK_BYTES).unwrap();
-        assert_eq!(reply.error, Some("ffmpeg_error"));
+        assert_eq!(reply.error.map(SubsFailure::as_str), Some("ffmpeg_error"));
     }
 }
 
@@ -1150,7 +1158,7 @@ fn an_ffmpeg_that_ends_like_a_failed_set_up_is_still_remembered() {
     };
     for error in ["ffmpeg_failed", "cached_ffmpeg_failed"] {
         let reply = extract(&ctx, &root, "movie.mp4", MAX_SUB_TRACK_BYTES).unwrap();
-        assert_eq!(reply.error, Some(error));
+        assert_eq!(reply.error.map(SubsFailure::as_str), Some(error));
     }
 }
 
@@ -1210,7 +1218,11 @@ fn a_film_that_gave_no_track_rests_like_a_failed_one() {
             [first.join().unwrap(), waiting.join().unwrap(), request()]
         });
         for reply in replies {
-            assert_eq!((reply.ok, reply.error), (true, None), "{output}");
+            assert_eq!(
+                (reply.ok, reply.error.map(SubsFailure::as_str)),
+                (true, None),
+                "{output}"
+            );
             assert_eq!(reply.tracks.len(), 1, "{output}");
             assert_eq!(reply.tracks[0].source, "external", "{output}");
         }
@@ -1330,7 +1342,7 @@ fn files_swapped_after_the_owner_check_are_refused() {
         let reply = extract(&ctx, &root, "movie.mp4", MAX_SUB_TRACK_BYTES).unwrap();
         assert!(swapped.load(Ordering::Relaxed));
         if name == "movie.mp4" {
-            assert_eq!(reply.error, Some("not_allowed"));
+            assert_eq!(reply.error.map(SubsFailure::as_str), Some("not_allowed"));
         } else {
             assert!(reply.ok, "{reply:?}");
             assert!(reply.tracks.is_empty(), "{reply:?}");
@@ -1403,7 +1415,7 @@ fn a_film_swapped_between_the_two_tools_is_refused() {
             drop(opened);
             extraction.join().unwrap()
         });
-        assert_eq!(reply.error, error, "{reply:?}");
+        assert_eq!(reply.error.map(SubsFailure::as_str), error, "{reply:?}");
         assert_eq!(reply.tracks.len(), usize::from(!swap), "{reply:?}");
     }
     assert_temp_empty(scratch.path());
@@ -1589,7 +1601,7 @@ fn ffmpeg_failure_after_output_removes_temp_folder() {
 
     let reply = extract(&ctx, &root, "movie.mkv", MAX_SUB_TRACK_BYTES).unwrap();
     assert!(!reply.ok, "{reply:?}");
-    assert_eq!(reply.error, Some("ffmpeg_failed"));
+    assert_eq!(reply.error.map(SubsFailure::as_str), Some("ffmpeg_failed"));
     assert!(reply.tracks.is_empty());
     assert_temp_empty(scratch.path());
 }
@@ -1616,10 +1628,13 @@ fn failed_ffmpeg_removes_temp_folder_and_is_cached() {
 
     let reply = extract(&ctx, &root, "movie.mp4", MAX_SUB_TRACK_BYTES).unwrap();
     assert!(!reply.ok);
-    assert_eq!(reply.error, Some("ffmpeg_failed"));
+    assert_eq!(reply.error.map(SubsFailure::as_str), Some("ffmpeg_failed"));
     assert_temp_empty(scratch.path());
     let second = extract(&ctx, &root, "movie.mp4", MAX_SUB_TRACK_BYTES).unwrap();
-    assert_eq!(second.error, Some("cached_ffmpeg_failed"));
+    assert_eq!(
+        second.error.map(SubsFailure::as_str),
+        Some("cached_ffmpeg_failed")
+    );
     assert_temp_empty(scratch.path());
 }
 
@@ -1644,9 +1659,9 @@ fn temp_creation_errors_are_not_cached() {
     };
 
     let first = extract(&ctx, &root, "movie.mp4", MAX_SUB_TRACK_BYTES).unwrap();
-    assert_eq!(first.error, Some("ffmpeg_error"));
+    assert_eq!(first.error.map(SubsFailure::as_str), Some("ffmpeg_error"));
     let second = extract(&ctx, &root, "movie.mp4", MAX_SUB_TRACK_BYTES).unwrap();
-    assert_eq!(second.error, Some("ffmpeg_error"));
+    assert_eq!(second.error.map(SubsFailure::as_str), Some("ffmpeg_error"));
     assert!(failures.is_empty());
     assert_temp_empty(scratch.path());
 }
@@ -1740,7 +1755,7 @@ fn single_video_sidecar_and_timeout_cleanup() {
     };
     let reply = extract(&ctx, &root, "movie.mp4", MAX_SUB_TRACK_BYTES).unwrap();
     assert!(!reply.ok);
-    assert_eq!(reply.error, Some("ffmpeg_timeout"));
+    assert_eq!(reply.error.map(SubsFailure::as_str), Some("ffmpeg_timeout"));
     assert!(reply.tracks.iter().any(|track| {
         track.source == "external" && track.title == "notes.en" && track.lang == "en"
     }));

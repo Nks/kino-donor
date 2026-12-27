@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
+use std::fmt;
 use std::fs::File;
 use std::io::{self, Read};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -8,10 +9,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::Value;
 
-use super::is_refusal;
 use super::sandbox::{self, ChildError, ChildSpec, Limits, MediaSlot, SlotError};
 use crate::config::Config;
 use crate::fsroot::{
@@ -44,6 +44,55 @@ pub struct SubsCtx<'a> {
     pub is_excluded: &'a dyn Fn(&str, bool) -> bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubsFailure {
+    NotAllowed,
+    NotFound,
+    Busy,
+    FfprobeTimeout,
+    FfprobeFailed,
+    FfmpegError,
+    FfmpegTimeout,
+    FfmpegFailed,
+    CachedFfmpegTimeout,
+    CachedFfmpegFailed,
+}
+
+impl SubsFailure {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NotAllowed => "not_allowed",
+            Self::NotFound => "not_found",
+            Self::Busy => "busy",
+            Self::FfprobeTimeout => "ffprobe_timeout",
+            Self::FfprobeFailed => "ffprobe_failed",
+            Self::FfmpegError => "ffmpeg_error",
+            Self::FfmpegTimeout => "ffmpeg_timeout",
+            Self::FfmpegFailed => "ffmpeg_failed",
+            Self::CachedFfmpegTimeout => "cached_ffmpeg_timeout",
+            Self::CachedFfmpegFailed => "cached_ffmpeg_failed",
+        }
+    }
+
+    pub(super) const fn is_refusal(self) -> bool {
+        matches!(self, Self::NotAllowed | Self::NotFound)
+    }
+
+    const fn remembered(self) -> Self {
+        match self {
+            Self::FfmpegTimeout => Self::CachedFfmpegTimeout,
+            Self::FfmpegFailed => Self::CachedFfmpegFailed,
+            _ => self,
+        }
+    }
+}
+
+impl fmt::Display for SubsFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct FailureKey {
     kind: Kind,
@@ -56,7 +105,7 @@ struct FailureKey {
 struct FailureEntry {
     at: Instant,
     cost: Duration,
-    error: Option<&'static str>,
+    outcome: Result<(), SubsFailure>,
 }
 
 #[derive(Debug, Default)]
@@ -81,17 +130,17 @@ impl FailureMemory {
         lock(&self.entries).is_empty()
     }
 
-    fn cached(&self, key: &FailureKey, retry: Duration) -> Option<Option<&'static str>> {
+    fn cached(&self, key: &FailureKey, retry: Duration) -> Option<Result<(), SubsFailure>> {
         let mut entries = lock(&self.entries);
         let entry = entries.get(key)?;
         if entry.at.elapsed() < retry.max(entry.cost.saturating_mul(FAILURE_COST_FACTOR)) {
-            return Some(entry.error);
+            return Some(entry.outcome.map_err(SubsFailure::remembered));
         }
         entries.remove(key);
         None
     }
 
-    fn remember(&self, key: FailureKey, error: Option<&'static str>, cost: Duration) {
+    fn remember(&self, key: FailureKey, outcome: Result<(), SubsFailure>, cost: Duration) {
         let mut entries = lock(&self.entries);
         if entries.len() >= FAILURE_CACHE_MAX {
             entries.clear();
@@ -101,7 +150,7 @@ impl FailureMemory {
             FailureEntry {
                 at: Instant::now(),
                 cost,
-                error,
+                outcome,
             },
         );
     }
@@ -112,12 +161,11 @@ pub enum SubsError {
     Stopped,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct SubsReply {
     pub ok: bool,
-    pub error: Option<&'static str>,
+    pub error: Option<SubsFailure>,
     pub tracks: Vec<SubTrack>,
-    #[serde(skip)]
     pub partial: bool,
 }
 
@@ -231,7 +279,7 @@ fn collect(
         return Err(SubsError::Stopped);
     }
     let Some(normalized) = normalize_rel(rel) else {
-        return Ok(error_reply("not_allowed", tracks));
+        return Ok(error_reply(SubsFailure::NotAllowed, tracks));
     };
     let target = match resolve_path(root, &normalized) {
         Ok(target) => target,
@@ -240,11 +288,11 @@ fn collect(
     let target_excluded = (ctx.is_excluded)(&normalized, false)
         || (target.rel != normalized && (ctx.is_excluded)(&target.rel, false));
     if target_excluded {
-        return Ok(error_reply("not_allowed", tracks));
+        return Ok(error_reply(SubsFailure::NotAllowed, tracks));
     }
     let target_name = target.rel.rsplit('/').next().unwrap_or(&target.rel);
     if target.kind != NodeKind::File || !is_video_name(target_name) {
-        return Ok(error_reply("not_allowed", tracks));
+        return Ok(error_reply(SubsFailure::NotAllowed, tracks));
     }
     let target_stem = split_name(target_name).0.to_owned();
     let target_stem_low = target_stem.to_lowercase();
@@ -394,7 +442,7 @@ fn collect(
         match sandbox::media_slot(ctx.is_stopped, Some(ctx.config.transfer_semaphore_timeout)) {
             Ok(slot) => slot,
             Err(SlotError::Stopped) => return Err(SubsError::Stopped),
-            Err(SlotError::Busy) => return Ok(error_reply("busy", tracks)),
+            Err(SlotError::Busy) => return Ok(error_reply(SubsFailure::Busy, tracks)),
         };
     if let Some(result) = ctx.failures.cached(&key, ctx.config.sub_fail_retry) {
         return Ok(remembered_reply(result, tracks));
@@ -417,15 +465,15 @@ fn collect(
     let temp = match TempDirGuard::create(&ctx.config.tmpdir) {
         Ok(temp) => temp,
         Err(error) => {
-            warn_failure("ffmpeg", &target.rel, &error.to_string(), "");
-            return Ok(error_reply("ffmpeg_error", tracks));
+            warn_failure("ffmpeg", &target.rel, error, "");
+            return Ok(error_reply(SubsFailure::FfmpegError, tracks));
         }
     };
     let input = match target.open(root) {
         Ok(input) => input.file,
         Err(error) => {
-            warn_failure("ffmpeg", &target.rel, &error.to_string(), "");
-            return Ok(error_reply("ffmpeg_error", tracks));
+            warn_failure("ffmpeg", &target.rel, error, "");
+            return Ok(error_reply(SubsFailure::FfmpegError, tracks));
         }
     };
     let mut args = [
@@ -478,21 +526,26 @@ fn collect(
     let (error, stderr) = match result {
         Err(ChildError::Stopped) => return Err(SubsError::Stopped),
         Err(ChildError::Spawn) => {
-            warn_failure("ffmpeg", &target.rel, "ffmpeg_error", "");
-            return Ok(error_reply("ffmpeg_error", tracks));
+            warn_failure("ffmpeg", &target.rel, SubsFailure::FfmpegError, "");
+            return Ok(error_reply(SubsFailure::FfmpegError, tracks));
         }
         Ok(output) if output.set_up_failed => {
-            warn_failure("ffmpeg", &target.rel, "ffmpeg_error", &output.stderr_tail);
-            return Ok(error_reply("ffmpeg_error", tracks));
+            warn_failure(
+                "ffmpeg",
+                &target.rel,
+                SubsFailure::FfmpegError,
+                &output.stderr_tail,
+            );
+            return Ok(error_reply(SubsFailure::FfmpegError, tracks));
         }
-        Err(ChildError::Timeout) => (Some("ffmpeg_timeout"), String::new()),
-        Err(ChildError::OutputTooLarge) => (Some("ffmpeg_failed"), String::new()),
-        Ok(output) if !output.status_ok => (Some("ffmpeg_failed"), output.stderr_tail),
+        Err(ChildError::Timeout) => (Some(SubsFailure::FfmpegTimeout), String::new()),
+        Err(ChildError::OutputTooLarge) => (Some(SubsFailure::FfmpegFailed), String::new()),
+        Ok(output) if !output.status_ok => (Some(SubsFailure::FfmpegFailed), output.stderr_tail),
         Ok(_) => (None, String::new()),
     };
     if let Some(error) = error {
         warn_failure("ffmpeg", &target.rel, error, &stderr);
-        ctx.failures.remember(key, Some(error), cost);
+        ctx.failures.remember(key, Err(error), cost);
         return Ok(error_reply(error, tracks));
     }
     if (ctx.is_stopped)() {
@@ -546,7 +599,7 @@ fn collect(
         }
     }
     if !delivered {
-        ctx.failures.remember(key, None, cost);
+        ctx.failures.remember(key, Ok(()), cost);
     }
     Ok(ok_reply(tracks))
 }
@@ -581,8 +634,8 @@ fn ok_reply(tracks: Vec<SubTrack>) -> SubsReply {
     }
 }
 
-fn error_reply(error: &'static str, tracks: Vec<SubTrack>) -> SubsReply {
-    let refusal = is_refusal(Some(error));
+fn error_reply(error: SubsFailure, tracks: Vec<SubTrack>) -> SubsReply {
+    let refusal = error.is_refusal();
     SubsReply {
         ok: false,
         error: Some(error),
@@ -591,11 +644,10 @@ fn error_reply(error: &'static str, tracks: Vec<SubTrack>) -> SubsReply {
     }
 }
 
-fn remembered_reply(result: Option<&'static str>, tracks: Vec<SubTrack>) -> SubsReply {
-    match result {
-        None => ok_reply(tracks),
-        Some("ffmpeg_timeout") => error_reply("cached_ffmpeg_timeout", tracks),
-        Some(_) => error_reply("cached_ffmpeg_failed", tracks),
+fn remembered_reply(outcome: Result<(), SubsFailure>, tracks: Vec<SubTrack>) -> SubsReply {
+    match outcome {
+        Ok(()) => ok_reply(tracks),
+        Err(error) => error_reply(error, tracks),
     }
 }
 
@@ -604,7 +656,7 @@ fn run_ffprobe(
     slot: &MediaSlot,
     input: File,
     rel: &str,
-) -> Result<Result<(Vec<WantedTrack>, usize), &'static str>, SubsError> {
+) -> Result<Result<(Vec<WantedTrack>, usize), SubsFailure>, SubsError> {
     let args = [
         "-v",
         "error",
@@ -641,22 +693,32 @@ fn run_ffprobe(
         Err(ChildError::Stopped) => return Err(SubsError::Stopped),
         Err(error) => {
             let error_name = match error {
-                ChildError::Timeout => "ffprobe_timeout",
-                _ => "ffprobe_failed",
+                ChildError::Timeout => SubsFailure::FfprobeTimeout,
+                _ => SubsFailure::FfprobeFailed,
             };
             warn_failure("ffprobe", rel, error_name, "");
             return Ok(Err(error_name));
         }
     };
     if !output.status_ok {
-        warn_failure("ffprobe", rel, "ffprobe_failed", &output.stderr_tail);
-        return Ok(Err("ffprobe_failed"));
+        warn_failure(
+            "ffprobe",
+            rel,
+            SubsFailure::FfprobeFailed,
+            &output.stderr_tail,
+        );
+        return Ok(Err(SubsFailure::FfprobeFailed));
     }
     match parse_wanted(&output.stdout) {
         Ok(wanted) => Ok(Ok(wanted)),
         Err(_) => {
-            warn_failure("ffprobe", rel, "ffprobe_failed", &output.stderr_tail);
-            Ok(Err("ffprobe_failed"))
+            warn_failure(
+                "ffprobe",
+                rel,
+                SubsFailure::FfprobeFailed,
+                &output.stderr_tail,
+            );
+            Ok(Err(SubsFailure::FfprobeFailed))
         }
     }
 }
@@ -1030,20 +1092,20 @@ pub fn sweep_leftovers(tmpdir: &Path) {
     }
 }
 
-fn warn_failure(tool: &str, rel: &str, error: &str, stderr: &str) {
+fn warn_failure(tool: &str, rel: &str, error: impl fmt::Display, stderr: &str) {
     log::warn!(
         "{tool} subtitle extraction failed for {rel}: {error}; stderr: {}",
         cap_stderr(stderr)
     );
 }
 
-fn film_error(rel: &str, error: FsError) -> &'static str {
+fn film_error(rel: &str, error: FsError) -> SubsFailure {
     match error {
-        FsError::NotFound => "not_found",
-        FsError::NotAllowed => "not_allowed",
+        FsError::NotFound => SubsFailure::NotFound,
+        FsError::NotAllowed => SubsFailure::NotAllowed,
         FsError::Io(_) => {
-            warn_failure("ffprobe", rel, &error.to_string(), "");
-            "ffprobe_failed"
+            warn_failure("ffprobe", rel, error, "");
+            SubsFailure::FfprobeFailed
         }
     }
 }
