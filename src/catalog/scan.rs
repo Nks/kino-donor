@@ -1708,7 +1708,7 @@ fn visit_dir(
         state.dirs.push(ScannedDir {
             kind: root.kind(),
             rel,
-            mtime_ns: mtime_from(&metadata),
+            mtime_ns: watched_mtime(&metadata),
         });
     }
     if loaded.unreadable {
@@ -2008,7 +2008,7 @@ pub(crate) fn read_ignore(root: &MediaRoot, path: &Path) -> (IgnoreLoad, Option<
         }
         Err(_) => return (unreadable_ignore(&ignore_path), scanned(UNREADABLE_MTIME)),
     };
-    let scanned = scanned(mtime_from(&metadata));
+    let scanned = scanned(watched_mtime(&metadata));
     if !metadata.file_type().is_file() {
         return (unreadable_ignore(&ignore_path), scanned);
     }
@@ -2077,7 +2077,7 @@ fn path_changed(root: &MediaRoot, rel: &str, saved: i64) -> bool {
         };
     }
     match root.dir().metadata(path) {
-        Ok(metadata) => mtime_from(&metadata) != saved,
+        Ok(metadata) => watched_mtime(&metadata) != saved,
         Err(_) => true,
     }
 }
@@ -2141,6 +2141,10 @@ fn is_video_name(name: &str) -> bool {
     VIDEO_EXTENSIONS
         .iter()
         .any(|candidate| candidate.eq_ignore_ascii_case(extension))
+}
+
+fn watched_mtime(metadata: &cap_std::fs::Metadata) -> i64 {
+    mtime_from(metadata).max(UNREADABLE_MTIME + 1)
 }
 
 fn mtime_from(metadata: &cap_std::fs::Metadata) -> i64 {

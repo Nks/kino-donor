@@ -2916,3 +2916,26 @@ fn saved_files_that_cannot_be_used_are_named_with_the_reason() {
         assert_eq!(count(text), 1, "{text}: {lines:?}");
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn folder_with_a_very_old_date_does_not_look_unreadable() {
+    let temp = tempfile::tempdir_in("/dev/shm").unwrap();
+    let [movies, tv, state_path] = ["movies", "tv", "state"].map(|name| temp.path().join(name));
+    let film = movies.join("Old/a.mkv");
+    write_sparse(&film, BIG);
+    std::fs::create_dir(&tv).unwrap();
+    write_text(&movies.join("Old/.kinoignore"), "b.mkv");
+    let date = std::time::UNIX_EPOCH - Duration::from_secs(9_300_000_000);
+    for path in [&film, &movies.join("Old/.kinoignore"), &movies.join("Old")] {
+        let times = std::fs::FileTimes::new().set_modified(date);
+        File::open(path).unwrap().set_times(times).unwrap();
+    }
+    let (scanner, _counters, _stop) = build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
+    let summary = scanner.scan_once();
+    assert_eq!((summary.items, summary.scan_errors), (1, 0));
+    assert!(!scanner.mtime_changed());
+    assert_eq!(scanner.scan_once().reused, 1);
+    write_text(&movies.join("Old/.kinoignore"), "a.mkv");
+    assert!(scanner.mtime_changed());
+}
