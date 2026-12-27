@@ -933,7 +933,12 @@ fn visible_node(
     if (ctx.is_stopped)() {
         return Err(Ended::Stopped);
     }
-    let node = match resolve_path(root, rel) {
+    let resolved = if rel.contains('\\') {
+        Err(FsError::NotAllowed)
+    } else {
+        resolve_path(root, rel)
+    };
+    let node = match resolved {
         Ok(node) => node,
         Err(error) => {
             warn_refused(rel, error);

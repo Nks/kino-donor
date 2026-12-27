@@ -890,6 +890,30 @@ fn a_stop_ends_the_checks_of_a_long_folder() {
 }
 
 #[test]
+fn a_subtitle_name_with_a_backslash_is_refused_also_as_a_link() {
+    keep_warnings();
+    let library = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    std::fs::write(library.path().join("slash-film.mkv"), b"not media").unwrap();
+    std::fs::write(library.path().join("real.srt"), b"text").unwrap();
+    std::fs::write(library.path().join("slash-film.a\\b.srt"), b"text").unwrap();
+    std::os::unix::fs::symlink("real.srt", library.path().join("slash-film.c\\d.srt")).unwrap();
+    std::fs::write(library.path().join("other.mkv"), b"not media").unwrap();
+    let root = MediaRoot::open(Kind::Movies, library.path()).unwrap();
+    let config = test_config(scratch.path());
+    let failures = FailureMemory::new();
+    let ctx = SubsCtx {
+        config: &config,
+        is_stopped: &|| false,
+        failures: &failures,
+        is_excluded: &|_, _| false,
+    };
+    let reply = extract(&ctx, &root, "slash-film.mkv", MAX_SUB_TRACK_BYTES).unwrap();
+    assert!(reply.tracks.is_empty(), "{reply:?}");
+    assert_eq!(warnings_with("refused sidecar slash-film").len(), 2);
+}
+
+#[test]
 fn a_broken_subtitle_link_is_logged_only_for_its_own_film() {
     keep_warnings();
     let library = tempfile::tempdir().unwrap();
