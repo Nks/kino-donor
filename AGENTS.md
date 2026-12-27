@@ -17,12 +17,25 @@
 - **Secrets** live in the type `Secret`. The donor token goes to the hub and nowhere else: not into a log, an error text, `check-config` or a child process.
 - **Printed text** from outside goes through `escape_text`. The logger does this itself; `println!` does not.
 - **The hub** may restart at any time with all donors connected. Every retry waits longer each time, with a random part.
-- **The sandbox** in `src/run.rs` (`policy`), `src/media/sandbox.rs` and `compose.yaml` gets only the one right that a feature needs. If a test fails because of it, fix the code or the test.
+- **The sandbox** in `src/run.rs` (`policy`), `src/media/sandbox.rs`, `compose.yaml` and `compose.paranoid.yaml` gets only the one right that a feature needs. If a test fails because of it, fix the code or the test.
 - **Off by default:** a feature that opens a port, sends more data to the hub or needs more rights is switched on by a setting.
 - **Owner commands:** `pause`, `resume` and `stats` work even when the token or another secret is missing or broken.
 - **Memory:** stream data, and do not collect it. The library can have tens of thousands of films.
 
 Write the smallest change that is right. Use the standard library and the crates that are already there; a new crate needs the maintainer's approval first. Make names and types explain the code. A comment gives a reason that the code cannot show.
+
+## Rust practices
+
+Follow [Idiomatic Rust](https://github.com/mre/idiomatic-rust), the [API Guidelines](https://rust-lang.github.io/api-guidelines/), [Rust Design Patterns](https://rust-unofficial.github.io/patterns/), [Canonical's Best Practices](https://canonical.github.io/rust-best-practices/), [Pitfalls of Safe Rust](https://corrode.dev/blog/pitfalls-of-safe-rust/) and [Defensive Programming](https://corrode.dev/blog/defensive-programming/). Here this means above all:
+
+- **A panic ends the whole agent** with all its streams. The lints do not find an overflow: use `checked_` or `saturating_` for a number from outside.
+- **Test the function that the agent runs**, not a second one for the tests. The compiler does not report a `pub` function that only tests use.
+- **Tell the owner:** an error or a left-out file goes to the log with its cause, not only into a counter.
+- **Locks:** let go before the network or a child process. If you had to wait for a lock, check again whether the work is still to be done.
+- **Threads** have a name, and each wait ends with `Stop` or a time limit.
+- **Helpers** for locks, waiting and time are in `src/sync.rs` and `src/time.rs`. Look in `src` before you write one: two copies of a path rule are a security risk.
+- **No trait, closure type or generic parameter for one user.** A test double counts only if the real code gets simpler too.
+- **No `_ =>` for our own enums:** a new variant must force a decision.
 
 ## Checks
 
@@ -38,6 +51,7 @@ All checks run in Docker, so you need no Rust on your machine.
 | `bash tests/image/paranoid.sh kino-donor:local` | After a change to the relay, `check-isolation` or `compose.paranoid.yaml`. |
 | `sh tests/e2e/run.sh kino-donor:local` | After a change to the hub connection, streaming, limits, scan or start and stop. **CI does not run this one.** |
 | The same with `E2E_RELAY=1` in front | After a change to the relay or paranoid mode. **CI does not run this one.** |
+| The same with `E2E_TRIGGERS=1` in front | After a change to the database watch or the webhook: both are on in this run. **CI does not run this one.** |
 
 - Set `CHECK_NAME` to a name of your own if another checkout runs checks at the same time.
 - Every fix starts with a test that is red without it.
