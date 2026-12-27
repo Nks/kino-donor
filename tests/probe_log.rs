@@ -84,4 +84,13 @@ fn a_failed_probe_names_the_film_and_the_reason_but_does_not_flood_the_log() {
     assert_eq!(named.count(), 14, "{rest:?}");
     assert_eq!(rest.len(), 15, "{rest:?}");
     assert!(rest[14].contains("not logged for an hour"), "{rest:?}");
+
+    config.ffprobe_path = PathBuf::from("/usr/bin/ffprobe");
+    set_test_sandbox_exe(dir.path().join("missing"));
+    let sandbox = warnings(&config);
+    assert_eq!(sandbox.len(), 1, "{sandbox:?}");
+    assert!(
+        sandbox[0].contains("could not start: No such file"),
+        "{sandbox:?}"
+    );
 }

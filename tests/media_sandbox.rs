@@ -1060,6 +1060,36 @@ fn no_zombie_children_remain() {
 }
 
 #[test]
+fn output_folder_cannot_be_read_inside_cage() {
+    if !landlock_available() {
+        return;
+    }
+    let out = tempfile::tempdir().unwrap();
+    let target = out.path().join("out.txt");
+    std::fs::write(&target, "x").unwrap();
+    let script = format!(
+        "try:\n    open({:?}).read()\n    print(\"ALLOWED\")\nexcept Exception:\n    print(\"BLOCKED\")\n",
+        target.display().to_string()
+    );
+    let (_dir, input) = write_input(b"");
+    ensure_sandbox_exe();
+    let output = run_caged(
+        ChildSpec {
+            program: Path::new("/usr/bin/python3"),
+            args: vec![OsString::from("-c"), OsString::from(script)],
+            input,
+            out_dir: Some(out.path()),
+            timeout: Duration::from_secs(10),
+            max_stdout: 65_536,
+            limits: Limits::default(),
+        },
+        LandlockMode::Auto,
+    )
+    .expect("run");
+    assert_denied(&output);
+}
+
+#[test]
 fn writes_into_out_dir() {
     let (_dir, input) = write_input(b"");
     let out = tempfile::tempdir().unwrap();

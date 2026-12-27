@@ -1398,14 +1398,18 @@ fn a_timeout_of_ffprobe_lets_a_film_rest_only_for_ten_times_its_cost() {
 
 #[test]
 fn an_ffprobe_that_did_not_start_or_was_stopped_is_not_the_fault_of_the_film() {
+    keep_warnings();
     let library = tempfile::tempdir().unwrap();
     let scratch = tempfile::tempdir().unwrap();
-    std::fs::write(library.path().join("movie.mkv"), b"not media").unwrap();
+    std::fs::write(library.path().join("unprobed-film.mkv"), b"not media").unwrap();
     let root = MediaRoot::open(Kind::Movies, library.path()).unwrap();
     let mut config = test_config(scratch.path());
     config.landlock = LandlockMode::Off;
     let failures = FailureMemory::new();
-    for path in ["/nonexistent-kd-ffprobe", "/a\0path"] {
+    for (path, cause) in [
+        ("/nonexistent-kd-ffprobe", "No such file"),
+        ("/a\0path", "I/O error"),
+    ] {
         config.ffprobe_path = PathBuf::from(path);
         let ctx = SubsCtx {
             config: &config,
@@ -1413,9 +1417,11 @@ fn an_ffprobe_that_did_not_start_or_was_stopped_is_not_the_fault_of_the_film() {
             failures: &failures,
             is_excluded: &|_, _| false,
         };
-        let reply = extract(&ctx, &root, "movie.mkv", MAX_SUB_TRACK_BYTES).unwrap();
+        let reply = extract(&ctx, &root, "unprobed-film.mkv", MAX_SUB_TRACK_BYTES).unwrap();
         assert_eq!(reply.error.map(SubsFailure::as_str), Some("ffprobe_failed"));
         assert!(failures.is_empty(), "{path}");
+        let logged = warnings_with("ffprobe subtitle extraction failed for unprobed-film.mkv");
+        assert!(logged.last().unwrap().contains(cause), "{logged:?}");
     }
 
     let gate = scratch.path().join("gate");
@@ -1447,7 +1453,7 @@ fn an_ffprobe_that_did_not_start_or_was_stopped_is_not_the_fault_of_the_film() {
         failures: &failures,
         is_excluded: &|_, _| false,
     };
-    let result = extract(&ctx, &root, "movie.mkv", MAX_SUB_TRACK_BYTES);
+    let result = extract(&ctx, &root, "unprobed-film.mkv", MAX_SUB_TRACK_BYTES);
     assert!(matches!(result, Err(SubsError::Stopped)), "{result:?}");
     assert!(started.load(Ordering::Relaxed));
     assert!(failures.is_empty());
