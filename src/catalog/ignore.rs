@@ -1,4 +1,5 @@
 use std::fmt;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -13,6 +14,7 @@ const MAX_LOADED_BYTES: usize = 32 * 1024 * 1024;
 const ALLOCATION_BYTES: usize = 32;
 const MAX_PATH_STEPS: u64 = 10_000_000;
 const COMPILE_STEPS: u64 = 24;
+const MAX_NAMED_RULES: usize = 20;
 
 static LOADED_BYTES: AtomicUsize = AtomicUsize::new(0);
 
@@ -215,11 +217,17 @@ fn parse_pattern_to_rule(raw_pattern: &str, scope: &Arc<Scope>) -> Option<Rule> 
     })
 }
 
+fn split_patterns(raw: &str) -> impl Iterator<Item = &str> {
+    raw.split([',', ';', '\n'])
+        .map(python_trim)
+        .filter(|chunk| !chunk.is_empty())
+}
+
 pub fn parse_exclude_patterns(raw: &str) -> Vec<String> {
     let mut output = Vec::new();
-    for chunk in raw.split([',', ';', '\n']) {
-        let value = python_trim(chunk).replace('\\', "/");
-        if value.is_empty() || value.starts_with('#') {
+    for chunk in split_patterns(raw) {
+        let value = chunk.replace('\\', "/");
+        if value.starts_with('#') {
             continue;
         }
         let mut cleaned = value.trim_matches('/').to_string();
@@ -244,6 +252,65 @@ pub fn parse_env(raw: &str) -> Vec<Rule> {
         .iter()
         .filter_map(|pattern| parse_pattern_to_rule(pattern, &scope))
         .collect()
+}
+
+/// The rules of EXCLUDE_DIRS that no name in the library has matched yet, as the owner wrote them.
+pub struct UnmatchedRules {
+    rules: Vec<(String, Option<Rule>)>,
+}
+
+impl UnmatchedRules {
+    pub fn new(raw: &str) -> Self {
+        let scope = new_scope(&[], Source::Environment, &LOADED_BYTES);
+        let rules = split_patterns(raw)
+            .map(|text| (text.to_owned(), parse_pattern_to_rule(text, &scope)))
+            .collect();
+        Self { rules }
+    }
+
+    /// Takes a path that is not published. A folder ends with a slash.
+    pub fn saw(&mut self, path: &Path) {
+        let Some(path) = path.to_str().filter(|_| !self.rules.is_empty()) else {
+            return;
+        };
+        let lower: Vec<String> = path
+            .split('/')
+            .filter(|part| !part.is_empty())
+            .map(str::to_lowercase)
+            .collect();
+        let names = Names::new(&lower);
+        let mut steps = MAX_PATH_STEPS;
+        self.rules.retain(|(_, rule)| {
+            let matched = rule
+                .as_ref()
+                .map(|rule| match_rule(&names, rule, path.ends_with('/'), &mut steps));
+            matches!(matched, None | Some(Some(false)))
+        });
+    }
+
+    pub fn warning(&self) -> Option<String> {
+        let named: Vec<String> = self
+            .rules
+            .iter()
+            .take(MAX_NAMED_RULES)
+            .map(|(text, _)| format!("\"{text}\""))
+            .collect();
+        let more = match self.rules.len().saturating_sub(named.len()) {
+            0 => String::new(),
+            more => format!(" and {more} more"),
+        };
+        (!named.is_empty()).then(|| {
+            format!(
+                "EXCLUDE_DIRS: no folder and no film matches {}{more}; if you have such a folder, its films are published. \
+                 Common reasons: an accent in the name is stored in another way, so copy the name from the output of scan; \
+                 brackets stand for one of the characters in them, so write [[]Private] for [Private]; \
+                 a path starts at the media folder, so write /Private and not /media/movies/Private; \
+                 a rule that starts with # is a comment. \
+                 A folder inside a folder that is hidden already stays hidden, but it is not looked at",
+                named.join(", ")
+            )
+        })
+    }
 }
 
 pub fn parse_kinoignore(bytes: &[u8], scope: &[String]) -> KinoIgnore {

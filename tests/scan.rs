@@ -2791,3 +2791,51 @@ fn film_that_fails_again_waits_twice_as_long() {
     assert_eq!(restarted.scan_once().reused, 1);
     assert_eq!(restarted.retry_failed_probes().probe_failures, 1);
 }
+
+#[test]
+fn first_scan_names_the_excluded_folders_that_it_did_not_find() {
+    let (_temp, movies, tv, state_path) = fixture();
+    let films = [
+        "E\u{301}te\u{301}/a.mkv",
+        "[Private]/b.mkv",
+        "#family/c.mkv",
+        "Found/d.mkv",
+        "Both/e.mkv",
+        ".hidden/f.mkv",
+    ];
+    for film in films {
+        write_sparse(&movies.join(film), BIG);
+    }
+    write_text(&movies.join("Notes/list.txt"), "x");
+    let rules =
+        "\u{c9}t\u{e9},[Private],#family,/media/movies/Found,found,Both/,/both,.hidden,*.txt";
+    let (scanner, _counters, _stop) =
+        build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, rules);
+    let warnings = Arc::new(Mutex::new(Vec::new()));
+    let noted = Arc::clone(&warnings);
+    let hook = move |line: &str| {
+        if line.contains("EXCLUDE_DIRS") {
+            noted.lock().unwrap().push(line.to_owned());
+        }
+    };
+    with_log(hook, || {
+        assert!(scanner.scan_once().completed);
+        assert!(scanner.scan_once().completed);
+    });
+    assert_eq!(published_paths(&state_path).len(), 3);
+    let warnings = warnings.lock().unwrap();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    let named = "\"\u{c9}t\u{e9}\", \"[Private]\", \"#family\", \"/media/movies/Found\"; ";
+    assert!(warnings[0].contains(named), "{warnings:?}");
+}
+
+#[test]
+fn rule_with_escaped_brackets_hides_the_folder() {
+    let rules = parse_env("[[]Private]");
+    assert!(is_excluded(
+        &["[Private]", "a.mkv"],
+        &rules,
+        false,
+        Some(BIG)
+    ));
+}

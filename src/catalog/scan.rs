@@ -14,7 +14,7 @@ use log::{info, warn};
 use crate::catalog::ids::merge::merge;
 use crate::catalog::ids::watch::DatabaseWatch;
 use crate::catalog::ignore::{
-    KinoIgnore, PathCheck, Rule, is_excluded, parse_env, parse_kinoignore,
+    KinoIgnore, PathCheck, Rule, UnmatchedRules, is_excluded, parse_env, parse_kinoignore,
 };
 use crate::catalog::index::{Entry, Index, SharedIndex};
 use crate::catalog::state::{CatalogWriter, Journal, JournalMap, Record, StateDir};
@@ -673,13 +673,18 @@ impl Scanner {
         let mut any_root = false;
         let mut walked_kinds = Vec::new();
         let mut missed = Vec::new();
+        let mut unmatched =
+            (!completed).then(|| UnmatchedRules::new(&self.ctx.config.exclude_dirs));
 
         for kind in Kind::ALL {
             let root = self.ctx.roots.get(kind);
             let mut walked = Walk::default();
             if let Some(root) = root.as_deref() {
                 any_root = true;
-                walked = walk(root, &env_rules);
+                walked = match unmatched.as_mut() {
+                    Some(rules) => walk_explained(root, &env_rules, &mut |path, _| rules.saw(path)),
+                    None => walk(root, &env_rules),
+                };
                 pass.summary.scan_errors += walked.counts.scan_errors;
                 pass.summary.dirs += walked.dirs.len();
                 pass.summary.excluded_dirs += walked.counts.excluded_dirs;
@@ -843,12 +848,18 @@ impl Scanner {
             self.write_failed.store(true, Ordering::Release);
             return pass.summary;
         }
-        self.finish_pass(pass, plan, previous_index.len(), had_catalog, |state| {
+        let summary = self.finish_pass(pass, plan, previous_index.len(), had_catalog, |state| {
             state.saved_dirs = dirs;
             state.recent = recent;
             state.read_kinds = read_kinds;
             state.completed = true;
-        })
+        });
+        if summary.completed
+            && let Some(warning) = unmatched.and_then(|rules| rules.warning())
+        {
+            warn!("{warning}");
+        }
+        summary
     }
 
     pub fn retry_failed_probes(&self) -> ScanSummary {
