@@ -250,11 +250,6 @@ fn start_webhook(listener: TcpListener, app: &Arc<App>, scanner: Arc<Scanner>) {
     }
 }
 
-fn is_online(app: &App) -> bool {
-    app.usage.tick();
-    !app.usage.is_blocked()
-}
-
 fn log_isolation(lines: &[Line]) {
     for line in lines {
         match line.level {
@@ -278,7 +273,7 @@ fn watch_isolation(
     exposed: &AtomicBool,
 ) {
     while !app.stop.wait(isolation::CHECK_INTERVAL) {
-        let lines = isolation.check(is_online(app));
+        let lines = isolation.check(!app.usage.is_blocked());
         if isolation::failed(&lines) {
             exposed.store(true, Ordering::SeqCst);
             app.stop.request();
