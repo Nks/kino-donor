@@ -816,6 +816,12 @@ struct SharedInner {
     recovery_log_pending: bool,
 }
 
+impl SharedInner {
+    fn busy_workers(&self) -> usize {
+        self.workers.saturating_sub(self.pool.connecting())
+    }
+}
+
 #[derive(Debug)]
 struct Shared {
     inner: Mutex<SharedInner>,
@@ -909,25 +915,14 @@ impl PoolHandle {
 
     pub fn wait_stopped(&self, timeout: Duration) -> bool {
         self.notify();
-        let started = Instant::now();
-        let mut inner = lock(&self.shared.inner);
-        loop {
-            if self.stop.is_set() && inner.supervisor_done && inner.workers == 0 {
-                return true;
-            }
-            let elapsed = started.elapsed();
-            if elapsed >= timeout {
-                return false;
-            }
-            let remaining = timeout.saturating_sub(elapsed).min(CONTROL_WAIT);
-            match self.shared.changed.wait_timeout(inner, remaining) {
-                Ok((next, _)) => inner = next,
-                Err(poisoned) => {
-                    let (next, _) = poisoned.into_inner();
-                    inner = next;
-                }
-            }
-        }
+        let (_inner, waited) = self
+            .shared
+            .changed
+            .wait_timeout_while(lock(&self.shared.inner), timeout, |inner| {
+                !(self.stop.is_set() && inner.supervisor_done && inner.busy_workers() == 0)
+            })
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        !waited.timed_out()
     }
 }
 
@@ -1613,25 +1608,13 @@ fn wait_changed(shared: &Shared, generation: u64, next: Option<Instant>) {
 }
 
 fn wait_for_workers(shared: &Shared, timeout: Duration) {
-    let started = Instant::now();
-    let mut inner = lock(&shared.inner);
-    loop {
-        if inner.workers == 0 {
-            return;
-        }
-        let elapsed = started.elapsed();
-        if elapsed >= timeout {
-            return;
-        }
-        let remaining = timeout.saturating_sub(elapsed);
-        match shared.changed.wait_timeout(inner, remaining) {
-            Ok((next, _)) => inner = next,
-            Err(poisoned) => {
-                let (next, _) = poisoned.into_inner();
-                inner = next;
-            }
-        }
-    }
+    drop(
+        shared
+            .changed
+            .wait_timeout_while(lock(&shared.inner), timeout, |inner| {
+                inner.busy_workers() > 0
+            }),
+    );
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

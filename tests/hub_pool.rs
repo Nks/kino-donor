@@ -1245,7 +1245,26 @@ fn hub_wait_stopped_waits_for_supervisor_and_workers() {
     gate.release();
     assert!(!stopped_while_active);
     assert!(pool.handle.wait_stopped(Duration::from_secs(5)));
-    assert_eq!(pool.handle.workers(), 0);
+    assert_eq!(pool.handle.active(), 0);
+    assert!(wait_until(
+        || pool.handle.workers() == 0,
+        Duration::from_secs(5)
+    ));
+}
+
+#[test]
+fn hub_wait_stopped_does_not_wait_for_a_hub_that_does_not_answer() {
+    let cert = make_cert();
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let config = make_config(&cert, silent.local_addr().unwrap().port());
+    let pool = start_pool(config, never_blocked(), no_handler());
+    assert!(wait_until(
+        || pool.handle.workers() == 4,
+        Duration::from_secs(5)
+    ));
+    pool.stop.request();
+    assert!(pool.handle.wait_stopped(Duration::from_secs(3)));
+    assert_eq!(pool.handle.idle(), 0);
 }
 
 #[test]
