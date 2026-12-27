@@ -1150,7 +1150,14 @@ impl Scanner {
             };
         schedule.library_check = None;
         if summary.completed() && !summary.roots_failed.is_empty() {
-            let since = lock(&self.state).first_missing.values().min().copied();
+            let since = {
+                let state = lock(&self.state);
+                let failed = summary.roots_failed.iter();
+                failed
+                    .filter_map(|kind| state.first_missing.get(kind))
+                    .min()
+                    .copied()
+            };
             let grace_end = since.and_then(|at| at.checked_add(self.ctx.config.root_missing_grace));
             schedule.library_missing(finished, grace_end);
         }

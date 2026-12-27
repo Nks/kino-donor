@@ -2783,6 +2783,23 @@ fn films_of_a_missing_library_leave_when_the_grace_time_ends() {
     assert!(agent.stays_at(3), "{} passes", agent.passes());
 }
 
+#[test]
+fn library_that_was_never_there_does_not_hurry_the_next_scan() {
+    let (_temp, movies, tv, state_path) = fixture();
+    write_sparse(&movies.join("a.mkv"), BIG);
+    let agent = Running::start(checking_every_second(
+        (&movies, &tv, &state_path),
+        |config| config.root_missing_grace = Duration::from_secs(5),
+    ));
+    std::thread::sleep(Duration::from_millis(5_200));
+    std::fs::remove_dir_all(&movies).unwrap();
+    assert!(agent.reaches(2));
+    assert_eq!(published_paths(&state_path), vec!["a.mkv"]);
+    assert!(agent.reaches(3));
+    assert!(published_paths(&state_path).is_empty());
+    assert!(agent.stays_at(3), "{} passes", agent.passes());
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn folders_that_go_on_failing_start_no_full_scan() {
