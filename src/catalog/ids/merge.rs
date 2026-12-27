@@ -1,5 +1,9 @@
+use std::borrow::Borrow;
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::hash::{Hash, Hasher};
 use std::path::{Component, Path};
+use std::sync::Arc;
 
 use crate::types::ProviderIds;
 
@@ -10,14 +14,56 @@ const VIDEO_BYTES: usize = 288;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderIndexEntry {
-    pub ids: ProviderIds,
+    pub ids: Arc<ProviderIds>,
     pub size: Option<u64>,
 }
 
+/// The end of a path. The keys of one video share its text.
+#[derive(Debug, Clone)]
+pub struct Key {
+    path: Arc<str>,
+    start: usize,
+}
+
+impl Key {
+    fn as_str(&self) -> &str {
+        self.path.get(self.start..).unwrap_or_default()
+    }
+}
+
+impl From<&str> for Key {
+    fn from(path: &str) -> Self {
+        Self {
+            path: path.into(),
+            start: 0,
+        }
+    }
+}
+
+impl Borrow<str> for Key {
+    fn borrow(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl Hash for Key {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_str().hash(state);
+    }
+}
+
+impl PartialEq for Key {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for Key {}
+
 #[derive(Debug, Clone, Default)]
 pub struct ProviderIndex {
-    by_path: HashMap<String, Option<ProviderIndexEntry>>,
-    by_base: HashMap<String, Option<ProviderIndexEntry>>,
+    by_path: HashMap<Key, Option<ProviderIndexEntry>>,
+    by_base: HashMap<Key, Option<ProviderIndexEntry>>,
 }
 
 impl ProviderIndex {
@@ -27,8 +73,8 @@ impl ProviderIndex {
 
     pub fn add_path(
         &mut self,
-        key: &str,
-        ids: &ProviderIds,
+        key: Key,
+        ids: &Arc<ProviderIds>,
         size: Option<u64>,
         strict_single: bool,
     ) {
@@ -37,8 +83,8 @@ impl ProviderIndex {
 
     pub fn add_base(
         &mut self,
-        key: &str,
-        ids: &ProviderIds,
+        key: Key,
+        ids: &Arc<ProviderIds>,
         size: Option<u64>,
         strict_single: bool,
     ) {
@@ -46,31 +92,36 @@ impl ProviderIndex {
     }
 
     /// Returns about how much memory the video takes.
-    pub fn add_video(&mut self, path: &str, ids: &ProviderIds, size: Option<u64>) -> usize {
+    pub fn add_video(&mut self, path: &str, ids: &Arc<ProviderIds>, size: Option<u64>) -> usize {
         let (triple, pair, base) = path_suffix_keys(path);
-        self.add_path(&triple, ids, size, false);
+        let whole = Key::from(triple.as_str());
+        let end = |part: &str| Key {
+            start: triple.len() - part.len(),
+            ..whole.clone()
+        };
         if !pair.is_empty() && pair != triple {
-            self.add_path(&pair, ids, size, false);
+            self.add_path(end(&pair), ids, size, false);
         }
-        self.add_base(&base, ids, size, true);
+        self.add_base(end(&base), ids, size, true);
+        self.add_path(whole, ids, size, false);
         VIDEO_BYTES + triple.len()
     }
 
     pub fn lookup(&self, path: &str, size: u64) -> Option<ProviderIds> {
         let (triple, pair, base) = path_suffix_keys(path);
-        if let Some(entry) = self.by_path.get(&triple).and_then(Option::as_ref) {
-            return Some(entry.ids.clone());
+        if let Some(entry) = self.by_path.get(triple.as_str()).and_then(Option::as_ref) {
+            return Some(ProviderIds::clone(&entry.ids));
         }
         if size > 0 {
-            if let Some(entry) = self.by_path.get(&pair).and_then(Option::as_ref)
+            if let Some(entry) = self.by_path.get(pair.as_str()).and_then(Option::as_ref)
                 && entry.size == Some(size)
             {
-                return Some(entry.ids.clone());
+                return Some(ProviderIds::clone(&entry.ids));
             }
-            if let Some(entry) = self.by_base.get(&base).and_then(Option::as_ref)
+            if let Some(entry) = self.by_base.get(base.as_str()).and_then(Option::as_ref)
                 && entry.size == Some(size)
             {
-                return Some(entry.ids.clone());
+                return Some(ProviderIds::clone(&entry.ids));
             }
         }
         None
@@ -150,36 +201,33 @@ pub fn path_suffix_keys(file_path: &str) -> (String, String, String) {
 }
 
 fn add_unique(
-    store: &mut HashMap<String, Option<ProviderIndexEntry>>,
-    key: &str,
-    ids: &ProviderIds,
+    store: &mut HashMap<Key, Option<ProviderIndexEntry>>,
+    key: Key,
+    ids: &Arc<ProviderIds>,
     size: Option<u64>,
     strict_single: bool,
 ) {
-    if key.is_empty() {
+    if key.as_str().is_empty() {
         return;
     }
     let size = size.filter(|value| *value > 0);
-    if !store.contains_key(key) {
-        store.insert(
-            key.to_owned(),
-            Some(ProviderIndexEntry {
-                ids: ids.clone(),
+    match store.entry(key) {
+        Entry::Vacant(free) => {
+            free.insert(Some(ProviderIndexEntry {
+                ids: Arc::clone(ids),
                 size,
-            }),
-        );
-        return;
-    }
-    let conflict = match store.get(key) {
-        Some(Some(existing)) => {
-            strict_single
-                || existing.ids.ne(ids)
-                || (size.is_some() && existing.size.is_some() && existing.size != size)
+            }));
         }
-        _ => false,
-    };
-    if conflict {
-        store.insert(key.to_owned(), None);
+        Entry::Occupied(mut taken) => {
+            let conflict = taken.get().as_ref().is_some_and(|existing| {
+                strict_single
+                    || existing.ids != *ids
+                    || (size.is_some() && existing.size.is_some() && existing.size != size)
+            });
+            if conflict {
+                taken.insert(None);
+            }
+        }
     }
 }
 

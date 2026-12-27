@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use super::database::{self, Database};
@@ -40,7 +41,7 @@ pub fn load_with_timeout(path: &Path, timeout: Duration) -> Option<ProviderIndex
 
 fn collect(database: &mut Database) -> Result<ProviderIndex, Unread> {
     let mut index = ProviderIndex::new();
-    let mut providers: HashMap<String, ProviderIds> = HashMap::new();
+    let mut providers: HashMap<String, Arc<ProviderIds>> = HashMap::new();
 
     database.for_each_row(PROVIDERS, |row| {
         let item_id = database::text(row, 0)??;
@@ -54,7 +55,7 @@ fn collect(database: &mut Database) -> Result<ProviderIndex, Unread> {
             return None;
         }
         let known = providers.contains_key(item_id);
-        let ids = providers.entry(item_id.to_owned()).or_default();
+        let ids = Arc::make_mut(providers.entry(item_id.to_owned()).or_default());
         let number = match provider {
             "imdb" => &mut ids.imdb,
             "tmdb" => &mut ids.tmdb,
