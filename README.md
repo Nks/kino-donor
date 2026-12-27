@@ -14,7 +14,7 @@ Add the flake to your inputs and include `kino-donor` in the arguments to your
 `outputs` function.
 
 ```nix
-inputs.kino-donor.url = "github:GaMeRaM/kino-donor/feat/nix-flake";
+inputs.kino-donor.url = "github:Nks/kino-donor";
 ```
 
 For a service that starts at boot, add the module and its configuration to
