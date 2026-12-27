@@ -21,7 +21,7 @@ This is the complete list. You need only the token and your two folders; the res
 | `HUB_RELAY` | none | Name or address of a relay, such as `relay` or `relay:443`. The agent then connects only to the relay and stays with the hub in `HUB_URL`. The port is the port of the hub if you leave it out. |
 | `ALLOW_INSECURE_HTTP` | `false` | Allows an `http://` hub, for tests. The token is then sent without encryption. |
 
-The command `relay` is the other end of `HUB_RELAY`, see [paranoid mode](paranoid.md). It passes connections on to the hub in `HUB_URL` and to nothing else. It needs no token and no films, and it cannot read what it passes on, because the encryption goes from the agent to the hub. It takes 64 connections at the same time, enough for one agent.
+The command `relay` is the other end of `HUB_RELAY`, see [paranoid mode](paranoid.md). It passes connections on to the hub in `HUB_URL` and to nothing else. It needs no token and no films, and it cannot read what it passes on, because the encryption goes from the agent to the hub. It takes 64 connections at the same time. That is enough for one agent with `MAX_ACTIVE_TRANSFERS` up to 50 and the default `POOL_SIZE` and `MAX_SUB_EXTRACTIONS`.
 
 ## Limits
 
@@ -30,7 +30,7 @@ The command `relay` is the other end of `HUB_RELAY`, see [paranoid mode](paranoi
 | `PLEDGED_MBPS` | `300` | Speed that you promise to the hub, and the speed limit. `0` means no limit. |
 | `RATE_LIMIT_MBPS`, `MAX_MBPS` | none | Old names, used when `PLEDGED_MBPS` is not set. `compose.yaml` always sets it. |
 | `RATE_LIMIT_ENABLED` | `true` | `false` removes the speed limit. |
-| `MAX_ACTIVE_TRANSFERS` | `8` | Video streams at the same time, at least 1. |
+| `MAX_ACTIVE_TRANSFERS` | `8` | Video streams at the same time, at least 1. Each stream counts as a process for `pids_limit` in `compose.yaml`: raise it too for many more than 50. |
 | `MAX_SUB_EXTRACTIONS` | `2` | Subtitle requests at the same time, at least 1. |
 | `TRANSFER_SEMAPHORE_TIMEOUT_SEC` | `2` | How long a request waits for a free place before the answer "busy". At least 0.1. |
 | `DAILY_LIMIT_GB` | `0` | Traffic per day in GB (10^9 bytes). `0` means no limit. |
