@@ -106,6 +106,14 @@ Scans that start this way keep 5 minutes distance, so many new films share one s
 
 If the database cannot be read, the log says so once, the timed scans go on, and the films keep the numbers from the last list. A film that was replaced by one with another size does not keep them. If it was locked only during a scan, the agent scans again after 5 minutes. It waits twice as long after each further failure.
 
+A database is a file that another program writes, so the agent sets limits:
+
+- It reads for about 30 seconds at most. After a read that was too slow it leaves this database alone for 10 minutes.
+- It keeps about 160 MB of numbers and paths in memory at most. 200,000 films need about 100 MB.
+- It reads only normal files and plain tables, and leaves out values that are no film numbers.
+
+If a limit is reached, the log says which one.
+
 A film that was written to in the hour before a scan may still be copied. The agent looks at it every 5 minutes, and scans again when it has stopped changing. So the right size is on the list 5 to 10 minutes after the copy has ended, also if the copy stood still for up to an hour. After a longer stop the next timed scan finds it. A recording starts no scans while it runs.
 
 ### Webhooks

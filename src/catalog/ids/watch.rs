@@ -1,3 +1,4 @@
+use std::fmt;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -12,16 +13,34 @@ pub struct Fingerprint {
     pub outdated: bool,
 }
 
+/// Why a database could not be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unread {
+    Broken,
+    TooSlow,
+    TooLarge,
+}
+
+impl fmt::Display for Unread {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Broken => "missing, locked, damaged or of an unknown kind",
+            Self::TooSlow => "reading it took too long and was stopped",
+            Self::TooLarge => "reading it needs more memory than the agent allows",
+        })
+    }
+}
+
 type FileMark = (u64, u64, i64, i64);
 
 struct Database {
     name: &'static str,
     path: PathBuf,
-    read: fn(&Path) -> Option<Fingerprint>,
+    read: fn(&Path) -> Result<Fingerprint, Unread>,
     marks: [Option<FileMark>; 2],
     current: Option<u64>,
     at_last_pass: Option<u64>,
-    broken: bool,
+    unread: Option<Unread>,
     told_outdated: bool,
 }
 
@@ -29,7 +48,7 @@ impl Database {
     fn new(
         name: &'static str,
         path: &Option<PathBuf>,
-        read: fn(&Path) -> Option<Fingerprint>,
+        read: fn(&Path) -> Result<Fingerprint, Unread>,
     ) -> Option<Self> {
         Some(Self {
             name,
@@ -38,7 +57,7 @@ impl Database {
             marks: [None; 2],
             current: None,
             at_last_pass: None,
-            broken: false,
+            unread: None,
             told_outdated: false,
         })
     }
@@ -50,19 +69,19 @@ impl Database {
         }
         self.marks = marks;
         let read = (self.read)(&self.path);
-        self.current = read.map(|read| read.sum);
+        self.current = read.ok().map(|read| read.sum);
         let (name, path) = (self.name, self.path.display());
-        if read.is_none() != self.broken {
-            self.broken = read.is_none();
-            if self.broken {
+        if read.err() != self.unread {
+            self.unread = read.err();
+            if let Some(reason) = self.unread {
                 warn!(
-                    "{name} {path} cannot be read: missing, locked, damaged or of an unknown kind; until it can, only the timed scans find new films"
+                    "{name} {path} cannot be read: {reason}; until it can, only the timed scans find new films"
                 );
             } else {
                 info!("{name} {path} can be read again");
             }
         }
-        if read.is_some_and(|read| read.outdated) && !self.told_outdated {
+        if read.is_ok_and(|read| read.outdated) && !self.told_outdated {
             self.told_outdated = true;
             warn!(
                 "{name} {path}: the newest entries, in the file that ends with -wal, cannot be read; new films are noticed later"
@@ -160,10 +179,10 @@ mod tests {
 
     static READS: AtomicU64 = AtomicU64::new(0);
 
-    fn count_read(path: &Path) -> Option<Fingerprint> {
+    fn count_read(path: &Path) -> Result<Fingerprint, Unread> {
         READS.fetch_add(1, Ordering::SeqCst);
-        let sum = fs::read(path).ok()?.len() as u64;
-        Some(Fingerprint {
+        let sum = fs::read(path).map_err(|_| Unread::Broken)?.len() as u64;
+        Ok(Fingerprint {
             sum,
             outdated: false,
         })

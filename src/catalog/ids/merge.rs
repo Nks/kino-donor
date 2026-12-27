@@ -3,6 +3,11 @@ use std::path::{Component, Path};
 
 use crate::types::ProviderIds;
 
+/// Rough sizes of what a load keeps, with the room that a growing map takes for itself.
+pub const ENTRY_BYTES: usize = 56;
+pub const IDS_BYTES: usize = 160;
+const VIDEO_BYTES: usize = 288;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderIndexEntry {
     pub ids: ProviderIds,
@@ -40,13 +45,15 @@ impl ProviderIndex {
         add_unique(&mut self.by_base, key, ids, size, strict_single);
     }
 
-    pub fn add_video(&mut self, path: &str, ids: &ProviderIds, size: Option<u64>) {
+    /// Returns about how much memory the video takes.
+    pub fn add_video(&mut self, path: &str, ids: &ProviderIds, size: Option<u64>) -> usize {
         let (triple, pair, base) = path_suffix_keys(path);
         self.add_path(&triple, ids, size, false);
         if !pair.is_empty() && pair != triple {
             self.add_path(&pair, ids, size, false);
         }
         self.add_base(&base, ids, size, true);
+        VIDEO_BYTES + triple.len()
     }
 
     pub fn lookup(&self, path: &str, size: u64) -> Option<ProviderIds> {

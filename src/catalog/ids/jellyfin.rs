@@ -2,10 +2,10 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::time::Duration;
 
-use super::database;
-use super::merge::ProviderIndex;
+use super::database::{self, Database};
+use super::merge::{IDS_BYTES, ProviderIndex};
 use super::nfo::{valid_imdb, valid_numeric};
-use super::watch::Fingerprint;
+use super::watch::{Fingerprint, Unread};
 use crate::types::ProviderIds;
 
 const PROVIDERS: &[&str] = &[concat!(
@@ -24,8 +24,10 @@ const BASE_ITEMS: &[&str] = &[
     "SELECT Id, Type, Path, SeriesId, 0 FROM BaseItems WHERE IsVirtualItem=0 AND Path IS NOT NULL AND Type IN ('MediaBrowser.Controller.Entities.Movies.Movie','MediaBrowser.Controller.Entities.TV.Episode')",
 ];
 
-pub fn fingerprint(path: &Path) -> Option<Fingerprint> {
-    database::fingerprint(path, &[PROVIDERS, BASE_ITEMS])
+const TABLES: &[&str] = &["BaseItems", "BaseItemProviders"];
+
+pub fn fingerprint(path: &Path) -> Result<Fingerprint, Unread> {
+    database::fingerprint(path, TABLES, &[PROVIDERS, BASE_ITEMS])
 }
 
 pub fn load(path: &Path) -> Option<ProviderIndex> {
@@ -33,11 +35,14 @@ pub fn load(path: &Path) -> Option<ProviderIndex> {
 }
 
 pub fn load_with_timeout(path: &Path, timeout: Duration) -> Option<ProviderIndex> {
-    let connection = database::open_database(path, timeout)?.connection;
+    database::load(path, timeout, TABLES, collect)
+}
+
+fn collect(database: &mut Database) -> Result<ProviderIndex, Unread> {
     let mut index = ProviderIndex::new();
     let mut providers: HashMap<String, ProviderIds> = HashMap::new();
 
-    database::for_each_row(&connection, PROVIDERS, |row| {
+    database.for_each_row(PROVIDERS, |row| {
         let item_id = database::text(row, 0)??;
         let provider = database::text(row, 1)??;
         let value = database::text(row, 2)??;
@@ -48,6 +53,7 @@ pub fn load_with_timeout(path: &Path, timeout: Duration) -> Option<ProviderIndex
         if !valid {
             return None;
         }
+        let known = providers.contains_key(item_id);
         let ids = providers.entry(item_id.to_owned()).or_default();
         let number = match provider {
             "imdb" => &mut ids.imdb,
@@ -55,47 +61,19 @@ pub fn load_with_timeout(path: &Path, timeout: Duration) -> Option<ProviderIndex
             _ => &mut ids.tvdb,
         };
         *number = Some(value.to_owned());
-        Some(())
+        (!known).then_some(IDS_BYTES + item_id.len())
     })?;
-    database::for_each_row(&connection, BASE_ITEMS, |row| {
-        add_base_item(
-            &mut index,
-            &providers,
-            database::text(row, 0)??,
-            database::text(row, 1)??,
-            database::text(row, 2)??,
-            database::text(row, 3)?,
-            u64::try_from(database::integer(row, 4)??).ok(),
-        );
-        Some(())
+    database.for_each_row(BASE_ITEMS, |row| {
+        let id = database::text(row, 0)??;
+        let item_type = database::text(row, 1)??;
+        let file = database::text(row, 2)??;
+        let series = database::text(row, 3)?.filter(|series| !series.is_empty());
+        let size = u64::try_from(database::integer(row, 4)??).ok();
+        let owner = series.filter(|_| item_type.ends_with(".Episode"));
+        let ids = providers.get(owner.unwrap_or(id))?;
+        Some(index.add_video(file, ids, size))
     })?;
-    Some(index)
-}
-
-fn add_base_item(
-    index: &mut ProviderIndex,
-    providers: &HashMap<String, ProviderIds>,
-    id: &str,
-    item_type: &str,
-    file: &str,
-    series_id: Option<&str>,
-    size: Option<u64>,
-) {
-    let ids = if item_type.ends_with(".Episode") {
-        match series_id {
-            Some(series) if !series.is_empty() => providers.get(series),
-            _ => providers.get(id),
-        }
-    } else {
-        providers.get(id)
-    };
-    let Some(ids) = ids else {
-        return;
-    };
-    if ids.is_empty() {
-        return;
-    }
-    index.add_video(file, ids, size);
+    Ok(index)
 }
 
 #[cfg(test)]

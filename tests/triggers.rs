@@ -799,6 +799,6 @@ fn the_plex_fingerprint_follows_films_and_numbers_only() {
     server
         .execute_batch("ALTER TABLE media_parts DROP COLUMN size;")
         .unwrap();
-    assert!(plex::fingerprint(&path).is_some());
-    assert!(jellyfin::fingerprint(&path).is_none());
+    assert!(plex::fingerprint(&path).is_ok());
+    assert!(jellyfin::fingerprint(&path).is_err());
 }
