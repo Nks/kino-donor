@@ -17,6 +17,7 @@ use crate::hub::tunnel::TlsSetup;
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(8);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(20);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+// For each partly sent buffer, not for the upload: a hub that stops reading is left after 3 minutes.
 const UPLOAD_WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 
@@ -44,6 +45,12 @@ impl fmt::Debug for HubClient {
 
 impl HubClient {
     pub fn new(cfg: &Config, tls: &TlsSetup) -> Self {
+        Self::with_write_timeout(cfg, tls, UPLOAD_WRITE_TIMEOUT)
+    }
+
+    #[doc(hidden)]
+    pub fn with_write_timeout(cfg: &Config, tls: &TlsSetup, write_timeout: Duration) -> Self {
+        let agent = |reply, global| build_agent(cfg, tls, write_timeout, reply, global);
         Self {
             hub: cfg.hub.clone(),
             relayed: cfg.hub_relay.is_some(),
@@ -51,8 +58,8 @@ impl HubClient {
             switch_refused: std::sync::Once::new(),
             token: Secret::from(cfg.token.expose()),
             interrupted: Arc::new(|| false),
-            health_agent: build_agent(cfg, tls, HEALTH_TIMEOUT, Some(HEALTH_TIMEOUT)),
-            heartbeat_agent: build_agent(cfg, tls, HEARTBEAT_TIMEOUT, None),
+            health_agent: agent(HEALTH_TIMEOUT, Some(HEALTH_TIMEOUT)),
+            heartbeat_agent: agent(HEARTBEAT_TIMEOUT, None),
         }
     }
 
@@ -254,6 +261,7 @@ impl Resolver for HubResolver {
 fn build_agent(
     cfg: &Config,
     tls: &TlsSetup,
+    write_timeout: Duration,
     reply_timeout: Duration,
     global_timeout: Option<Duration>,
 ) -> ureq::Agent {
@@ -277,7 +285,7 @@ fn build_agent(
         .timeout_connect(Some(CONNECT_TIMEOUT))
         .timeout_send_request(Some(reply_timeout))
         .timeout_send_body(None)
-        .timeout_per_write(Some(UPLOAD_WRITE_TIMEOUT))
+        .timeout_per_write(Some(write_timeout))
         .timeout_recv_response(Some(reply_timeout))
         .timeout_recv_body(Some(reply_timeout))
         .timeout_per_read(Some(reply_timeout))
