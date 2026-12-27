@@ -452,10 +452,9 @@ fn apply_landlock(
     let policy = crate::landlock::Policy {
         read: libraries.to_vec(),
         execute,
-        write: out_dir.map(Path::to_path_buf).into_iter().collect(),
         ..Default::default()
     };
-    crate::landlock::enforce(&policy, mode)
+    crate::landlock::enforce_with_output(&policy, out_dir, mode)
         .map(|_| ())
         .map_err(|error| error.to_string())
 }
