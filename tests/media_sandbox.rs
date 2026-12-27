@@ -10,6 +10,7 @@
 use std::ffi::OsString;
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Barrier, Once};
 use std::time::{Duration, Instant};
 
@@ -573,6 +574,51 @@ fn a_running_child_ends_when_the_agent_is_stopped_or_blocked() {
     assert_eq!(result, Err(ChildError::Stopped));
     assert!(started.elapsed() < Duration::from_secs(5));
     assert!(!is_running());
+}
+
+#[test]
+fn the_readers_of_a_silent_child_sleep_until_it_writes() {
+    let (_dir, input) = write_input(b"");
+    let slot = media_slot(&|| false, None).unwrap();
+    let wake_ups = || -> u64 {
+        std::fs::read_dir("/proc/self/task")
+            .unwrap()
+            .flatten()
+            .filter_map(|task| std::fs::read_to_string(task.path().join("status")).ok())
+            .filter(|status| status.starts_with("Name:\tsandbox-std"))
+            .filter_map(|status| {
+                let line = status
+                    .lines()
+                    .find(|line| line.starts_with("voluntary_ctxt_switches"))?;
+                line.split_whitespace().nth(1)?.parse::<u64>().ok()
+            })
+            .sum()
+    };
+    let most = AtomicU64::new(0);
+    let done = AtomicBool::new(false);
+    let output = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !done.load(Ordering::Relaxed) {
+                most.fetch_max(wake_ups(), Ordering::Relaxed);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let output = run_child_in(
+            &slot,
+            Path::new("/usr/bin/python3"),
+            &["-c", "import time; time.sleep(2); print('late')"],
+            input,
+            Duration::from_secs(10),
+            1024,
+            Limits::default(),
+        );
+        done.store(true, Ordering::Relaxed);
+        output
+    })
+    .unwrap();
+    assert_eq!(output.stdout, b"late\n");
+    let most = most.load(Ordering::Relaxed);
+    assert!((1..=20).contains(&most), "{most} wake-ups");
 }
 
 #[test]

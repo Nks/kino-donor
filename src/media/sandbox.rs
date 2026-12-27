@@ -12,6 +12,8 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::io::Errno;
 use rustix::process::{Resource, Rlimit, setrlimit};
 use rustix::rand::GetRandomFlags;
 
@@ -381,6 +383,18 @@ fn set_limit(resource: Resource, value: u64) -> Result<(), rustix::io::Errno> {
     )
 }
 
+fn wait_for_data(pipe: &impl AsFd, deadline: Instant) -> bool {
+    let left = deadline.saturating_duration_since(Instant::now());
+    let Ok(limit) = Timespec::try_from(left) else {
+        return false;
+    };
+    !left.is_zero()
+        && matches!(
+            poll(&mut [PollFd::new(pipe, PollFlags::IN)], Some(&limit)),
+            Ok(_) | Err(Errno::INTR)
+        )
+}
+
 fn read_stdout(
     mut pipe: ChildStdout,
     max_stdout: usize,
@@ -402,10 +416,9 @@ fn read_stdout(
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                if Instant::now() >= deadline {
+                if !wait_for_data(&pipe, deadline) {
                     break;
                 }
-                thread::sleep(Duration::from_millis(5));
             }
             Err(_) => break,
         }
@@ -430,10 +443,9 @@ fn read_stderr(mut pipe: ChildStderr, deadline: Instant) -> Vec<u8> {
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                if Instant::now() >= deadline {
+                if !wait_for_data(&pipe, deadline) {
                     break;
                 }
-                thread::sleep(Duration::from_millis(5));
             }
             Err(_) => break,
         }
