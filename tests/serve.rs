@@ -474,6 +474,21 @@ fn serve_permits_timeout_and_raii_release() {
 }
 
 #[test]
+fn serve_permits_request_waits_until_one_is_free() {
+    let permits = Permits::new(1);
+    let held = permits.acquire(Duration::ZERO).unwrap();
+    let (answer, answers) = std::sync::mpsc::channel();
+    let waiting = permits.clone();
+    thread::spawn(move || {
+        let permit = waiting.acquire(Duration::from_secs(60));
+        answer.send(permit.is_some()).unwrap();
+    });
+    assert!(answers.recv_timeout(Duration::from_millis(200)).is_err());
+    drop(held);
+    assert!(answers.recv_timeout(Duration::from_secs(30)).unwrap());
+}
+
+#[test]
 fn serve_rate_stop_interrupts_wait() {
     let _guard = RATE_TEST_LOCK.lock().unwrap();
     let limiter = RateLimiter::new(1.0, true);
