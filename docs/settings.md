@@ -51,7 +51,7 @@ When a traffic limit is reached or the hours end, the agent stops all streams an
 | `MOVIES_DIR` | `/media/movies` | Folder with films inside the container. |
 | `TV_DIR` | `/media/tv` | Folder with series inside the container. |
 | `EXCLUDE_DIRS` | empty | Names or paths that are not published, separated by commas, such as `Private,/Family/Videos`. Capital letters do not matter. |
-| `ROOT_MISSING_GRACE_SEC` | `21600` | How long the last list is kept when a media folder disappears while the agent runs. If the folder is missing at the start, its films leave the list. |
+| `ROOT_MISSING_GRACE_SEC` | `21600` | How long the last list is kept when a media folder disappears while the agent runs. This also counts for films in a folder that a disk error makes unreadable. A film that you delete, or a folder without the right to read it, leaves the list with the next scan. If the media folder is missing at the start, its films leave the list. |
 | `PLEX_DB` | none | Plex database, read to find film numbers. |
 | `JELLYFIN_DB` | none | Jellyfin database, read to find film numbers. |
 

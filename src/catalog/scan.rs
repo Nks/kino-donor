@@ -70,6 +70,7 @@ pub struct Walk {
     pub files: Vec<WalkedFile>,
     pub dirs: Vec<ScannedDir>,
     pub unreadable_dirs: HashSet<String>,
+    pub vanished: HashSet<String>,
     pub recent: Vec<(String, i64)>,
     pub counts: WalkCounts,
 }
@@ -158,6 +159,7 @@ struct WalkState<'a> {
     files: Vec<WalkedFile>,
     dirs: Vec<ScannedDir>,
     unreadable_dirs: HashSet<String>,
+    vanished: HashSet<String>,
     recent: Vec<(String, i64)>,
     unreadable_parents: HashSet<String>,
     counts: WalkCounts,
@@ -176,6 +178,7 @@ struct Pass {
     failed_before: Vec<(Kind, String)>,
     last_failed_before: Option<Instant>,
     unopened: Vec<(Kind, String, Entry)>,
+    losing: HashSet<Kind>,
     summary: ScanSummary,
 }
 
@@ -204,10 +207,12 @@ enum Checked {
 }
 
 enum LateState {
+    Unchanged,
     Present,
     Hidden,
     Gone,
-    Unknown,
+    Refused,
+    Failed,
 }
 
 struct LateCheck<'a> {
@@ -232,7 +237,7 @@ impl<'a> LateCheck<'a> {
             return LateState::Hidden;
         }
         let Some(root) = self.root.as_ref() else {
-            return LateState::Unknown;
+            return LateState::Failed;
         };
         let path = Path::new(rel);
         match canonical_relative(root, path) {
@@ -246,10 +251,42 @@ impl<'a> LateCheck<'a> {
                 }
                 LateState::Present
             }
-            None => match root.dir().metadata(path) {
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => LateState::Gone,
-                _ => LateState::Unknown,
+            None => match root.dir().metadata(path).map_err(|error| error.kind()) {
+                Err(std::io::ErrorKind::NotFound) => LateState::Gone,
+                Ok(_) | Err(std::io::ErrorKind::PermissionDenied) => LateState::Refused,
+                Err(_) => LateState::Failed,
             },
+        }
+    }
+
+    fn missed_film(&mut self, rel: &str, entry: &Entry) -> LateState {
+        let state = self.film(rel, entry.size);
+        let (LateState::Present, Some(root)) = (&state, self.root.as_deref()) else {
+            return state;
+        };
+        let folder = Path::new(rel).parent().unwrap_or(Path::new(""));
+        let unlisted = folder
+            .ancestors()
+            .filter(|dir| {
+                dir.to_str()
+                    .is_some_and(|dir| self.unreadable_dirs.contains(dir))
+            })
+            .find_map(|dir| list_error(root, dir));
+        match unlisted {
+            Some(std::io::ErrorKind::PermissionDenied) => return LateState::Refused,
+            Some(_) => return LateState::Failed,
+            None => {}
+        }
+        let in_place = folder.as_os_str().is_empty()
+            || canonical_relative(root, folder).is_some_and(|resolved| resolved == folder);
+        match root.open_file(rel) {
+            Ok(opened)
+                if in_place && (opened.size, opened.mtime_ns) == (entry.size, entry.mtime_ns) =>
+            {
+                LateState::Unchanged
+            }
+            Ok(_) | Err(FsError::NotFound | FsError::NotAllowed) => LateState::Present,
+            Err(_) => LateState::Failed,
         }
     }
 
@@ -599,6 +636,8 @@ impl Scanner {
         let mut recent = HashMap::new();
         let mut plan = CatalogPlan::new(&self.ctx.state);
         let mut any_root = false;
+        let mut walked_kinds = Vec::new();
+        let mut missed = Vec::new();
 
         for kind in Kind::ALL {
             let root = self.ctx.roots.get(kind);
@@ -622,6 +661,11 @@ impl Scanner {
                 for rel in walked.unreadable_dirs.iter() {
                     dirs.insert(encode_dir_key(kind, rel), UNREADABLE_MTIME);
                 }
+                for rel in walked.vanished.iter() {
+                    if root.dir().symlink_metadata(rel).is_ok() {
+                        dirs.insert(encode_dir_key(kind, rel), UNREADABLE_MTIME);
+                    }
+                }
             }
             let mut files = walked.files;
             let Some(root) = root.as_deref().filter(|_| !files.is_empty()) else {
@@ -637,6 +681,12 @@ impl Scanner {
                     &walked.unreadable_dirs,
                     &mut first_missing,
                 );
+                let Some(kept) = kept else {
+                    walked_kinds.push(kind);
+                    let missed = films_except(&previous_index, kind, &[]);
+                    pass.unopened.extend(self.not_gone(&env_rules, missed));
+                    continue;
+                };
                 if kept.is_empty() {
                     continue;
                 }
@@ -655,9 +705,10 @@ impl Scanner {
                 }
                 continue;
             };
-            first_missing.remove(&kind);
+            walked_kinds.push(kind);
             read_kinds.insert(kind);
             files.sort_unstable_by(|left, right| left.rel.cmp(&right.rel));
+            missed.extend(films_except(&previous_index, kind, &files));
             for file in files {
                 if self.ctx.stop.is_set() {
                     pass.summary.aborted = true;
@@ -722,11 +773,27 @@ impl Scanner {
             return pass.summary;
         }
         let changed = self.dirs_changed(&dirs);
+        pass.unopened.extend(if changed {
+            missed
+        } else {
+            self.not_gone(&env_rules, missed)
+        });
         if changed || !pass.unopened.is_empty() {
-            self.settle_plan(&mut pass, &mut plan, &previous_index, &env_rules);
+            self.settle_plan(
+                &mut pass,
+                &mut plan,
+                &previous_index,
+                &env_rules,
+                &mut first_missing,
+            );
             if self.ctx.stop.is_set() {
                 pass.summary.aborted = true;
                 return pass.summary;
+            }
+        }
+        for kind in walked_kinds {
+            if !pass.losing.contains(&kind) {
+                first_missing.remove(&kind);
             }
         }
         pass.summary.changed_meanwhile = !completed && changed;
@@ -829,7 +896,14 @@ impl Scanner {
             }
         }
         if self.mtime_changed() || !pass.unopened.is_empty() {
-            self.settle_plan(&mut pass, &mut plan, &previous_index, &env_rules);
+            let mut first_missing = lock(&self.state).first_missing.clone();
+            self.settle_plan(
+                &mut pass,
+                &mut plan,
+                &previous_index,
+                &env_rules,
+                &mut first_missing,
+            );
             if self.ctx.stop.is_set() {
                 pass.summary.aborted = true;
                 return pass.summary;
@@ -1228,7 +1302,7 @@ impl Scanner {
         root: Option<&MediaRoot>,
         unreadable_dirs: &HashSet<String>,
         first_missing: &mut HashMap<Kind, Instant>,
-    ) -> Vec<Entry> {
+    ) -> Option<Vec<Entry>> {
         let grace = self.ctx.config.root_missing_grace;
         let env_rules = parse_env(&self.ctx.config.exclude_dirs);
         let mut state = new_walk_state(&env_rules);
@@ -1245,8 +1319,7 @@ impl Scanner {
             || grace.is_zero()
             || readable.is_some_and(|root| holds_video(root, &mut PathBuf::new(), 0))
         {
-            first_missing.remove(&kind);
-            return Vec::new();
+            return None;
         }
         let since = *first_missing.entry(kind).or_insert_with(|| {
             warn!(
@@ -1256,11 +1329,31 @@ impl Scanner {
             );
             Instant::now()
         });
-        if since.elapsed() < grace {
+        Some(if since.elapsed() < grace {
             kept
         } else {
             Vec::new()
+        })
+    }
+
+    fn not_gone(
+        &self,
+        env_rules: &[Rule],
+        mut films: Vec<(Kind, String, Entry)>,
+    ) -> Vec<(Kind, String, Entry)> {
+        for kind in Kind::ALL {
+            if films.iter().any(|(of, _, _)| *of == kind) {
+                let mut check = LateCheck::new(self.ctx.roots.get(kind), env_rules);
+                films.retain(|(of, rel, entry)| {
+                    *of != kind
+                        || matches!(
+                            check.missed_film(rel, entry),
+                            LateState::Unchanged | LateState::Failed
+                        )
+                });
+            }
         }
+        films
     }
 
     fn settle_plan(
@@ -1269,6 +1362,7 @@ impl Scanner {
         plan: &mut CatalogPlan<'_>,
         previous: &Index,
         env_rules: &[Rule],
+        first_missing: &mut HashMap<Kind, Instant>,
     ) {
         let unopened = std::mem::take(&mut pass.unopened);
         let mut left_out = HashSet::new();
@@ -1281,30 +1375,51 @@ impl Scanner {
                     return;
                 }
                 match check.film(rel, size) {
-                    LateState::Present => present = true,
+                    LateState::Unchanged | LateState::Present => present = true,
                     LateState::Hidden => {
                         left_out.insert((kind, rel.to_owned()));
                     }
                     LateState::Gone => gone.push((kind, rel.to_owned())),
-                    LateState::Unknown => {}
+                    LateState::Refused | LateState::Failed => {}
                 }
             });
+            let mut kept = Vec::new();
             let mut lost = Vec::new();
             for (_, rel, entry) in unopened.iter().filter(|(of, _, _)| *of == kind) {
-                match check.film(rel, entry.size) {
+                match check.missed_film(rel, entry) {
+                    LateState::Unchanged => {
+                        present = true;
+                        kept.push((rel, entry));
+                    }
                     LateState::Present => present = true,
                     LateState::Hidden => {}
-                    LateState::Gone | LateState::Unknown => lost.push((rel, entry)),
+                    LateState::Failed => lost.push((true, rel, entry)),
+                    LateState::Gone | LateState::Refused => lost.push((false, rel, entry)),
                 }
             }
             if present {
                 left_out.extend(gone);
-                continue;
+                lost.retain(|(failed, _, _)| *failed);
             }
-            if !lost.is_empty() && !pass.summary.roots_failed.contains(&kind) {
+            let grace = self.ctx.config.root_missing_grace;
+            if !lost.is_empty() && !grace.is_zero() {
+                pass.losing.insert(kind);
+                let since = *first_missing.entry(kind).or_insert_with(|| {
+                    warn!(
+                        "media root {} failed during the scan; keeping {} saved files for {grace:?}",
+                        kind.as_str(),
+                        lost.len()
+                    );
+                    Instant::now()
+                });
+                if since.elapsed() < grace {
+                    kept.extend(lost.into_iter().map(|(_, rel, entry)| (rel, entry)));
+                }
+            }
+            if !kept.is_empty() && !pass.summary.roots_failed.contains(&kind) {
                 pass.summary.roots_failed.push(kind);
             }
-            for (rel, entry) in lost {
+            for (rel, entry) in kept {
                 pass.summary.preserved += 1;
                 if entry.probe_failed {
                     pass.failed_now.push((kind, rel.clone()));
@@ -1404,6 +1519,7 @@ fn walk_state(root: &MediaRoot, mut state: WalkState<'_>) -> Walk {
         files: state.files,
         dirs: state.dirs,
         unreadable_dirs: state.unreadable_dirs,
+        vanished: state.vanished,
         recent: state.recent,
         counts: state.counts,
     }
@@ -1429,22 +1545,14 @@ fn visit_dir(
     let metadata = match root.dir().metadata(dir_path) {
         Ok(metadata) => metadata,
         Err(error) => {
-            state.counts.scan_errors += 1;
-            state.exclude_dir(path, "cannot be read");
-            if error.kind() != std::io::ErrorKind::NotFound {
-                note_unreadable(state, &rel);
-            }
+            note_dir_error(state, path, &rel, &error, "cannot be read");
             return;
         }
     };
     let read_dir = match root.dir().read_dir(dir_path) {
         Ok(read_dir) => read_dir,
         Err(error) => {
-            state.counts.scan_errors += 1;
-            state.exclude_dir(path, "cannot be read");
-            if error.kind() != std::io::ErrorKind::NotFound {
-                note_unreadable(state, &rel);
-            }
+            note_dir_error(state, path, &rel, &error, "cannot be read");
             return;
         }
     };
@@ -1456,11 +1564,7 @@ fn visit_dir(
                 names.push(entry.file_name());
             }
             Err(error) => {
-                state.counts.scan_errors += 1;
-                state.exclude_dir(path, "cannot be read completely");
-                if error.kind() != std::io::ErrorKind::NotFound {
-                    note_unreadable(state, &rel);
-                }
+                note_dir_error(state, path, &rel, &error, "cannot be read completely");
             }
         }
     }
@@ -1518,7 +1622,9 @@ fn visit_entry(
         Err(error) => {
             state.counts.scan_errors += 1;
             state.exclude(path, "cannot be read");
-            if error.kind() != std::io::ErrorKind::NotFound {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                state.vanished.insert(path.to_string_lossy().into_owned());
+            } else {
                 note_unreadable_entry(state, path);
             }
             return;
@@ -1826,7 +1932,9 @@ fn path_changed(root: &MediaRoot, rel: &str, saved: i64) -> bool {
     let path = Path::new(if rel.is_empty() { "." } else { rel });
     if saved == UNREADABLE_MTIME {
         return match open_nonblocking(root, path) {
-            Ok(_) => true,
+            Ok(file) => {
+                !file.metadata().is_ok_and(|metadata| metadata.is_dir()) || can_list(root, path)
+            }
             Err(error) => {
                 error.kind() == std::io::ErrorKind::NotFound
                     && root.dir().symlink_metadata(path).is_err()
@@ -1916,8 +2024,39 @@ fn catalog_order(index: &Index) -> Vec<(Kind, &str, Entry)> {
     entries
 }
 
+fn films_except(previous: &Index, kind: Kind, found: &[WalkedFile]) -> Vec<(Kind, String, Entry)> {
+    let mut films: Vec<(Kind, String, Entry)> = previous
+        .iter()
+        .filter(|((of, rel), _)| {
+            *of == kind
+                && found
+                    .binary_search_by(|file| file.rel.as_str().cmp(rel))
+                    .is_err()
+        })
+        .map(|((_, rel), entry)| (kind, rel.to_string(), *entry))
+        .collect();
+    films.sort_unstable_by_key(|(_, _, entry)| entry.offset);
+    films
+}
+
 fn encode_dir_key(kind: Kind, rel: &str) -> String {
     format!("{}\u{0}{rel}", kind.as_str())
+}
+
+fn note_dir_error(
+    state: &mut WalkState<'_>,
+    path: &Path,
+    rel: &str,
+    error: &std::io::Error,
+    reason: &'static str,
+) {
+    state.counts.scan_errors += 1;
+    state.exclude_dir(path, reason);
+    if error.kind() == std::io::ErrorKind::NotFound {
+        state.vanished.insert(rel.to_owned());
+    } else {
+        note_unreadable(state, rel);
+    }
 }
 
 fn note_unreadable(state: &mut WalkState<'_>, rel: &str) {
@@ -1989,6 +2128,7 @@ fn new_walk_state(env_rules: &[Rule]) -> WalkState<'_> {
         files: Vec::new(),
         dirs: Vec::new(),
         unreadable_dirs: HashSet::new(),
+        vanished: HashSet::new(),
         recent: Vec::new(),
         unreadable_parents: HashSet::new(),
         counts: WalkCounts::default(),
@@ -1998,14 +2138,20 @@ fn new_walk_state(env_rules: &[Rule]) -> WalkState<'_> {
 }
 
 fn can_list(root: &MediaRoot, dir: &Path) -> bool {
+    list_error(root, dir).is_none()
+}
+
+fn list_error(root: &MediaRoot, dir: &Path) -> Option<std::io::ErrorKind> {
     let dir = if dir.as_os_str().is_empty() {
         Path::new(".")
     } else {
         dir
     };
-    root.dir()
-        .read_dir(dir)
-        .is_ok_and(|mut entries| entries.next().is_none_or(|entry| entry.is_ok()))
+    match root.dir().read_dir(dir) {
+        Ok(mut entries) => entries.next()?.err(),
+        Err(error) => Some(error),
+    }
+    .map(|error| error.kind())
 }
 
 fn kept_path_excluded(
