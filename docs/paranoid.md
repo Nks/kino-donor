@@ -174,7 +174,7 @@ With `PARANOID_MODE=true` the agent makes the same checks before it contacts the
 | --- | --- |
 | The process | Not root, no capabilities, no new rights, seccomp on. |
 | The files | The root file system, films and databases are read-only, there is no socket of Docker, Podman or containerd, and Landlock limits the files. |
-| Setup A | No route leaves the network. The first and the last address of the network, where Docker puts the host, do not answer. If a container has one of them, there is a `WARNING`. |
+| Setup A | No route leaves the network. The first and the last address of the network, where Docker puts the host, do not answer. If a container has one of them, there is a `WARNING`, or a `FAIL` if its name or the name of the agent is longer than 63 characters. |
 | Setup B | The way to every address of the hub is a VPN interface. No route leads past it to another network. The hub does not answer through any other interface. |
 
 A database and a webhook port give a `WARNING`, see [above](#databases-and-webhooks). Without Linux 6.7 there is a `WARNING` too, because Landlock then does not limit the TCP ports. In setup A the network itself does.
