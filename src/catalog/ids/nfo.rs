@@ -54,12 +54,15 @@ pub fn parse_provider_urls_only(text: &str) -> ProviderIds {
 }
 
 pub fn parse(text: &str) -> ProviderIds {
+    let lowered = text.to_ascii_lowercase();
     let mut out = ProviderIds::default();
     for tag in ["imdbid", "tmdbid", "tvdbid"] {
         let Some(regex) = dedicated_tag_regex(tag) else {
             continue;
         };
-        let Some(captures) = regex.captures(text) else {
+        let Some(captures) =
+            tagged_part(text, &lowered, &[tag]).and_then(|part| regex.captures(part))
+        else {
             continue;
         };
         let Some(raw) = captures.get(1) else {
@@ -80,8 +83,10 @@ pub fn parse(text: &str) -> ProviderIds {
         }
     }
 
-    if let Some(regex) = uniqueid_regex() {
-        for captures in regex.captures_iter(text) {
+    if let Some(regex) = uniqueid_regex()
+        && let Some(part) = tagged_part(text, &lowered, &["uniqueid"])
+    {
+        for captures in regex.captures_iter(part) {
             let Some(key) = captures.get(1) else {
                 continue;
             };
@@ -105,8 +110,10 @@ pub fn parse(text: &str) -> ProviderIds {
         }
     }
 
-    if let Some(regex) = dedicated_id_regex() {
-        for captures in regex.captures_iter(text) {
+    if let Some(regex) = dedicated_id_regex()
+        && let Some(part) = tagged_part(text, &lowered, &["id", "guid", "url"])
+    {
+        for captures in regex.captures_iter(part) {
             let Some(raw) = captures.get(1) else {
                 continue;
             };
@@ -122,7 +129,7 @@ pub fn parse(text: &str) -> ProviderIds {
         }
     }
 
-    let stripped = strip_narrative(text);
+    let stripped = strip_narrative(text, &lowered);
     overlay_missing(&mut out, parse_provider_urls_only(&stripped));
     out
 }
@@ -205,15 +212,20 @@ fn nfo_cache() -> MutexGuard<'static, HashMap<NfoCacheKey, ProviderIds>> {
 
 fn parse_guid(text: &str, urls_only: bool) -> ProviderIds {
     let mut out = ProviderIds::default();
-    if text.is_empty() {
-        return out;
-    }
+    let lowered = text.to_ascii_lowercase();
+    let holds = |words: &[&str]| words.iter().any(|word| lowered.contains(word));
     let imdb_regex = if urls_only {
         urls_imdb_regex()
     } else {
         all_imdb_regex()
     };
-    if let Some(regex) = imdb_regex
+    let imdb_words: &[&str] = if urls_only {
+        &["imdb://", "imdb.com/title/"]
+    } else {
+        &["imdb://", "imdb.com/title/", "tt"]
+    };
+    if holds(imdb_words)
+        && let Some(regex) = imdb_regex
         && let Some(captures) = regex.captures(text)
         && let Some(raw) = captures.get(1).or_else(|| captures.get(2))
     {
@@ -229,7 +241,8 @@ fn parse_guid(text: &str, urls_only: bool) -> ProviderIds {
     } else {
         all_tmdb_regex()
     };
-    if let Some(regex) = tmdb_regex
+    if holds(&["tmdb://", "themoviedb"])
+        && let Some(regex) = tmdb_regex
         && let Some(value) = regex.captures(text).and_then(|captures| captures.get(1))
     {
         out.tmdb = Some(value.as_str().to_owned());
@@ -239,7 +252,8 @@ fn parse_guid(text: &str, urls_only: bool) -> ProviderIds {
     } else {
         all_tvdb_regex()
     };
-    if let Some(regex) = tvdb_regex
+    if holds(&["tvdb://", "thetvdb.com/"])
+        && let Some(regex) = tvdb_regex
         && let Some(value) = regex.captures(text).and_then(|captures| captures.get(1))
     {
         out.tvdb = Some(value.as_str().to_owned());
@@ -284,8 +298,16 @@ fn valid_numeric(value: &str) -> bool {
     regex!(r"\A\d{1,10}\z").is_some_and(|regex| regex.is_match(value))
 }
 
-fn strip_narrative(text: &str) -> String {
-    let lowered = text.to_ascii_lowercase();
+fn tagged_part<'t>(text: &'t str, lowered: &str, tags: &[&str]) -> Option<&'t str> {
+    let first = |tag: &&str| lowered.find(&format!("<{tag}"));
+    let end = |tag: &&str| {
+        let closing = format!("</{tag}>");
+        lowered.rfind(&closing).map(|start| start + closing.len())
+    };
+    text.get(tags.iter().filter_map(first).min()?..tags.iter().filter_map(end).max()?)
+}
+
+fn strip_narrative(text: &str, lowered: &str) -> String {
     let mut closable = NARRATIVE_TAGS.to_vec();
     let mut output = String::with_capacity(text.len());
     let mut copied = 0;

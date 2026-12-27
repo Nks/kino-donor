@@ -9,7 +9,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -380,6 +380,17 @@ fn hostile_nfo_text_is_parsed_quickly() {
     } {
         assert!(empty, "{piece}");
     }
+}
+
+#[test]
+fn nfo_text_without_numbers_costs_next_to_nothing() {
+    let actor = "<actor><name>Somebody</name><thumb>https://image.example/1.jpg</thumb></actor>\n";
+    let text = actor.repeat(256 * 1024 / actor.len());
+    let started = Instant::now();
+    for _ in 0..100 {
+        assert!(parse(&text).is_empty());
+    }
+    assert!(started.elapsed() < Duration::from_secs(30));
 }
 
 #[test]
