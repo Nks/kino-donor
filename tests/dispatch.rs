@@ -655,6 +655,33 @@ fn dispatch_linked_subtitle_folder_checks_the_linked_path() {
 }
 
 #[test]
+fn dispatch_every_error_reply_counts_as_traffic() {
+    let temp = tempfile::tempdir().unwrap();
+    let app = single_file_app(&temp, "movie.mkv", b"abcdef".to_vec(), false, None);
+    for (line, error) in [
+        (&b"junk"[..], "invalid_command"),
+        (br#"{"op":"dance"}"#, "unknown_op"),
+        (br#"{"op":"range","path":"movie.mkv"}"#, "invalid_range"),
+        (
+            br#"{"op":"extract_subs","path":"movie.mkv","max_bytes":0}"#,
+            "invalid_max_bytes",
+        ),
+        (
+            br#"{"op":"range","path":"gone.mkv","start":0,"end":1}"#,
+            "not_allowed",
+        ),
+    ] {
+        let before = app.usage.snapshot().day_bytes;
+        let mut output = Vec::new();
+        handle_line(&app, &mut output, line, &|_| {}).unwrap();
+        let expected = format!("{{\"ok\": false, \"error\": \"{error}\"}}\n");
+        assert_eq!(String::from_utf8_lossy(&output), expected);
+        let counted = app.usage.snapshot().day_bytes - before;
+        assert_eq!(counted, expected.len() as u64, "{error}");
+    }
+}
+
+#[test]
 fn dispatch_a_system_error_is_refused_and_its_cause_is_logged() {
     let _guard = capture_access();
     let temp = tempfile::tempdir().unwrap();

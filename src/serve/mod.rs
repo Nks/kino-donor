@@ -71,17 +71,11 @@ fn write_app_error(
         return Ok(());
     }
     judge(error.verdict());
-    write_error(out, error)
+    write_counted(app, out, error_line(error).as_bytes()).result
 }
 
 fn error_line(error: WireError) -> String {
     format!("{{\"ok\": false, \"error\": \"{}\"}}\n", error.as_str())
-}
-
-fn write_error(out: &mut dyn Write, error: WireError) -> io::Result<()> {
-    let line = error_line(error);
-    out.write_all(line.as_bytes())?;
-    out.flush()
 }
 
 struct Prepared {
@@ -420,29 +414,32 @@ fn write_runtime_error(
     error: WireError,
 ) -> io::Result<()> {
     access.result = AccessResult::Refused(error);
-    let line = error_line(error);
-    write_counted_reply(app, out, line.as_bytes(), access)
+    let sent = write_counted(app, out, error_line(error).as_bytes());
+    access.bytes = sent.bytes;
+    finish_counted(access, sent.complete, sent.result)
 }
 
-fn write_counted_reply(
-    app: &App,
-    out: &mut dyn Write,
-    bytes: &[u8],
-    access: &mut AccessLog<'_>,
-) -> io::Result<()> {
+struct Sent {
+    bytes: u64,
+    complete: bool,
+    result: io::Result<()>,
+}
+
+fn write_counted(app: &App, out: &mut dyn Write, bytes: &[u8]) -> Sent {
     let written = Cell::new(0_u64);
     let complete = Cell::new(true);
-    let result = {
-        let mut writer = CountedWriter {
-            app,
-            out,
-            written: &written,
-            complete: &complete,
-        };
-        writer.write_all(bytes).and_then(|_| writer.flush())
+    let mut writer = CountedWriter {
+        app,
+        out,
+        written: &written,
+        complete: &complete,
     };
-    access.bytes = written.get();
-    finish_counted(access, complete.get(), result)
+    let result = writer.write_all(bytes).and_then(|()| writer.flush());
+    Sent {
+        bytes: written.get(),
+        complete: complete.get(),
+        result,
+    }
 }
 
 fn finish_counted(
