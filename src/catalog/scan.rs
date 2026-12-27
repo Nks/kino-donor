@@ -12,7 +12,7 @@ use cap_std::fs::{MetadataExt, OpenOptions, OpenOptionsExt};
 use log::{info, warn};
 
 use crate::catalog::ids::merge::merge;
-use crate::catalog::ids::watch::DatabaseWatch;
+use crate::catalog::ids::watch::{DatabaseWatch, UnreadDatabase};
 use crate::catalog::ignore::{
     KinoIgnore, PathCheck, Rule, is_excluded, parse_env, parse_kinoignore,
 };
@@ -91,14 +91,14 @@ pub struct ScanSummary {
     pub published: bool,
     pub completed: bool,
     pub changed_meanwhile: bool,
-    pub unread_databases: Vec<&'static str>,
+    pub unread_databases: Vec<UnreadDatabase>,
     pub aborted: bool,
 }
 
 #[derive(Debug, Default)]
 pub struct FilmNumbers {
     pub ids: ProviderIds,
-    pub unread_databases: Vec<&'static str>,
+    pub unread_databases: Vec<UnreadDatabase>,
 }
 
 pub type ProviderIdsFn = Box<dyn Fn(&MediaRoot, &str, u64) -> FilmNumbers + Send + Sync>;
@@ -1136,7 +1136,7 @@ impl Scanner {
                 Some(wait) => (wait * 2).min(self.ctx.config.rescan_interval),
                 None => {
                     warn!(
-                        "{database} could not be read during the scan; films keep their last numbers, and the agent scans again soon"
+                        "{database}; films keep their last numbers, and the agent scans again soon"
                     );
                     self.ctx.trigger_distance
                 }

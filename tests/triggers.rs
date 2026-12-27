@@ -231,8 +231,9 @@ impl Agent {
                 FilmNumbers {
                     ids: ids.unwrap_or_default(),
                     unread_databases: index
-                        .is_err()
-                        .then_some("JELLYFIN_DB")
+                        .as_ref()
+                        .err()
+                        .map(|reason| ("JELLYFIN_DB", *reason))
                         .into_iter()
                         .collect(),
                 }
@@ -575,7 +576,10 @@ fn a_database_that_never_loads_is_tried_less_and_less_often() {
     assert_eq!(waits.len(), 3, "{waits:?}");
     assert!(waits[1] >= distance * 2, "{waits:?}");
     assert!(waits[2] >= distance * 4, "{waits:?}");
-    assert_eq!(lines_with(&library.database, "during the scan"), 1);
+    assert_eq!(
+        lines_with(&library.database, "during the scan: missing, locked"),
+        1
+    );
 }
 
 #[test]

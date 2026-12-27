@@ -7,6 +7,8 @@ use log::{info, warn};
 use super::database::{Fingerprint, MediaDatabase, Unread};
 use crate::config::Config;
 
+pub type UnreadDatabase = (&'static str, Unread);
+
 type FileMark = (u64, u64, i64, i64);
 
 struct Watched {
@@ -89,11 +91,14 @@ impl DatabaseWatch {
     }
 
     /// Says which database could be read before the pass, but not during it.
-    pub fn lost(&self, unread: &[&'static str]) -> Option<String> {
+    pub fn lost(&self, unread: &[UnreadDatabase]) -> Option<String> {
         let mut readable = self.databases.iter().filter(|w| w.at_last_pass.is_some());
-        let lost = readable.find(|w| unread.contains(&w.database.setting));
-        lost.map(|Watched { database, .. }| {
-            format!("{} {}", database.setting, database.path.display())
+        readable.find_map(|Watched { database, .. }| {
+            let (name, reason) = unread.iter().find(|(name, _)| *name == database.setting)?;
+            let path = database.path.display();
+            Some(format!(
+                "{name} {path} could not be read during the scan: {reason}"
+            ))
         })
     }
 

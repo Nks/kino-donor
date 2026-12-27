@@ -458,7 +458,7 @@ fn provider_ids(
         for (name, index) in &loaded.databases {
             match index {
                 Ok(index) => sources.extend(index.lookup_in_root(root.path(), rel, size)),
-                Err(_) => unread_databases.push(*name),
+                Err(reason) => unread_databases.push((*name, *reason)),
             }
         }
         FilmNumbers {
@@ -1073,7 +1073,7 @@ mod tests {
         ] {
             *loaded.lock().unwrap() = load;
             let unread = scanner.scan_once().unread_databases;
-            let expected = load.err().map(|_| "JELLYFIN_DB");
+            let expected = load.err().map(|reason| ("JELLYFIN_DB", reason));
             assert_eq!(unread, Vec::from_iter(expected));
             let list = std::fs::read_to_string(&list).unwrap();
             assert!(list.contains(number), "{list}");
