@@ -85,16 +85,22 @@ compose() {
     --progress quiet "$@"
 }
 
+# By label, because "compose down" leaves what no service of its files uses.
 # shellcheck disable=SC2329 # The trap calls it.
 cleanup() {
-  # compose removes this agent too, but only after it has tried to remove its volume.
-  [ -z "$paused" ] || docker --context "$context" rm --force "$paused" >/dev/null 2>&1 || true
-  compose "$tmp_dir/nothing.yaml" down --volumes --remove-orphans --timeout 5 >/dev/null 2>&1 || true
-  # compose leaves the networks that no service of its files uses.
-  docker --context "$context" network rm "${project}_normal" "${project}_plain" >/dev/null 2>&1 || true
+  ours="label=com.docker.compose.project=$project"
+  {
+    docker --context "$context" ps --all --quiet --filter "$ours" |
+      xargs docker --context "$context" rm --force
+    docker --context "$context" network ls --quiet --filter "$ours" |
+      xargs docker --context "$context" network rm
+    docker --context "$context" volume ls --quiet --filter "$ours" |
+      xargs docker --context "$context" volume rm
+  } >/dev/null 2>&1 || true
   rm -r "$tmp_dir"
 }
 trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
 
 # check <name> <exit code> <text of a line> <change for the service kino-donor>
 check() {

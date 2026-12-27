@@ -42,6 +42,7 @@ cleanup() {
   fi
 }
 trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
 
 fail() {
   printf 'FAIL: %s\n' "$*" >&2
