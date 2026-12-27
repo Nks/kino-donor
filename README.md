@@ -8,6 +8,62 @@
 
 ## Install
 
+### Docker Compose
+
+You need Linux (amd64 or arm64), Docker with Compose, and a donor token.
+
+**Mount your disks before you start the container.** Otherwise the library looks empty.
+
+1. Get the files and save your token. Put only the token into the file.
+
+   ```sh
+   git clone https://github.com/Nks/kino-donor.git
+   cd kino-donor
+   nano donor_token.txt
+   ```
+
+2. Change the two folders and the speed (in Mbps), then paste this:
+
+   ```sh
+   cat > .env <<'END'
+   MOVIES_HOST_DIR=/srv/media/movies
+   TV_HOST_DIR=/srv/media/tv
+   PLEDGED_MBPS=100
+   END
+   chmod 0400 donor_token.txt
+   sudo chown 1000:1000 donor_token.txt
+   ```
+
+3. Check the settings. The answer must say `readable` for both folders and end with `run would start`.
+
+   ```sh
+   docker compose run --rm kino-donor check-config
+   ```
+
+4. See what would be published. Nothing is sent yet.
+
+   ```sh
+   docker compose run --rm kino-donor scan
+   ```
+
+5. Start it:
+
+   ```sh
+   docker compose up -d
+   ```
+
+The container runs as user 1000. If that user cannot read your library, change `user:` in `compose.yaml` and the owner of `donor_token.txt`. `ls -ln` shows the owner of a folder as numbers.
+
+If there is no released image yet, [build it yourself](#build-it-yourself).
+
+### Coming from the Python container
+
+- Your token and your settings keep working. Stop the old container first.
+- It no longer runs as root, so user 1000 must be able to read the library.
+- A wrong setting now stops the start. The log names the setting.
+- The old cache is not used. The first scan reads the details of every film again.
+- Plex and Jellyfin databases are read only if you [set their path](docs/settings.md#library).
+
 ### NixOS
 
 Add the flake to your inputs and include `kino-donor` in the arguments to your
@@ -92,62 +148,6 @@ kino-donor scan
 
 Review the scan before starting `kino-donor run`. From a local checkout,
 use `nix run . -- version` to try the package without installing it.
-
-### Docker Compose
-
-You need Linux (amd64 or arm64), Docker with Compose, and a donor token.
-
-**Mount your disks before you start the container.** Otherwise the library looks empty.
-
-1. Get the files and save your token. Put only the token into the file.
-
-   ```sh
-   git clone https://github.com/Nks/kino-donor.git
-   cd kino-donor
-   nano donor_token.txt
-   ```
-
-2. Change the two folders and the speed (in Mbps), then paste this:
-
-   ```sh
-   cat > .env <<'END'
-   MOVIES_HOST_DIR=/srv/media/movies
-   TV_HOST_DIR=/srv/media/tv
-   PLEDGED_MBPS=100
-   END
-   chmod 0400 donor_token.txt
-   sudo chown 1000:1000 donor_token.txt
-   ```
-
-3. Check the settings. The answer must say `readable` for both folders and end with `run would start`.
-
-   ```sh
-   docker compose run --rm kino-donor check-config
-   ```
-
-4. See what would be published. Nothing is sent yet.
-
-   ```sh
-   docker compose run --rm kino-donor scan
-   ```
-
-5. Start it:
-
-   ```sh
-   docker compose up -d
-   ```
-
-The container runs as user 1000. If that user cannot read your library, change `user:` in `compose.yaml` and the owner of `donor_token.txt`. `ls -ln` shows the owner of a folder as numbers.
-
-If there is no released image yet, [build it yourself](#build-it-yourself).
-
-### Coming from the Python container
-
-- Your token and your settings keep working. Stop the old container first.
-- It no longer runs as root, so user 1000 must be able to read the library.
-- A wrong setting now stops the start. The log names the setting.
-- The old cache is not used. The first scan reads the details of every film again.
-- Plex and Jellyfin databases are read only if you [set their path](docs/settings.md#library).
 
 ## Commands
 
