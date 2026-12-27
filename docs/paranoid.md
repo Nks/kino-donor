@@ -182,7 +182,7 @@ A database and a webhook port give a `WARNING`, see [above](#databases-and-webho
 Setup B has three more:
 
 - A route past the VPN to one single address. OpenVPN needs one to its server. Compare the address: it could also be a device in your home.
-- A network that the VPN container is connected to directly and that Docker did not make, for example your home network through macvlan.
+- A network that the VPN container is connected to through macvlan or ipvlan, for example your home network.
 - The hub does not answer through the VPN. The check then cannot tell a closed way from a hub that is down. The next check decides.
 
 What it cannot see:
@@ -194,6 +194,7 @@ What it cannot see:
 - A change that comes and goes between two checks.
 - A socket of a container engine with another name, or deeper in a mounted folder than `run/podman/podman.sock`.
 - In setup B, what the firewall of the VPN container lets through without a route of its own, and a way past the VPN that is only for a small network and made by a routing rule.
+- In setup B, a home network that the VPN container is connected to in another way than macvlan or ipvlan, such as a VLAN interface.
 - In setup B, whether the VPN interface leads to the provider that you want.
 
 If the VPN container has no kill switch, the last check of setup B opens a connection to the hub past the VPN. The hub then sees your home address.
