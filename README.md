@@ -124,7 +124,7 @@ First look at the log: `docker compose logs kino-donor`.
 docker build --tag kino-donor:local .
 ```
 
-Then write `image: kino-donor:local` into `compose.yaml`. `scripts/check.sh all` runs the tests in Docker.
+Then write `image: kino-donor:local` into `compose.yaml`. `bash scripts/check.sh all` runs the tests in Docker.
 
 Released images are signed. The notes of each release contain the command to check the signature.
 
