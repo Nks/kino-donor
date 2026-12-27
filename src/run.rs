@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs::File;
 use std::io;
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -100,45 +101,19 @@ pub fn run() -> ExitCode {
         return ExitCode::from(1);
     }
 
-    let mut isolation = None;
-    if let Some(container) = container {
-        let mut checked = Isolation::new(&app.cfg);
-        let mut lines = container.check(&app.cfg, Some(&enforced));
-        let wait = if isolation::failed(&lines) {
-            Duration::ZERO
-        } else {
-            isolation::VPN_START_WAIT
-        };
-        lines.extend(checked.check_when_the_vpn_is_up(&app.stop, wait));
-        if app.stop.is_set() {
-            return ExitCode::SUCCESS;
-        }
-        log_isolation(&lines);
-        if isolation::failed(&lines) {
-            return ExitCode::from(1);
-        }
-        isolation = Some(checked);
+    let active_tunnels = Arc::new(ActiveTunnels::new());
+    let exposed = Arc::new(AtomicBool::new(false));
+    if let Some(container) = container
+        && let Err(code) = start_isolation(&container, &enforced, &app, &active_tunnels, &exposed)
+    {
+        return code;
     }
 
     log::info!("{}", start_line(app.as_ref()));
 
     let shared_heartbeat = Arc::new(SharedHeartbeat::new());
     let wake_signal = Arc::new(WakeSignal::new());
-    let active_tunnels = Arc::new(ActiveTunnels::new());
     let pool_slot: Arc<Mutex<Option<PoolHandle>>> = Arc::new(Mutex::new(None));
-    let exposed = Arc::new(AtomicBool::new(false));
-    if let Some(isolation) = isolation {
-        let app = Arc::clone(&app);
-        let active = Arc::clone(&active_tunnels);
-        let exposed = Arc::clone(&exposed);
-        let started = thread::Builder::new()
-            .name("isolation".to_owned())
-            .spawn(move || watch_isolation(isolation, &app, &active, &exposed));
-        if let Err(error) = started {
-            log::error!("cannot start the isolation check: {error}");
-            return ExitCode::from(1);
-        }
-    }
     let scanned = scanned_callback(&shared_heartbeat, &wake_signal, &pool_slot);
     let ids_config = Arc::clone(&app.cfg);
     let media_ids = Arc::new(PassCache::new(move || MediaServerIds::load(&ids_config)));
@@ -158,18 +133,7 @@ pub fn run() -> ExitCode {
     };
 
     if let Some(listener) = webhook {
-        let app = Arc::clone(&app);
-        let served = thread::Builder::new()
-            .name("webhook".to_owned())
-            .spawn(move || {
-                if let Some(hook) = &app.cfg.webhook {
-                    log::info!("Webhook calls are accepted on port {}", hook.port);
-                    webhook::serve(&listener, &hook.token, || webhook_scanner.look_soon());
-                }
-            });
-        if let Err(error) = served {
-            log::warn!("cannot start the webhook thread: {error}");
-        }
+        start_webhook(listener, &app, webhook_scanner);
     }
 
     let can_serve_app = Arc::clone(&app);
@@ -236,6 +200,54 @@ pub fn run() -> ExitCode {
         log::info!("Donor agent stopped cleanly");
     }
     ExitCode::from(u8::from(exposed.load(Ordering::SeqCst)))
+}
+
+fn start_isolation(
+    container: &Container,
+    enforced: &Enforced,
+    app: &Arc<App>,
+    active: &Arc<ActiveTunnels>,
+    exposed: &Arc<AtomicBool>,
+) -> Result<(), ExitCode> {
+    let mut isolation = Isolation::new(&app.cfg);
+    let mut lines = container.check(&app.cfg, Some(enforced));
+    let wait = if isolation::failed(&lines) {
+        Duration::ZERO
+    } else {
+        isolation::VPN_START_WAIT
+    };
+    lines.extend(isolation.check_when_the_vpn_is_up(&app.stop, wait));
+    if app.stop.is_set() {
+        return Err(ExitCode::SUCCESS);
+    }
+    log_isolation(&lines);
+    if isolation::failed(&lines) {
+        return Err(ExitCode::from(1));
+    }
+    let (app, active, exposed) = (Arc::clone(app), Arc::clone(active), Arc::clone(exposed));
+    thread::Builder::new()
+        .name("isolation".to_owned())
+        .spawn(move || watch_isolation(isolation, &app, &active, &exposed))
+        .map(drop)
+        .map_err(|error| {
+            log::error!("cannot start the isolation check: {error}");
+            ExitCode::from(1)
+        })
+}
+
+fn start_webhook(listener: TcpListener, app: &Arc<App>, scanner: Arc<Scanner>) {
+    let app = Arc::clone(app);
+    let served = thread::Builder::new()
+        .name("webhook".to_owned())
+        .spawn(move || {
+            if let Some(hook) = &app.cfg.webhook {
+                log::info!("Webhook calls are accepted on port {}", hook.port);
+                webhook::serve(&listener, &hook.token, || scanner.look_soon());
+            }
+        });
+    if let Err(error) = served {
+        log::warn!("cannot start the webhook thread: {error}");
+    }
 }
 
 fn log_isolation(lines: &[Line]) {
