@@ -306,8 +306,8 @@ impl StateDir {
     }
 
     fn sync_dir(&self) -> io::Result<()> {
-        let owned = self.dir.as_fd().try_clone_to_owned()?;
-        File::from(owned).sync_all()
+        // The Dir itself may be an O_PATH descriptor, which fsync refuses.
+        self.dir.open(".")?.sync_all()
     }
 }
 
