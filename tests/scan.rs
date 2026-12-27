@@ -3270,6 +3270,7 @@ fn last_line_of_a_scan_counts_the_films_that_could_not_be_read() {
             line.contains("; films that ffprobe could not read: 1 "),
             "{line}"
         );
+        assert!(line.ends_with("; the log names them, at most 20 an hour)"));
         assert!(!line.contains(".mkv"), "{line}");
     }
 }

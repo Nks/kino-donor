@@ -495,7 +495,7 @@ impl Scanner {
             if not_probed > 0 {
                 line += &format!(
                     "; films that ffprobe could not read: {not_probed} \
-                     (they are published without details; LOG_LEVEL=DEBUG names them)"
+                     (they are published without details; the log names them, at most 20 an hour)"
                 );
             }
             if not_opened + not_probed > 0 {

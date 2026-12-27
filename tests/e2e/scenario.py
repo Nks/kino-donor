@@ -663,7 +663,7 @@ def log(args) -> int:
     # large.mkv holds random bytes, so ffprobe cannot read it.
     scanned = (
         rf"{count} media files in [0-9]+\.[0-9]s; films that ffprobe could not read: 1 "
-        r"\(they are published without details; LOG_LEVEL=DEBUG names them\)"
+        r"\(they are published without details; the log names them, at most 20 an hour\)"
     )
     events = (
         ("scan", "WARN", "Catalog scan finished", scanned, ": "),
