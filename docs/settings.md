@@ -21,7 +21,7 @@ This is the complete list. You need only the token and your two folders; the res
 | `HUB_RELAY` | none | Name or address of a relay, such as `relay` or `relay:443`. The agent then connects only to the relay and stays with the hub in `HUB_URL`. The port is the port of the hub if you leave it out. |
 | `ALLOW_INSECURE_HTTP` | `false` | Allows an `http://` hub, for tests. The token is then sent without encryption. |
 
-The command `relay` is the other end of `HUB_RELAY`, see [paranoid mode](paranoid.md). It passes connections on to the hub in `HUB_URL` and to nothing else. It needs no token and no films, and it cannot read what it passes on, because the encryption goes from the agent to the hub. It takes 64 connections at the same time, enough for one agent.
+The command `relay` is the other end of `HUB_RELAY`, see [paranoid mode](paranoid.md). It passes connections on to the hub in `HUB_URL` and to nothing else. It needs no token and no films, and it cannot read what it passes on, because the encryption goes from the agent to the hub. It takes 64 connections at the same time, enough for one agent. When one side has closed a connection and the other side is silent for 5 minutes, the relay ends it.
 
 ## Limits
 

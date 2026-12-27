@@ -2,7 +2,7 @@ use std::io::{self, Read};
 use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -178,7 +178,6 @@ impl Relay {
         if client.peek(&mut [0])? == 0 {
             return Ok(());
         }
-        client.set_read_timeout(None)?;
         let hub = match self.connect() {
             Ok(hub) => hub,
             Err(error) => {
@@ -189,9 +188,13 @@ impl Relay {
             }
         };
         self.limit(&hub)?;
+        for side in [client, &hub] {
+            side.set_read_timeout(Some(self.limits.stuck / 10))?;
+        }
+        let one_ended = OnceLock::new();
         thread::scope(|scope| {
-            thread::Builder::new().spawn_scoped(scope, || self.pump(&hub, client))?;
-            self.pump(client, &hub);
+            thread::Builder::new().spawn_scoped(scope, || self.pump(&hub, client, &one_ended))?;
+            self.pump(client, &hub, &one_ended);
             Ok(())
         })
     }
@@ -205,8 +208,9 @@ impl Relay {
         socket.set_write_timeout(Some(self.limits.stuck / 10))
     }
 
-    fn pump(&self, from: &TcpStream, to: &TcpStream) {
-        if copy(from, to, self.limits.stuck).is_ok() {
+    fn pump(&self, from: &TcpStream, to: &TcpStream, one_ended: &OnceLock<Instant>) {
+        if copy(from, to, self.limits.stuck, one_ended).is_ok() {
+            let _ = one_ended.set(Instant::now());
             let _ = to.shutdown(Shutdown::Write);
             let _ = SockRef::from(to).set_tcp_user_timeout(Some(self.limits.stuck));
         } else {
@@ -233,15 +237,29 @@ impl Relay {
     }
 }
 
-fn copy(from: &TcpStream, to: &TcpStream, stuck: Duration) -> rustix::io::Result<()> {
+fn copy(
+    from: &TcpStream,
+    to: &TcpStream,
+    stuck: Duration,
+    one_ended: &OnceLock<Instant>,
+) -> rustix::io::Result<()> {
     let (output, input) = pipe_with(PipeFlags::CLOEXEC)?;
+    let mut moved = Instant::now();
     loop {
         let mut left =
-            retry_on_intr(|| splice(from, None, &input, None, CHUNK, SpliceFlags::MOVE))?;
-        if left == 0 {
-            return Ok(());
-        }
-        let mut moved = Instant::now();
+            match retry_on_intr(|| splice(from, None, &input, None, CHUNK, SpliceFlags::MOVE)) {
+                Ok(0) => return Ok(()),
+                Ok(taken) => taken,
+                Err(Errno::AGAIN)
+                    if one_ended
+                        .get()
+                        .is_none_or(|ended| moved.max(*ended).elapsed() < stuck) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+        moved = Instant::now();
         while left > 0 {
             match retry_on_intr(|| splice(&output, None, to, None, left, SpliceFlags::MOVE)) {
                 Ok(sent) => {
@@ -311,7 +329,7 @@ mod tests {
             Some(Duration::from_secs(30))
         );
         peer.shutdown(Shutdown::Write).unwrap();
-        relay.pump(&stream, &stream);
+        relay.pump(&stream, &stream, &OnceLock::new());
         assert_eq!(
             socket.tcp_user_timeout().unwrap(),
             Some(Duration::from_secs(300))
