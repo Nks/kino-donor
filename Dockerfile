@@ -63,7 +63,7 @@ RUN sh /tests/ffmpeg-corpus.sh
 
 # Build natively for each target platform. Alpine's host target is the
 # corresponding musl target and links the final binary statically.
-FROM rust:1.100.0-alpine@sha256:8d0e82abfdf9a38071e07cabc5afba4ddbe077631a80e4e742a760c38beadc33 AS rust
+FROM rust:1.100.1-alpine@sha256:1906bb6dd3d6de828a5b0707f06fb35c1f1de4e79c3bceb0193df54e7caa6d32 AS rust
 
 ENV CARGO_TARGET_DIR=/target
 
