@@ -1,11 +1,15 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 
+#[path = "common/no_answer.rs"]
+mod no_answer;
+
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use kino_donor::relay::{Limits, serve};
+use no_answer::NoAnswer;
 use socket2::SockRef;
 
 const LIMITS: Limits = Limits {
@@ -334,4 +338,26 @@ fn the_relay_works_again_when_the_hub_comes_back() {
     let mut heard = [0; 4];
     client.read_exact(&mut heard).unwrap();
     assert_eq!(&heard, b"back");
+}
+
+#[test]
+fn the_relay_leaves_a_silent_client_and_a_hub_that_does_not_answer() {
+    let hub = NoAnswer::start();
+    let relay = relay_to(hub.port, Limits::DEFAULT);
+    let waits = ["", "?"].map(|first| {
+        thread::spawn(move || {
+            let mut client = TcpStream::connect(("127.0.0.1", relay)).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(60)))
+                .unwrap();
+            let started = Instant::now();
+            client.write_all(first.as_bytes()).unwrap();
+            assert!(ends(client), "still open after {first:?}");
+            started.elapsed()
+        })
+    });
+    for wait in waits {
+        let took = wait.join().unwrap();
+        assert!(took >= Duration::from_secs(10), "{took:?}");
+    }
 }

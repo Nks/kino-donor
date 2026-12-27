@@ -7,6 +7,9 @@
     clippy::unimplemented
 )]
 
+#[path = "common/no_answer.rs"]
+mod no_answer;
+
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -25,6 +28,7 @@ use kino_donor::hub::tunnel::{
 };
 use kino_donor::shutdown::Stop;
 use kino_donor::types::Verdict;
+use no_answer::NoAnswer;
 use rcgen::DnType;
 use rustls::pki_types::{CertificateDer, UnixTime};
 
@@ -1793,4 +1797,14 @@ fn hub_that_never_finishes_a_heartbeat_reply_is_left_after_20_seconds() {
         assert!(matches!(result, Err(HubError::Transport(_))), "{head:?}");
         assert!(took >= Duration::from_secs(19), "{head:?}: {took:?}");
     }
+}
+
+#[test]
+fn hub_that_does_not_take_a_connection_is_left_after_15_seconds() {
+    let hub = NoAnswer::start();
+    let beat = |client: &HubClient| client.heartbeat(&Heartbeat::default(), None).map(drop);
+    let answers = asked_in_the_background(hub.port, beat);
+    let (result, took) = answers.recv_timeout(Duration::from_secs(60)).unwrap();
+    assert!(matches!(result, Err(HubError::Transport(_))), "{result:?}");
+    assert!(took >= Duration::from_secs(14), "{took:?}");
 }
