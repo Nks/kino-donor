@@ -656,7 +656,8 @@ fn sidecar_rules_and_ffprobe_failure() {
         second.error.map(SubsFailure::as_str),
         Some("ffprobe_failed")
     );
-    assert!(failures.is_empty());
+    assert_eq!(second.tracks, first.tracks);
+    assert_eq!(failures.len(), 1);
     assert_temp_empty(scratch.path());
 }
 
@@ -1190,6 +1191,106 @@ fn a_sandbox_that_cannot_be_set_up_is_not_the_fault_of_the_film() {
         let reply = extract(&ctx, &root, "movie.mp4", MAX_SUB_TRACK_BYTES).unwrap();
         assert_eq!(reply.error.map(SubsFailure::as_str), Some("ffmpeg_error"));
     }
+}
+
+#[test]
+fn a_film_on_which_ffprobe_failed_rests() {
+    keep_warnings();
+    let library = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    std::fs::write(library.path().join("probed-film.mkv"), b"not media").unwrap();
+    write_srt(&library.path().join("probed-film.en.srt"));
+    let root = MediaRoot::open(Kind::Movies, library.path()).unwrap();
+    let mut config = test_config(scratch.path());
+    config.landlock = LandlockMode::Off;
+    config.ffprobe_path = scratch.path().join("failing-ffprobe");
+    let day = Duration::from_secs(86_400);
+    for (runs, (ending, limit, retry, error)) in [
+        ("exit 1", 10, day, "ffprobe_failed"),
+        ("echo junk", 10, day, "ffprobe_failed"),
+        ("exec head -c 2000000 /dev/zero", 10, day, "ffprobe_failed"),
+        ("exec sleep 20", 1, Duration::ZERO, "ffprobe_timeout"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        write_program(&config.ffprobe_path, &format!("#!/bin/sh\n{ending}\n"));
+        config.probe_timeout = Duration::from_secs(limit);
+        config.sub_fail_retry = retry;
+        let failures = FailureMemory::new();
+        let ctx = SubsCtx {
+            config: &config,
+            is_stopped: &|| false,
+            failures: &failures,
+            is_excluded: &|_, _| false,
+        };
+        for _ in 0..2 {
+            let reply = extract(&ctx, &root, "probed-film.mkv", MAX_SUB_TRACK_BYTES).unwrap();
+            assert_eq!(
+                reply.error.map(SubsFailure::as_str),
+                Some(error),
+                "{ending}"
+            );
+            assert_eq!(reply.tracks.len(), 1, "{ending}");
+        }
+        let logged = warnings_with("ffprobe subtitle extraction failed for probed-film.mkv");
+        assert_eq!(logged.len(), runs + 1, "{ending}");
+    }
+}
+
+#[test]
+fn an_ffprobe_that_did_not_start_or_was_stopped_is_not_the_fault_of_the_film() {
+    let library = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    std::fs::write(library.path().join("movie.mkv"), b"not media").unwrap();
+    let root = MediaRoot::open(Kind::Movies, library.path()).unwrap();
+    let mut config = test_config(scratch.path());
+    config.landlock = LandlockMode::Off;
+    config.ffprobe_path = PathBuf::from("/nonexistent-kd-ffprobe");
+    let failures = FailureMemory::new();
+    let ctx = SubsCtx {
+        config: &config,
+        is_stopped: &|| false,
+        failures: &failures,
+        is_excluded: &|_, _| false,
+    };
+    let reply = extract(&ctx, &root, "movie.mkv", MAX_SUB_TRACK_BYTES).unwrap();
+    assert_eq!(reply.error.map(SubsFailure::as_str), Some("ffprobe_failed"));
+    assert!(failures.is_empty());
+
+    let gate = scratch.path().join("gate");
+    let created = std::process::Command::new("mkfifo")
+        .arg(&gate)
+        .status()
+        .unwrap();
+    assert!(created.success());
+    config.ffprobe_path = scratch.path().join("slow-ffprobe");
+    write_program(
+        &config.ffprobe_path,
+        &format!(
+            "#!/bin/sh\nread -r _ < '{}'\nexec sleep 20\n",
+            gate.display()
+        ),
+    );
+    let started = AtomicBool::new(false);
+    let is_stopped = || {
+        let opened = std::os::unix::fs::OpenOptionsExt::custom_flags(
+            std::fs::OpenOptions::new().write(true),
+            rustix::fs::OFlags::NONBLOCK.bits() as i32,
+        )
+        .open(&gate);
+        started.fetch_or(opened.is_ok(), Ordering::Relaxed) || opened.is_ok()
+    };
+    let ctx = SubsCtx {
+        config: &config,
+        is_stopped: &is_stopped,
+        failures: &failures,
+        is_excluded: &|_, _| false,
+    };
+    let result = extract(&ctx, &root, "movie.mkv", MAX_SUB_TRACK_BYTES);
+    assert!(matches!(result, Err(SubsError::Stopped)), "{result:?}");
+    assert!(started.load(Ordering::Relaxed));
+    assert!(failures.is_empty());
 }
 
 #[test]

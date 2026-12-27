@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::sandbox::{self, ChildError, ChildSpec, Limits, MediaSlot, SlotError};
+use super::sandbox::{self, ChildError, ChildOutput, ChildSpec, Limits, MediaSlot, SlotError};
 use crate::config::Config;
 use crate::fsroot::{
     FileId, FsError, MediaRoot, OpenFile, canonical_relative, normalize_rel, path_or_root,
@@ -467,13 +467,13 @@ fn add_embedded(
     let opened = target
         .open(root)
         .map_err(|error| film_error(&target.rel, error))?;
-    let key = FailureKey {
+    let film = FailureKey {
         kind: root.kind(),
         path: target.rel.clone(),
         mtime_ns: opened.mtime_ns,
         size: opened.size,
     };
-    if let Some(outcome) = ctx.failures.cached(&key, ctx.config.sub_fail_retry) {
+    if let Some(outcome) = ctx.failures.cached(&film, ctx.config.sub_fail_retry) {
         return outcome.map_err(Ended::Failed);
     }
     if (ctx.is_stopped)() {
@@ -485,10 +485,10 @@ fn add_embedded(
             Err(SlotError::Stopped) => return Err(Ended::Stopped),
             Err(SlotError::Busy) => return Err(SubsFailure::Busy.into()),
         };
-    if let Some(outcome) = ctx.failures.cached(&key, ctx.config.sub_fail_retry) {
+    if let Some(outcome) = ctx.failures.cached(&film, ctx.config.sub_fail_retry) {
         return outcome.map_err(Ended::Failed);
     }
-    let (wanted, wanted_left_out) = run_ffprobe(ctx, &slot, opened.file, &target.rel)?;
+    let (wanted, wanted_left_out) = run_ffprobe(ctx, &slot, opened.file, &film)?;
     found.left_out += wanted_left_out;
     if wanted.is_empty() {
         return Ok(());
@@ -558,34 +558,7 @@ fn add_embedded(
             ..Default::default()
         },
     };
-    let started = Instant::now();
-    let result = sandbox::run(&slot, spec, ctx.config.landlock, ctx.is_stopped);
-    let cost = started.elapsed();
-    let (error, stderr) = match result {
-        Err(ChildError::Stopped) => return Err(Ended::Stopped),
-        Err(ChildError::Spawn) => {
-            warn_failure("ffmpeg", &target.rel, SubsFailure::FfmpegError, "");
-            return Err(SubsFailure::FfmpegError.into());
-        }
-        Ok(output) if output.set_up_failed => {
-            warn_failure(
-                "ffmpeg",
-                &target.rel,
-                SubsFailure::FfmpegError,
-                &output.stderr_tail,
-            );
-            return Err(SubsFailure::FfmpegError.into());
-        }
-        Err(ChildError::Timeout) => (Some(SubsFailure::FfmpegTimeout), String::new()),
-        Err(ChildError::OutputTooLarge) => (Some(SubsFailure::FfmpegFailed), String::new()),
-        Ok(output) if !output.status_ok => (Some(SubsFailure::FfmpegFailed), output.stderr_tail),
-        Ok(_) => (None, String::new()),
-    };
-    if let Some(error) = error {
-        warn_failure("ffmpeg", &target.rel, error, &stderr);
-        ctx.failures.remember(key, Err(error), cost);
-        return Err(error.into());
-    }
+    let (_, cost) = run_tool(ctx, &slot, &FFMPEG, spec, &film)?;
     if (ctx.is_stopped)() {
         return Err(Ended::Stopped);
     }
@@ -622,7 +595,7 @@ fn add_embedded(
         delivered |= found.add(file, size, track) || is_over_a_limit;
     }
     if !delivered {
-        ctx.failures.remember(key, Ok(()), cost);
+        ctx.failures.remember(film, Ok(()), cost);
     }
     Ok(())
 }
@@ -650,7 +623,7 @@ fn run_ffprobe(
     ctx: &SubsCtx<'_>,
     slot: &MediaSlot,
     input: File,
-    rel: &str,
+    film: &FailureKey,
 ) -> Result<(Vec<WantedTrack>, usize), Ended> {
     let args = [
         "-v",
@@ -683,39 +656,77 @@ fn run_ffprobe(
             ..Default::default()
         },
     };
-    let output = match sandbox::run(slot, spec, ctx.config.landlock, ctx.is_stopped) {
-        Ok(output) => output,
-        Err(ChildError::Stopped) => return Err(Ended::Stopped),
-        Err(error) => {
-            let error_name = match error {
-                ChildError::Timeout => SubsFailure::FfprobeTimeout,
-                _ => SubsFailure::FfprobeFailed,
-            };
-            warn_failure("ffprobe", rel, error_name, "");
-            return Err(error_name.into());
-        }
-    };
-    if !output.status_ok {
-        warn_failure(
-            "ffprobe",
-            rel,
-            SubsFailure::FfprobeFailed,
+    let (output, cost) = run_tool(ctx, slot, &FFPROBE, spec, film)?;
+    parse_wanted(&output.stdout).map_err(|()| {
+        film_failed(
+            ctx,
+            &FFPROBE,
+            film,
+            FFPROBE.failed,
+            cost,
             &output.stderr_tail,
-        );
-        return Err(SubsFailure::FfprobeFailed.into());
-    }
-    match parse_wanted(&output.stdout) {
-        Ok(wanted) => Ok(wanted),
-        Err(_) => {
-            warn_failure(
-                "ffprobe",
-                rel,
-                SubsFailure::FfprobeFailed,
-                &output.stderr_tail,
-            );
-            Err(SubsFailure::FfprobeFailed.into())
-        }
-    }
+        )
+    })
+}
+
+struct Tool {
+    name: &'static str,
+    not_started: SubsFailure,
+    timed_out: SubsFailure,
+    failed: SubsFailure,
+}
+
+const FFPROBE: Tool = Tool {
+    name: "ffprobe",
+    not_started: SubsFailure::FfprobeFailed,
+    timed_out: SubsFailure::FfprobeTimeout,
+    failed: SubsFailure::FfprobeFailed,
+};
+
+const FFMPEG: Tool = Tool {
+    name: "ffmpeg",
+    not_started: SubsFailure::FfmpegError,
+    timed_out: SubsFailure::FfmpegTimeout,
+    failed: SubsFailure::FfmpegFailed,
+};
+
+fn run_tool(
+    ctx: &SubsCtx<'_>,
+    slot: &MediaSlot,
+    tool: &Tool,
+    spec: ChildSpec<'_>,
+    film: &FailureKey,
+) -> Result<(ChildOutput, Duration), Ended> {
+    let started = Instant::now();
+    let result = sandbox::run(slot, spec, ctx.config.landlock, ctx.is_stopped);
+    let cost = started.elapsed();
+    let not_started = |stderr: &str| {
+        warn_failure(tool.name, &film.path, tool.not_started, stderr);
+        Err(tool.not_started.into())
+    };
+    let (failure, stderr) = match result {
+        Ok(output) if output.status_ok => return Ok((output, cost)),
+        Ok(output) if output.set_up_failed => return not_started(&output.stderr_tail),
+        Ok(output) => (tool.failed, output.stderr_tail),
+        Err(ChildError::Stopped) => return Err(Ended::Stopped),
+        Err(ChildError::Spawn) => return not_started(""),
+        Err(ChildError::Timeout) => (tool.timed_out, String::new()),
+        Err(ChildError::OutputTooLarge) => (tool.failed, String::new()),
+    };
+    Err(film_failed(ctx, tool, film, failure, cost, &stderr))
+}
+
+fn film_failed(
+    ctx: &SubsCtx<'_>,
+    tool: &Tool,
+    film: &FailureKey,
+    failure: SubsFailure,
+    cost: Duration,
+    stderr: &str,
+) -> Ended {
+    warn_failure(tool.name, &film.path, failure, stderr);
+    ctx.failures.remember(film.clone(), Err(failure), cost);
+    failure.into()
 }
 
 #[derive(Debug)]
