@@ -227,7 +227,7 @@ fn start_isolation(
     let (app, active, exposed) = (Arc::clone(app), Arc::clone(active), Arc::clone(exposed));
     thread::Builder::new()
         .name("isolation".to_owned())
-        .spawn(move || watch_isolation(isolation, &app, &active, &exposed))
+        .spawn(move || watch_isolation(isolation, lines, &app, &active, &exposed))
         .map(drop)
         .map_err(|error| {
             log::error!("cannot start the isolation check: {error}");
@@ -267,6 +267,7 @@ fn log_isolation(lines: &[Line]) {
 
 fn watch_isolation(
     mut isolation: Isolation,
+    mut before: Vec<Line>,
     app: &App,
     active: &ActiveTunnels,
     exposed: &AtomicBool,
@@ -278,8 +279,18 @@ fn watch_isolation(
             app.stop.request();
             active.close_all();
             log_isolation(&lines);
+        } else {
+            for line in new_warnings(&before, &lines) {
+                log::warn!("isolation: {line}");
+            }
         }
+        before = lines;
     }
+}
+
+fn new_warnings<'a>(before: &'a [Line], now: &'a [Line]) -> impl Iterator<Item = &'a Line> {
+    now.iter()
+        .filter(|line| line.level == Level::Warning && !before.contains(line))
 }
 
 pub fn healthcheck() -> ExitCode {
@@ -862,6 +873,31 @@ mod tests {
             assert!(!allow_root(Some(value.into())), "{value}");
         }
         assert!(!allow_root(None));
+    }
+
+    #[test]
+    fn only_a_warning_that_the_check_before_did_not_have_is_new() {
+        let line = |level, text: &str| Line {
+            level,
+            text: text.to_owned(),
+        };
+        let start = [
+            line(Level::Warning, "a database"),
+            line(Level::Ok, "no route past the VPN"),
+        ];
+        let next = [
+            line(Level::Ok, "the Docker host does not answer"),
+            line(Level::Warning, "a route past the VPN"),
+        ];
+        let texts = |before: &[Line], now: &[Line]| {
+            new_warnings(before, now)
+                .map(|line| line.text.clone())
+                .collect::<Vec<_>>()
+        };
+        assert!(texts(&start, &start).is_empty());
+        assert_eq!(texts(&start, &next), ["a route past the VPN"]);
+        assert!(texts(&next, &next).is_empty());
+        assert!(texts(&next, &start[1..]).is_empty());
     }
 
     #[test]

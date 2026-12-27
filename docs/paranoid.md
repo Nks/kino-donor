@@ -168,7 +168,7 @@ It lets only answers out. The agent still cannot open a connection to the server
 
 `check-isolation` prints one line for each check: `OK`, `WARNING` or `FAIL`, with what to do. It does not use your token and sends nothing to the hub. In setup B it only opens connections to it.
 
-With `PARANOID_MODE=true` the agent makes the same checks before it contacts the hub, and checks the network again every 30 seconds. After a `FAIL` it writes the line to the log, stops all streams and ends with exit code 1. At the start it waits up to a minute for the VPN. Docker starts a container that ended again; it sends nothing to the hub until the check passes.
+With `PARANOID_MODE=true` the agent makes the same checks before it contacts the hub, and checks the network again every 30 seconds. After a `FAIL` it writes the line to the log, stops all streams and ends with exit code 1. A new `WARNING` is written to the log once. At the start it waits up to a minute for the VPN. Docker starts a container that ended again; it sends nothing to the hub until the check passes.
 
 | It checks | How |
 | --- | --- |
