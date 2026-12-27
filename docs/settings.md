@@ -42,6 +42,8 @@ Video, subtitles and error replies count as traffic. The film list and the regul
 
 When a traffic limit is reached or the hours end, the agent stops all streams and goes offline. It comes back by itself, up to a minute after the limit has ended.
 
+If the file with the counted traffic, `usage.json`, is damaged, the agent writes a warning to the log, keeps the file as `usage.json.bad` and counts from 0 again.
+
 ## Library
 
 | Setting | Default | Meaning |
