@@ -1,4 +1,8 @@
 version: 2
+multi-ecosystem-groups:
+  images-and-toolchain:
+    schedule:
+      interval: weekly
 updates:
   - package-ecosystem: cargo
     directory: "/"
@@ -16,19 +20,19 @@ updates:
       github-actions:
         patterns:
           - "*"
+  # One pull request: the Dockerfile refuses an image whose Rust is not the one in rust-toolchain.toml.
   - package-ecosystem: docker
     directory: "/"
-    schedule:
-      interval: weekly
-    groups:
-      docker:
-        patterns:
-          - "*"
+    patterns:
+      - "*"
+    multi-ecosystem-group: images-and-toolchain
   - package-ecosystem: docker
     directory: "/scripts"
-    schedule:
-      interval: weekly
-    groups:
-      docker-scripts:
-        patterns:
-          - "*"
+    patterns:
+      - "*"
+    multi-ecosystem-group: images-and-toolchain
+  - package-ecosystem: rust-toolchain
+    directory: "/"
+    patterns:
+      - "*"
+    multi-ecosystem-group: images-and-toolchain
