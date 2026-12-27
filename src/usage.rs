@@ -511,7 +511,7 @@ fn damaged(usage_path: &Path, bad_path: &Path, message: &str) -> io::Result<BTre
         return Err(error);
     }
     log::warn!(
-        "keeping damaged usage file {} aside as {}: {message}",
+        "keeping damaged usage file {} aside as {}, counting from 0 again: {message}",
         usage_path.display(),
         bad_path.display()
     );

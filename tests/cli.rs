@@ -1028,3 +1028,25 @@ fn paranoid_mode_ends_before_the_hub_hears_anything() {
         "{shown}"
     );
 }
+
+#[test]
+fn the_log_says_that_damaged_counters_start_again_at_0() {
+    let fixture = Fixture::new();
+    fs::write(fixture.state.join("usage.json"), "{broken").unwrap();
+    let log = fixture.temp.path().join("log");
+    let _agent = Agent(
+        fixture
+            .command(&["run"], &[("DONOR_TOKEN", "test-token")])
+            .stdout(fs::File::create(&log).unwrap())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut written = String::new();
+    while !written.contains("damaged usage file") && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+        written = fs::read_to_string(&log).unwrap();
+    }
+    assert!(written.contains("counting from 0 again"), "{written}");
+}
