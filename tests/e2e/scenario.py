@@ -657,7 +657,8 @@ def log(args) -> int:
     checks = Checks()
     manifest = load_manifest(args.manifest)
     count = len(manifest["catalog"])
-    names = [Path(str(item["rel_path"])).name for item in manifest["catalog"]]
+    paths = [str(item["rel_path"]) for item in manifest["catalog"]]
+    names = [Path(path).name for path in paths]
     lines = sys.stdin.read().splitlines()
     prefix = r"\S+ \[donor\] INFO "
     events = (
@@ -677,11 +678,16 @@ def log(args) -> int:
 
     def no_names():
         for line in lines:
-            if "INFO access " not in line and any(name in line for name in names):
-                return f"file name outside the access log: {line}"
+            text = line
+            for path in paths:
+                text = re.sub(
+                    rf"^\S+ \[donor\] WARN ffprobe failed for {re.escape(path)}: ", "", text, count=1
+                )
+            if "INFO access " not in text and any(name in text for name in names):
+                return f"unexpected file name: {line}"
         return None
 
-    run_check(checks, "rust log without file names", no_names)
+    run_check(checks, "rust log names films only for a request or a failed ffprobe", no_names)
     return checks.status()
 
 

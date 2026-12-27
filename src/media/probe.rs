@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs::File;
 use std::os::fd::AsRawFd;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -70,23 +71,32 @@ fn warn_film(film: &str, reason: &str) {
     }
     log.failures = log.failures.saturating_add(1);
     if log.failures <= FAILURE_LOG_LINES {
-        log::warn!("ffprobe failed for a film (LOG_LEVEL=DEBUG names it): {reason}");
-        log::debug!("ffprobe failed for {film}");
+        log::warn!("ffprobe failed for {film}: {reason}");
     }
     if log.failures == FAILURE_LOG_LINES {
         log::warn!("more films on which ffprobe fails are not logged for an hour");
     }
 }
 
-fn path_of(file: &File) -> String {
-    std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).map_or_else(
-        |_| "a film".to_owned(),
-        |path| path.to_string_lossy().into_owned(),
-    )
+fn path_of(file: &File) -> Option<PathBuf> {
+    std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()
+}
+
+fn name_in_library(cfg: &Config, path: Option<&Path>) -> String {
+    let Some(path) = path else {
+        return "a film".to_owned();
+    };
+    [&cfg.movies_dir, &cfg.tv_dir]
+        .into_iter()
+        .filter_map(|root| root.canonicalize().ok())
+        .find_map(|root| path.strip_prefix(root).ok())
+        .unwrap_or(path)
+        .to_string_lossy()
+        .into_owned()
 }
 
 pub fn probe(cfg: &Config, stop: &Stop, input: File) -> ProbeOutcome {
-    let film = path_of(&input);
+    let path = path_of(&input);
     let slot = match sandbox::media_slot(&|| stop.is_set(), None) {
         Ok(slot) => slot,
         Err(SlotError::Stopped) => return ProbeOutcome::Failed { at_unix: 0 },
@@ -147,7 +157,7 @@ pub fn probe(cfg: &Config, stop: &Stop, input: File) -> ProbeOutcome {
         Err(ChildError::Stopped) => None,
     };
     if let Some(reason) = reason {
-        warn_film(&film, &reason);
+        warn_film(&name_in_library(cfg, path.as_deref()), &reason);
     }
     ProbeOutcome::Failed {
         at_unix: now_unix(),

@@ -19,53 +19,44 @@ use kino_donor::media::sandbox::set_test_sandbox_exe;
 use kino_donor::shutdown::Stop;
 use kino_donor::types::ProbeOutcome;
 
-static LINES: Mutex<Vec<(log::Level, String)>> = Mutex::new(Vec::new());
+static WARNINGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-struct Lines;
+struct Warnings;
 
-impl log::Log for Lines {
+impl log::Log for Warnings {
     fn enabled(&self, _: &log::Metadata) -> bool {
         true
     }
 
     fn log(&self, record: &log::Record) {
-        let line = (record.level(), record.args().to_string());
-        LINES.lock().unwrap().push(line);
+        WARNINGS.lock().unwrap().push(record.args().to_string());
     }
 
     fn flush(&self) {}
 }
 
 #[test]
-fn a_failed_probe_gives_the_reason_but_names_the_film_only_for_debug() {
-    log::set_logger(&Lines).unwrap();
-    log::set_max_level(log::LevelFilter::Debug);
+fn a_failed_probe_names_the_film_and_the_reason_but_does_not_flood_the_log() {
+    log::set_logger(&Warnings).unwrap();
+    log::set_max_level(log::LevelFilter::Warn);
     set_test_sandbox_exe(PathBuf::from(env!("CARGO_BIN_EXE_kino-donor")));
     let dir = tempfile::tempdir().unwrap();
-    let film = dir.path().join("broken film.mkv");
+    let library = dir.path().join("library");
+    let film = library.join("A folder/broken film.mkv");
+    std::fs::create_dir_all(film.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&library, dir.path().join("mounted")).unwrap();
     std::fs::write(&film, b"not a media file").unwrap();
     let (mut config, _) =
         Config::from_lookup(&|name| (name == "DONOR_TOKEN").then(|| "test-token".into())).unwrap();
+    config.movies_dir = dir.path().join("other");
+    config.tv_dir = dir.path().join("mounted");
     config.ffprobe_path = PathBuf::from("/usr/bin/ffprobe");
     let warnings = |config: &Config| {
         let outcome = probe(config, &Stop::new(), File::open(&film).unwrap());
         assert!(matches!(outcome, ProbeOutcome::Failed { .. }));
-        let lines = std::mem::take(&mut *LINES.lock().unwrap());
-        let (warnings, names): (Vec<_>, Vec<_>) = lines
-            .into_iter()
-            .partition(|(level, _)| *level == log::Level::Warn);
-        let warnings: Vec<_> = warnings.into_iter().map(|(_, text)| text).collect();
-        assert!(!warnings.concat().contains("broken film"), "{warnings:?}");
-        let name = (
-            log::Level::Debug,
-            format!("ffprobe failed for {}", film.display()),
-        );
-        assert_eq!(names.is_empty(), warnings.is_empty());
-        assert!(names.iter().all(|line| *line == name), "{names:?}");
-        warnings
+        std::mem::take(&mut *WARNINGS.lock().unwrap())
     };
-    let line =
-        |reason: &str| format!("ffprobe failed for a film (LOG_LEVEL=DEBUG names it): {reason}");
+    let line = |reason: &str| format!("ffprobe failed for A folder/broken film.mkv: {reason}");
     let real = warnings(&config);
     assert_eq!(real.len(), 1, "{real:?}");
     assert!(real[0].starts_with(&line("")), "{real:?}");
