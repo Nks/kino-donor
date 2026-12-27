@@ -2542,6 +2542,83 @@ fn films_of_a_failing_folder_leave_when_the_grace_time_ends() {
     assert_eq!(published_paths(&state_path), films[..2]);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn every_loss_has_its_own_grace_time() {
+    let (temp, movies, tv, state_path) = fixture();
+    let films = four_films(&movies);
+    let grace = Duration::from_secs(4);
+    let (scanner, _counters, _stop) =
+        build_scanner_with_grace(&movies, &tv, &state_path, ProbeMode::Ok, "", grace);
+    assert!(scanner.scan_once().published());
+    walk_marker(&movies.join("m"));
+    let (scanner, _) = scan_that_fails_from("m", scanner);
+    std::thread::sleep(Duration::from_secs(2));
+    std::fs::rename(&movies, temp.path().join("away")).unwrap();
+    scanner.scan_once();
+    assert_eq!(published_paths(&state_path), films);
+    std::thread::sleep(Duration::from_millis(2_100));
+    scanner.scan_once();
+    assert_eq!(published_paths(&state_path), films[..2]);
+    std::thread::sleep(Duration::from_secs(2));
+    scanner.scan_once();
+    assert!(published_paths(&state_path).is_empty());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn folder_that_still_fails_when_its_library_returns_gets_no_second_grace_time() {
+    let (temp, movies, tv, state_path) = fixture();
+    let films = four_films(&movies);
+    let grace = Duration::from_secs(4);
+    let (scanner, _counters, _stop) =
+        build_scanner_with_grace(&movies, &tv, &state_path, ProbeMode::Ok, "", grace);
+    assert!(scanner.scan_once().published());
+    walk_marker(&movies.join("m"));
+    let away = temp.path().join("away");
+    std::fs::rename(&movies, &away).unwrap();
+    scanner.scan_once();
+    std::thread::sleep(Duration::from_secs(2));
+    std::fs::rename(&away, &movies).unwrap();
+    let (scanner, _) = scan_that_fails_from("m", scanner);
+    assert_eq!(published_paths(&state_path), films);
+    std::thread::sleep(Duration::from_millis(2_100));
+    let (_scanner, _) = scan_that_fails_from("m", scanner);
+    assert_eq!(published_paths(&state_path), films[..2]);
+}
+
+#[cfg(unix)]
+#[test]
+fn grace_time_that_begins_in_a_retry_pass_ends() {
+    let (_temp, movies, tv, state_path) = fixture();
+    write_sparse(&movies.join("Locked/a.mkv"), BROKEN);
+    let mut config = make_config(&movies, &tv, &state_path, "");
+    Arc::get_mut(&mut config).unwrap().root_missing_grace = Duration::from_secs(2);
+    let (scanner, _counters, _stop) = build_scanner_with_config(config, ProbeMode::FailBroken);
+    assert!(scanner.scan_once().published());
+    let warnings = Arc::new(AtomicUsize::new(0));
+    let noted = Arc::clone(&warnings);
+    let hook = move |line: &str| {
+        noted.fetch_add(
+            usize::from(line.contains("failed during the scan")),
+            Ordering::SeqCst,
+        );
+    };
+    set_mode(&movies.join("Locked"), 0o000);
+    with_log(hook, || {
+        for _ in 0..2 {
+            std::thread::sleep(Duration::from_millis(80));
+            assert!(scanner.retry_failed_probes().completed());
+            assert_eq!(published_paths(&state_path), vec!["Locked/a.mkv"]);
+        }
+        std::thread::sleep(Duration::from_secs(2));
+        assert!(scanner.retry_failed_probes().completed());
+    });
+    set_mode(&movies.join("Locked"), 0o700);
+    assert!(published_paths(&state_path).is_empty());
+    assert_eq!(warnings.load(Ordering::SeqCst), 1);
+}
+
 #[test]
 fn folder_that_was_away_only_for_the_walk_is_looked_at_again() {
     let (temp, movies, tv, state_path) = fixture();

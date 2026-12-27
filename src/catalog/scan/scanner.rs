@@ -109,6 +109,7 @@ pub struct ScanCtx {
     pub retry_pass: Duration,
 }
 
+type Film = (Kind, String, Entry);
 type FailedMap = HashMap<(Kind, String), FailedFilm>;
 
 #[derive(Debug, Clone, Copy)]
@@ -134,7 +135,8 @@ struct ScannerState {
     saved_dirs: HashMap<String, i64>,
     recent: HashMap<(Kind, String), RecentFilm>,
     failed: FailedMap,
-    first_missing: HashMap<Kind, Instant>,
+    lost: HashMap<(Kind, String), Instant>,
+    first_scan: Option<Instant>,
     read_kinds: HashSet<Kind>,
     completed: bool,
 }
@@ -157,8 +159,9 @@ struct Pass {
     failed_now: Vec<((Kind, String), Duration)>,
     failed_before: Vec<(Kind, String)>,
     last_failed_before: Option<Instant>,
-    unopened: Vec<(Kind, String, Entry)>,
-    losing: HashSet<Kind>,
+    unopened: Vec<Film>,
+    lost: HashMap<(Kind, String), Instant>,
+    loss_seen: Option<Instant>,
     summary: ScanSummary,
 }
 
@@ -517,19 +520,15 @@ impl Scanner {
         let had_catalog = self.ctx.index.is_ready();
         let previous_index = self.ctx.index.load();
         let env_rules = parse_env(&self.ctx.config.exclude_dirs);
-        let (mut first_missing, mut read_kinds, completed) = {
-            let guard = lock(&self.state);
-            (
-                guard.first_missing.clone(),
-                guard.read_kinds.clone(),
-                guard.completed,
-            )
+        let (mut read_kinds, completed) = {
+            let mut guard = lock(&self.state);
+            guard.first_scan.get_or_insert_with(Instant::now);
+            (guard.read_kinds.clone(), guard.completed)
         };
         let mut dirs: HashMap<String, i64> = HashMap::new();
         let mut recent = HashMap::new();
         let mut plan = CatalogPlan::new(&self.ctx.state);
         let mut any_root = false;
-        let mut walked_kinds = Vec::new();
         let mut missed = Vec::new();
         let mut unmatched =
             (!completed).then(|| UnmatchedRules::new(&self.ctx.config.exclude_dirs));
@@ -566,36 +565,42 @@ impl Scanner {
                 }
             }
             let mut files = walked.files;
+            files.sort_unstable_by(|left, right| left.rel.cmp(&right.rel));
+            let mut missed_here = films_except(&previous_index, kind, &files);
             let Some(root) = root.as_deref().filter(|_| !files.is_empty()) else {
                 if !read_kinds.contains(&kind) {
-                    self.set_aside(&mut pass, &previous_index, kind, &mut first_missing);
+                    self.set_aside(&mut pass, &previous_index, kind);
                     continue;
                 }
-                let new_missing = !first_missing.contains_key(&kind);
-                let kept = self.missing_root_entries(
-                    &previous_index,
-                    kind,
-                    root.as_deref(),
-                    &walked.unreadable_dirs,
-                    &mut first_missing,
-                );
-                let Some(kept) = kept else {
-                    walked_kinds.push(kind);
-                    let missed = films_except(&previous_index, kind, &[]);
-                    pass.unopened.extend(self.not_gone(&env_rules, missed));
+                let unreadable = &walked.unreadable_dirs;
+                let readable = root.as_deref().filter(|_| !unreadable.contains(""));
+                let mut state = new_walk_state(&env_rules);
+                missed_here.retain(|(_, rel, entry)| {
+                    !kept_path_excluded(readable, &mut state, unreadable, rel, entry.size)
+                });
+                if missed_here.is_empty()
+                    || readable.is_some_and(|root| holds_video(root, &mut PathBuf::new(), 0))
+                {
+                    pass.unopened.extend(self.not_gone(&env_rules, missed_here));
                     continue;
-                };
+                }
+                let (kept, newly_lost) = self.in_grace(&mut pass, missed_here.iter().collect());
                 if kept.is_empty() {
                     continue;
                 }
-                if new_missing {
+                if newly_lost > 0 {
+                    warn!(
+                        "media root {} missing or empty; preserving previous catalog for {:?}",
+                        kind.as_str(),
+                        self.ctx.config.root_missing_grace
+                    );
                     plan.start_writing();
                 }
                 pass.summary.preserved += kept.len();
                 pass.summary.roots_failed.push(kind);
-                for entry in kept {
+                for (_, _, entry) in kept {
                     if entry.probe_failed
-                        && let Some(record) = self.previous_record(entry)
+                        && let Some(record) = self.previous_record(*entry)
                     {
                         self.carry_failed(&mut pass, &record);
                     }
@@ -603,10 +608,8 @@ impl Scanner {
                 }
                 continue;
             };
-            walked_kinds.push(kind);
             read_kinds.insert(kind);
-            files.sort_unstable_by(|left, right| left.rel.cmp(&right.rel));
-            missed.extend(films_except(&previous_index, kind, &files));
+            missed.extend(missed_here);
             for file in files {
                 if self.ctx.stop.is_set() {
                     return pass.summary.ended(PassEnd::Aborted);
@@ -663,7 +666,6 @@ impl Scanner {
         }
         if !any_root && !completed {
             warn!("no media root is mounted yet; publishing nothing and trying again shortly");
-            lock(&self.state).first_missing = first_missing;
             pass.summary.roots_failed = Kind::ALL.to_vec();
             return pass.summary.ended(PassEnd::NoLibrary);
         }
@@ -674,25 +676,14 @@ impl Scanner {
             self.not_gone(&env_rules, missed)
         });
         if changed || !pass.unopened.is_empty() {
-            self.settle_plan(
-                &mut pass,
-                &mut plan,
-                &previous_index,
-                &env_rules,
-                &mut first_missing,
-            );
+            self.settle_plan(&mut pass, &mut plan, &previous_index, &env_rules);
             if self.ctx.stop.is_set() {
                 return pass.summary.ended(PassEnd::Aborted);
             }
         }
-        for kind in walked_kinds {
-            if !pass.losing.contains(&kind) {
-                first_missing.remove(&kind);
-            }
-        }
         let unsaved = {
             let mut guard = lock(&self.state);
-            guard.first_missing = first_missing;
+            guard.lost = std::mem::take(&mut pass.lost);
             guard.saved_dirs != dirs
         };
         if unsaved && let Err(error) = self.ctx.state.save_dirs(&dirs) {
@@ -811,18 +802,12 @@ impl Scanner {
             }
         }
         if self.mtime_changed() || !pass.unopened.is_empty() {
-            let mut first_missing = lock(&self.state).first_missing.clone();
-            self.settle_plan(
-                &mut pass,
-                &mut plan,
-                &previous_index,
-                &env_rules,
-                &mut first_missing,
-            );
+            self.settle_plan(&mut pass, &mut plan, &previous_index, &env_rules);
             if self.ctx.stop.is_set() {
                 return pass.summary.ended(PassEnd::Aborted);
             }
         }
+        lock(&self.state).lost.extend(pass.lost.drain());
         let had = (previous_index.len(), had_catalog);
         self.finish_pass(pass, plan, had, false, |state| {
             for key in locked_dirs {
@@ -1150,14 +1135,7 @@ impl Scanner {
             };
         schedule.library_check = None;
         if summary.completed() && !summary.roots_failed.is_empty() {
-            let since = {
-                let state = lock(&self.state);
-                let failed = summary.roots_failed.iter();
-                failed
-                    .filter_map(|kind| state.first_missing.get(kind))
-                    .min()
-                    .copied()
-            };
+            let since = lock(&self.state).lost.values().min().copied();
             let grace_end = since.and_then(|at| at.checked_add(self.ctx.config.root_missing_grace));
             schedule.library_missing(finished, grace_end);
         }
@@ -1205,15 +1183,10 @@ impl Scanner {
         }
     }
 
-    fn set_aside(
-        &self,
-        pass: &mut Pass,
-        previous_index: &Index,
-        kind: Kind,
-        first_missing: &mut HashMap<Kind, Instant>,
-    ) {
-        let since = *first_missing.entry(kind).or_insert_with(Instant::now);
-        let in_grace = since.elapsed() < self.ctx.config.root_missing_grace;
+    fn set_aside(&self, pass: &mut Pass, previous_index: &Index, kind: Kind) {
+        let first_scan = lock(&self.state).first_scan;
+        let in_grace =
+            first_scan.is_none_or(|at| at.elapsed() < self.ctx.config.root_missing_grace);
         if in_grace {
             pass.set_aside_journaled(kind);
         }
@@ -1265,52 +1238,26 @@ impl Scanner {
         }
     }
 
-    fn missing_root_entries(
-        &self,
-        previous_index: &Index,
-        kind: Kind,
-        root: Option<&MediaRoot>,
-        unreadable_dirs: &HashSet<String>,
-        first_missing: &mut HashMap<Kind, Instant>,
-    ) -> Option<Vec<Entry>> {
-        let grace = self.ctx.config.root_missing_grace;
-        let env_rules = parse_env(&self.ctx.config.exclude_dirs);
-        let mut state = new_walk_state(&env_rules);
-        let readable = root.filter(|_| !unreadable_dirs.contains(""));
-        let kept: Vec<Entry> = catalog_order(previous_index)
-            .into_iter()
-            .filter(|(entry_kind, rel, entry)| {
-                *entry_kind == kind
-                    && !kept_path_excluded(readable, &mut state, unreadable_dirs, rel, entry.size)
-            })
-            .map(|(_, _, entry)| entry)
-            .collect();
-        if kept.is_empty()
-            || grace.is_zero()
-            || readable.is_some_and(|root| holds_video(root, &mut PathBuf::new(), 0))
-        {
-            return None;
-        }
-        let since = *first_missing.entry(kind).or_insert_with(|| {
-            warn!(
-                "media root {} missing or empty; preserving previous catalog for {:?}",
-                kind.as_str(),
-                grace
-            );
-            Instant::now()
+    /// Returns the lost films that may stay, and how many of them were not lost before.
+    fn in_grace<'f>(&self, pass: &mut Pass, mut films: Vec<&'f Film>) -> (Vec<&'f Film>, usize) {
+        let now = *pass.loss_seen.get_or_insert_with(Instant::now);
+        let state = lock(&self.state);
+        let mut newly_lost = 0;
+        films.retain(|(kind, rel, _)| {
+            let film = (*kind, rel.clone());
+            let known = state.lost.get(&film).copied();
+            let since = known.unwrap_or(now);
+            let stays = since.elapsed() < self.ctx.config.root_missing_grace;
+            if stays {
+                newly_lost += usize::from(known.is_none());
+                pass.lost.insert(film, since);
+            }
+            stays
         });
-        Some(if since.elapsed() < grace {
-            kept
-        } else {
-            Vec::new()
-        })
+        (films, newly_lost)
     }
 
-    fn not_gone(
-        &self,
-        env_rules: &[Rule],
-        mut films: Vec<(Kind, String, Entry)>,
-    ) -> Vec<(Kind, String, Entry)> {
+    fn not_gone(&self, env_rules: &[Rule], mut films: Vec<Film>) -> Vec<Film> {
         for kind in Kind::ALL {
             if films.iter().any(|(of, _, _)| *of == kind) {
                 let mut check = LateCheck::new(self.ctx.roots.get(kind), env_rules);
@@ -1332,7 +1279,6 @@ impl Scanner {
         plan: &mut CatalogPlan<'_>,
         previous: &Index,
         env_rules: &[Rule],
-        first_missing: &mut HashMap<Kind, Instant>,
     ) {
         let unopened = std::mem::take(&mut pass.unopened);
         let mut left_out = HashSet::new();
@@ -1355,41 +1301,36 @@ impl Scanner {
             });
             let mut kept = Vec::new();
             let mut lost = Vec::new();
-            for (_, rel, entry) in unopened.iter().filter(|(of, _, _)| *of == kind) {
-                match check.missed_film(rel, entry) {
+            for film in unopened.iter().filter(|(of, _, _)| *of == kind) {
+                match check.missed_film(&film.1, &film.2) {
                     LateState::Unchanged => {
                         present = true;
-                        kept.push((rel, entry));
+                        kept.push(film);
                     }
                     LateState::Present => present = true,
                     LateState::Hidden => {}
-                    LateState::Failed => lost.push((true, rel, entry)),
-                    LateState::Gone | LateState::Refused => lost.push((false, rel, entry)),
+                    LateState::Failed => lost.push((true, film)),
+                    LateState::Gone | LateState::Refused => lost.push((false, film)),
                 }
             }
             if present {
                 left_out.extend(gone);
-                lost.retain(|(failed, _, _)| *failed);
+                lost.retain(|(failed, _)| *failed);
             }
-            let grace = self.ctx.config.root_missing_grace;
-            if !lost.is_empty() && !grace.is_zero() {
-                pass.losing.insert(kind);
-                let since = *first_missing.entry(kind).or_insert_with(|| {
-                    warn!(
-                        "media root {} failed during the scan; keeping {} saved files for {grace:?}",
-                        kind.as_str(),
-                        lost.len()
-                    );
-                    Instant::now()
-                });
-                if since.elapsed() < grace {
-                    kept.extend(lost.into_iter().map(|(_, rel, entry)| (rel, entry)));
-                }
+            let lost = lost.into_iter().map(|(_, film)| film).collect();
+            let (in_grace, newly_lost) = self.in_grace(pass, lost);
+            if newly_lost > 0 {
+                warn!(
+                    "media root {} failed during the scan; keeping {newly_lost} saved files for {:?}",
+                    kind.as_str(),
+                    self.ctx.config.root_missing_grace
+                );
             }
+            kept.extend(in_grace);
             if !kept.is_empty() && !pass.summary.roots_failed.contains(&kind) {
                 pass.summary.roots_failed.push(kind);
             }
-            for (rel, entry) in kept {
+            for (_, rel, entry) in kept {
                 pass.summary.preserved += 1;
                 if entry.probe_failed {
                     let film = (kind, rel.clone());
@@ -1476,8 +1417,8 @@ fn catalog_order(index: &Index) -> Vec<(Kind, &str, Entry)> {
     entries
 }
 
-fn films_except(previous: &Index, kind: Kind, found: &[WalkedFile]) -> Vec<(Kind, String, Entry)> {
-    let mut films: Vec<(Kind, String, Entry)> = previous
+fn films_except(previous: &Index, kind: Kind, found: &[WalkedFile]) -> Vec<Film> {
+    let mut films: Vec<Film> = previous
         .iter()
         .filter(|((of, rel), _)| {
             *of == kind

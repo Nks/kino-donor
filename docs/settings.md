@@ -57,7 +57,7 @@ If the file with the counted traffic, `usage.json`, is damaged, the agent writes
 | `PLEX_DB` | none | Plex database, read to find film numbers. |
 | `JELLYFIN_DB` | none | Jellyfin database, read to find film numbers. |
 
-When a media folder disappears while the agent runs, its films stay on the list for `ROOT_MISSING_GRACE_SEC`. The same is true for a folder in it that a disk error makes unreadable. The agent looks every minute if the media folder is back, and then scans, at least 5 minutes after the last scan. A folder that you delete, or that the agent has no right to read, leaves the list with the next scan.
+When a media folder disappears while the agent runs, its films stay on the list for `ROOT_MISSING_GRACE_SEC`. The same is true for a folder in it that a disk error makes unreadable. The time counts for each film from the scan that first misses it. The agent looks every minute if the media folder is back, and then scans, at least 5 minutes after the last scan. A folder that you delete, or that the agent has no right to read, leaves the list with the next scan.
 
 To use a database, mount its folder read-only and name the file:
 
