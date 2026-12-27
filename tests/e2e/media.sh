@@ -5,7 +5,24 @@ umask 022
 MEDIA=${MEDIA_ROOT:-/media}
 FIXTURES=${FIXTURES_DIR:-/fixtures}
 mkdir -p "$MEDIA/movies/excluded" "$MEDIA/movies/ignored" "$MEDIA/tv" \
-    "$FIXTURES" /outside /state
+    "$FIXTURES" /outside/server /state
+
+# Only read with E2E_TRIGGERS=1. Its film is not in the library, so the list stays the same.
+python3 - <<'EOF'
+import sqlite3
+
+database = sqlite3.connect("/outside/server/jellyfin.db")
+database.executescript("""
+PRAGMA journal_mode = WAL;
+CREATE TABLE BaseItemProviders (ItemId TEXT, ProviderId TEXT, ProviderValue TEXT);
+CREATE TABLE BaseItems (Id TEXT PRIMARY KEY, Type TEXT, Path TEXT, SeriesId TEXT, Size INTEGER,
+    IsVirtualItem INTEGER, DateLastSaved TEXT);
+INSERT INTO BaseItems VALUES ('one', 'MediaBrowser.Controller.Entities.Movies.Movie',
+    '/media/movies/not-here.mkv', NULL, 1048577, 0, '');
+INSERT INTO BaseItemProviders VALUES ('one', 'Imdb', 'tt0000001');
+""")
+database.close()
+EOF
 
 cat > /tmp/e2e-sub-one.srt <<'EOF'
 1

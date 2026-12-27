@@ -123,6 +123,38 @@ services:
 
 Write `COMPOSE_FILE=compose.yaml:compose.vpn.yaml` into `.env` and run `docker compose up -d`.
 
+## Databases and webhooks
+
+The agent can [find new films faster](settings.md#find-new-films-faster) in paranoid mode too. Both ways weaken it a little, and `check-isolation` gives a `WARNING` for each.
+
+**A database is the better way.** It is a file and needs no network. But it can contain password hashes and access tokens, and a fault in the agent could read them.
+
+**With a [webhook](settings.md#webhooks)** the media server and the agent must be in the same Docker network. Docker publishes no port for the isolated network.
+
+In setup A the agent can then reach the server, and through a fault in the server all that the server can reach, for example your home network. If you still want it, connect the server to the isolated network in its own compose file. `docker network ls` shows the name of the network:
+
+<!-- webhook in setup A -->
+```yaml
+services:
+  jellyfin:
+    networks: [default, kino-donor]
+networks:
+  kino-donor:
+    external: true
+    name: kino-donor_isolated
+```
+
+The address for the server is `http://kino-donor:8099/webhook/<password>`, as usual.
+
+In setup B the server must be in a network of gluetun, and the address is `http://gluetun:8099/webhook/<password>`. The rules above also stop the answers to the server. Add this as the last line of `post-rules.txt`:
+
+<!-- rules B for webhooks -->
+```text
+iptables -I OUTPUT -o eth+ -m conntrack --ctstate ESTABLISHED -j ACCEPT
+```
+
+It lets only answers out. The agent still cannot open a connection to the server.
+
 ## About gluetun
 
 - Make `post-rules.txt` before the first start. Without it, gluetun does not start. After a change to it, run `docker compose up -d --force-recreate`.
@@ -142,10 +174,10 @@ With `PARANOID_MODE=true` the agent makes the same checks before it contacts the
 | --- | --- |
 | The process | Not root, no capabilities, no new rights, seccomp on. |
 | The files | The root file system, films and databases are read-only, there is no socket of Docker, Podman or containerd, and Landlock limits the files. |
-| Setup A | No route leaves the network. The first and the last address of the network, where Docker puts the host, do not answer. |
+| Setup A | No route leaves the network. The first and the last address of the network, where Docker puts the host, do not answer. If a container has one of them, there is a `WARNING`. |
 | Setup B | The way to every address of the hub is a VPN interface. No route leads past it to another network. The hub does not answer through any other interface. |
 
-A database of Plex or Jellyfin gives a `WARNING`: it can contain password hashes and access tokens, and a fault in the agent could read them. Without Linux 6.7 there is a `WARNING` too, because Landlock then does not limit the TCP ports. In setup A the network itself does.
+A database and a webhook port give a `WARNING`, see [above](#databases-and-webhooks). Without Linux 6.7 there is a `WARNING` too, because Landlock then does not limit the TCP ports. In setup A the network itself does.
 
 Setup B has three more:
 
@@ -155,7 +187,7 @@ Setup B has three more:
 
 What it cannot see:
 
-- Other containers in the same network, and a Docker host at another address, which you get with your own `gateway` or `ip_range`.
+- Other containers in the same network at any other address, and a Docker host at another address, which you get with your own `gateway` or `ip_range`.
 - Whether the address in `HUB_RELAY` really is the relay.
 - What the relay and gluetun do with the traffic, and what else gluetun offers in the network of the agent.
 - A change that comes and goes between two checks.

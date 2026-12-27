@@ -31,8 +31,17 @@ services:
       - kino-state:/state
   relay:
     image: $image
+    depends_on: [neighbour]
     environment:
       HUB_URL: https://hub.invalid:8443
+  # Starts first and so gets the first address of the network, where Docker normally puts the host.
+  neighbour:
+    image: $image
+    command: relay
+    user: "1000:1000"
+    environment:
+      HUB_URL: https://hub.invalid:8443
+    networks: [isolated]
 volumes:
   movies:
   tv:
@@ -78,6 +87,9 @@ agent=$(compose "$tmp_dir/nothing.yaml" ps --all --quiet kino-donor)
 check isolated 0 '^OK .*relay is the only way out' 'labels: {test: isolated}'
 check normal 1 '^FAIL .*way out through' 'networks: !override [normal]'
 check plain-internal 1 '^FAIL .*Docker host' 'networks: !override [plain]'
+check neighbour-open-port 0 '^WARNING .*is another container' 'environment: {HUB_RELAY: "relay:8443"}'
+check neighbour-closed-port 0 '^WARNING .*is another container' 'environment: {HUB_RELAY: "relay:9000"}'
+check webhook 0 '^WARNING .*WEBHOOK_PORT' 'environment: {WEBHOOK_PORT: "8099", WEBHOOK_TOKEN_FILE: /missing}'
 
 docker --context "$context" logs "$agent" 2>&1 | grep -q 'Isolation check passed' || {
   printf 'FAIL agent: did not start in the isolated network\n'

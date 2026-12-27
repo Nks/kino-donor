@@ -507,6 +507,10 @@ create_agent() {
             --memory-swap 448m \
             --cpus 2.0 \
             --pids-limit 128
+        if [ "${E2E_TRIGGERS:-0}" = 1 ]; then
+            set -- "$@" -e JELLYFIN_DB=/outside/server/jellyfin.db \
+                -e WEBHOOK_PORT=8099 -e WEBHOOK_TOKEN="$TOKEN-webhook"
+        fi
         docker_cmd create --name "$AGENT" --network "$AGENT_NET" --network-alias agent \
             "$@" \
             --volume "$MEDIA_VOL:/media:ro" --volume "$OUTSIDE_VOL:/outside:ro" --volume "$STATE_VOL:/state" \

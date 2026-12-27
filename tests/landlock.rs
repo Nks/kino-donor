@@ -303,11 +303,8 @@ fn landlock_connect_listed_and_unlisted_ports() {
 }
 
 #[test]
-fn landlock_bind_is_refused() {
-    let (listed_listener, listed_port) = listener();
-    let output = run_child("bind", &[(LISTED_PORT_ENV, listed_port.to_string())]);
-    drop(listed_listener);
-    assert_child(&output);
+fn landlock_refuses_a_new_port_and_keeps_an_open_one() {
+    assert_child(&run_child("bind", &[]));
 }
 
 #[test]
@@ -673,10 +670,10 @@ fn child_connect() {
 }
 
 fn child_bind() {
-    let listed = port_var(LISTED_PORT_ENV);
+    let (open, port) = listener();
     let enforced = enforce(
         &Policy {
-            connect_ports: vec![listed],
+            connect_ports: vec![port],
             ..Policy::default()
         },
         LandlockMode::Auto,
@@ -684,6 +681,8 @@ fn child_bind() {
     .unwrap();
     let expected = kernel_expectation();
     assert_flags(&enforced, expected);
+    let call = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    assert_eq!(open.accept().unwrap().1, call.local_addr().unwrap());
     let result = TcpListener::bind(("127.0.0.1", 0));
     if expected.network {
         assert!(result.is_err());

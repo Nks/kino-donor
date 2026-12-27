@@ -971,8 +971,30 @@ fn check_isolation_has_one_line_per_check_and_needs_no_token() {
     assert!(failed(fixture.movies.to_str().unwrap()), "{stdout}");
     assert!(failed("not a VPN"), "{stdout}");
     assert!(output.stderr.is_empty(), "{output:?}");
+    assert!(!stdout.contains("WEBHOOK_PORT"), "{stdout}");
     let wrong = fixture.output(&["check-isolation"], &[("HUB_RELAY", "relay")]);
     assert_eq!(wrong.status.code(), Some(2), "{wrong:?}");
+}
+
+#[test]
+fn an_open_webhook_port_is_a_warning_also_with_a_bad_password() {
+    let fixture = Fixture::new();
+    let warning = "WARNING network: WEBHOOK_PORT opens a port";
+    for password in ["webhook-token-0123", "short"] {
+        let extra = [
+            ("DONOR_TOKEN", "check-token"),
+            ("PARANOID_MODE", "true"),
+            ("WEBHOOK_PORT", "8099"),
+            ("WEBHOOK_TOKEN", password),
+        ];
+        let check = text(&fixture.output(&["check-isolation"], &extra).stdout);
+        assert_eq!(check.matches(warning).count(), 1, "{password}: {check}");
+        let config = fixture.output(&["check-config"], &extra);
+        let shown = text(&config.stdout) + &text(&config.stderr);
+        let is_read = password != "short";
+        assert_eq!(shown.contains(warning), is_read, "{password}: {shown}");
+        assert_eq!(shown.contains("WEBHOOK_TOKEN: "), !is_read, "{shown}");
+    }
 }
 
 #[test]

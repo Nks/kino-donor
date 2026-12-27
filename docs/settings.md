@@ -143,6 +143,8 @@ The best way is to put the server and the agent into the same Docker network. No
 
 **The calls are plain HTTP, so everybody on the way can read the password. Use them in your own network only, never over the internet.** With the password somebody can only make the agent look for new films. Without it, somebody in the same network can delay the calls, but not stop the timed checks.
 
+In [paranoid mode](paranoid.md#databases-and-webhooks) the network, and in one setup the address, are different.
+
 A call only means "look now". The agent throws away what is in it, and starts a scan only if it finds a change. It looks at most every 30 seconds, and a call in between is not lost.
 
 ## Subtitles

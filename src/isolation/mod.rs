@@ -15,6 +15,7 @@ use crate::logging::escape_text;
 use crate::shutdown::Stop;
 
 pub mod call;
+pub mod names;
 pub mod netlink;
 
 use call::{Call, Reply};
@@ -108,6 +109,7 @@ pub fn failed(lines: &[Line]) -> bool {
 pub struct Container {
     status: String,
     mounts: String,
+    webhook: bool,
 }
 
 impl Container {
@@ -115,6 +117,9 @@ impl Container {
         Self {
             status: read_proc("/proc/self/status"),
             mounts: read_proc("/proc/self/mountinfo"),
+            // Not from the config: check-isolation does not read the password of the webhook.
+            webhook: std::env::var_os("WEBHOOK_PORT")
+                .is_some_and(|port| !port.to_string_lossy().trim().is_empty()),
         }
     }
 
@@ -122,6 +127,12 @@ impl Container {
         let mut lines = judge_process(&self.status);
         lines.extend(judge_files(config, &self.mounts, &read_only, &Path::exists));
         lines.extend(judge_landlock(enforced));
+        if self.webhook {
+            lines.push(line(
+                Level::Warning,
+                "network: WEBHOOK_PORT opens a port for all containers in the same network",
+            ));
+        }
         lines
     }
 }
@@ -353,12 +364,14 @@ impl Isolation {
             self.known.extend(look_up(&relay.host, relay.port));
             strangers.retain(|ip| !self.known.contains(ip));
         }
+        let containers = containers(&strangers, &addresses, &names::network_of);
+        strangers.retain(|ip| !containers.contains(ip));
+        self.known.extend(&containers);
         self.known.sort();
         self.known.dedup();
-        Ok(vec![
-            judge_exits(&exits, &links),
-            judge_strangers(&strangers),
-        ])
+        let mut lines = vec![judge_exits(&exits, &links), judge_strangers(&strangers)];
+        lines.extend(judge_containers(&containers));
+        Ok(lines)
     }
 
     fn look_at_vpn(
@@ -491,6 +504,37 @@ fn strangers(netlink: &Netlink, suspects: &[IpAddr], port: u16) -> io::Result<Ve
             return Ok(strangers);
         }
     }
+}
+
+/// Those that Docker names as containers in a network of the agent. In a network without a
+/// gateway address, Docker gives the first address to a container.
+fn containers(
+    strangers: &[IpAddr],
+    own: &[Address],
+    network_of: &dyn Fn(IpAddr) -> Option<Vec<u8>>,
+) -> Vec<IpAddr> {
+    let mut found = strangers.to_vec();
+    if !found.is_empty() {
+        let networks = own
+            .iter()
+            .filter(|own| !own.ip.is_loopback())
+            .filter_map(|own| network_of(own.ip))
+            .collect::<Vec<_>>();
+        found.retain(|ip| network_of(*ip).is_some_and(|name| networks.contains(&name)));
+    }
+    found
+}
+
+fn judge_containers(containers: &[IpAddr]) -> Option<Line> {
+    (!containers.is_empty()).then(|| {
+        line(
+            Level::Warning,
+            format!(
+                "network: {} is another container. The agent can reach it, and through a fault in it all that it can reach",
+                list(containers)
+            ),
+        )
+    })
 }
 
 fn answered(reply: Reply) -> bool {
@@ -1081,6 +1125,38 @@ mod tests {
         assert_eq!(judge_strangers(&[]).level, Level::Ok);
         let line = judge_strangers(&[ip("172.18.0.1")]);
         assert_eq!(line.level, Level::Fail);
+        assert!(line.text.contains("172.18.0.1"), "{line}");
+    }
+
+    #[test]
+    fn a_container_on_the_first_address_warns_and_a_named_docker_host_still_fails() {
+        let own = [("127.0.0.1", 8), ("172.18.0.3", 16)].map(|(text, prefix)| Address {
+            link: 2,
+            ip: ip(text),
+            prefix,
+        });
+        let first = ip("172.18.0.1");
+        for (name_of_first, is_container) in [
+            (Some("kino_isolated"), true),
+            (Some("local"), false),
+            (None, false),
+        ] {
+            let network_of = |asked: IpAddr| {
+                let name = match asked.to_string().as_str() {
+                    "172.18.0.3" => Some("kino_isolated"),
+                    "127.0.0.1" => Some("local"),
+                    _ => name_of_first,
+                };
+                name.map(|name| name.as_bytes().to_vec())
+            };
+            let found = containers(&[first], &own, &network_of);
+            assert_eq!(found == [first], is_container, "{name_of_first:?}");
+        }
+        let nobody = |_: IpAddr| -> Option<Vec<u8>> { None };
+        assert!(containers(&[first], &own, &nobody).is_empty());
+        assert!(judge_containers(&[]).is_none());
+        let line = judge_containers(&[first]).unwrap();
+        assert_eq!(line.level, Level::Warning);
         assert!(line.text.contains("172.18.0.1"), "{line}");
     }
 
