@@ -73,8 +73,8 @@ pub fn run() -> ExitCode {
     let container = config.paranoid_mode.then(Container::read);
     let enforced = match enforce(&config) {
         Ok(enforced) => enforced,
-        Err(_) => {
-            eprintln!("startup: could not enforce landlock");
+        Err(error) => {
+            eprintln!("startup: could not enforce landlock: {error}");
             return ExitCode::from(1);
         }
     };
