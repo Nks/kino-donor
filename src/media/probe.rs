@@ -70,7 +70,8 @@ fn warn_film(film: &str, reason: &str) {
     }
     log.failures = log.failures.saturating_add(1);
     if log.failures <= FAILURE_LOG_LINES {
-        log::warn!("ffprobe failed for {film}: {reason}");
+        log::warn!("ffprobe failed for a film (LOG_LEVEL=DEBUG names it): {reason}");
+        log::debug!("ffprobe failed for {film}");
     }
     if log.failures == FAILURE_LOG_LINES {
         log::warn!("more films on which ffprobe fails are not logged for an hour");

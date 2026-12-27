@@ -19,26 +19,27 @@ use kino_donor::media::sandbox::set_test_sandbox_exe;
 use kino_donor::shutdown::Stop;
 use kino_donor::types::ProbeOutcome;
 
-static WARNINGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static LINES: Mutex<Vec<(log::Level, String)>> = Mutex::new(Vec::new());
 
-struct Warnings;
+struct Lines;
 
-impl log::Log for Warnings {
+impl log::Log for Lines {
     fn enabled(&self, _: &log::Metadata) -> bool {
         true
     }
 
     fn log(&self, record: &log::Record) {
-        WARNINGS.lock().unwrap().push(record.args().to_string());
+        let line = (record.level(), record.args().to_string());
+        LINES.lock().unwrap().push(line);
     }
 
     fn flush(&self) {}
 }
 
 #[test]
-fn a_failed_probe_names_the_film_and_the_reason_but_does_not_flood_the_log() {
-    log::set_logger(&Warnings).unwrap();
-    log::set_max_level(log::LevelFilter::Warn);
+fn a_failed_probe_gives_the_reason_but_names_the_film_only_for_debug() {
+    log::set_logger(&Lines).unwrap();
+    log::set_max_level(log::LevelFilter::Debug);
     set_test_sandbox_exe(PathBuf::from(env!("CARGO_BIN_EXE_kino-donor")));
     let dir = tempfile::tempdir().unwrap();
     let film = dir.path().join("broken film.mkv");
@@ -49,9 +50,22 @@ fn a_failed_probe_names_the_film_and_the_reason_but_does_not_flood_the_log() {
     let warnings = |config: &Config| {
         let outcome = probe(config, &Stop::new(), File::open(&film).unwrap());
         assert!(matches!(outcome, ProbeOutcome::Failed { .. }));
-        std::mem::take(&mut *WARNINGS.lock().unwrap())
+        let lines = std::mem::take(&mut *LINES.lock().unwrap());
+        let (warnings, names): (Vec<_>, Vec<_>) = lines
+            .into_iter()
+            .partition(|(level, _)| *level == log::Level::Warn);
+        let warnings: Vec<_> = warnings.into_iter().map(|(_, text)| text).collect();
+        assert!(!warnings.concat().contains("broken film"), "{warnings:?}");
+        let name = (
+            log::Level::Debug,
+            format!("ffprobe failed for {}", film.display()),
+        );
+        assert_eq!(names.is_empty(), warnings.is_empty());
+        assert!(names.iter().all(|line| *line == name), "{names:?}");
+        warnings
     };
-    let line = |reason: &str| format!("ffprobe failed for {}: {reason}", film.display());
+    let line =
+        |reason: &str| format!("ffprobe failed for a film (LOG_LEVEL=DEBUG names it): {reason}");
     let real = warnings(&config);
     assert_eq!(real.len(), 1, "{real:?}");
     assert!(real[0].starts_with(&line("")), "{real:?}");
