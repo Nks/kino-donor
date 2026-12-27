@@ -171,6 +171,34 @@ fn jellyfin_size_column_controls_pair_and_base_matches() {
 }
 
 #[test]
+fn jellyfin_values_that_are_no_film_numbers_are_left_out() {
+    let temp = tempfile::tempdir().unwrap();
+    let database = temp.path().join("jellyfin.db");
+    jellyfin_database(&database, true, false);
+    let connection = Connection::open(&database).unwrap();
+    let film = "/media/season/episode/movie.mkv";
+    for (provider, wrong, right) in [
+        ("Imdb", "https://www.imdb.com/title/tt0133093/?ref_=x", "tt0133093"),
+        ("Imdb", "tt123456789", "TT12345678"),
+        ("Tmdb", "<script>603</script>", "603"),
+        ("Tvdb", "12345678901", "1234567890"),
+        ("Tvdb", "-1", "0"),
+    ] {
+        let numbers_with = |value: &str| {
+            connection
+                .execute_batch(&format!(
+                    "DELETE FROM BaseItemProviders; INSERT INTO BaseItemProviders VALUES ('movie-id', '{provider}', '{value}');"
+                ))
+                .unwrap();
+            let ids = jellyfin::load(&database).unwrap().lookup(film, 100)?;
+            ids.imdb.or(ids.tmdb).or(ids.tvdb)
+        };
+        assert_eq!(numbers_with(wrong), None);
+        assert_eq!(numbers_with(right), Some(right.to_lowercase()));
+    }
+}
+
+#[test]
 fn plex_read_only_wal_database_loads() {
     let temp = tempfile::tempdir().unwrap();
     let database = temp.path().join("plex.db");

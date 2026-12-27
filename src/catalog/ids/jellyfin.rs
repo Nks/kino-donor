@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use super::database::{self, IntegerValue, TextValue};
 use super::merge::ProviderIndex;
+use super::nfo::{valid_imdb, valid_numeric};
 use super::watch::Fingerprint;
 use crate::types::ProviderIds;
 
@@ -56,11 +57,16 @@ pub fn load_with_timeout(path: &Path, timeout: Duration) -> Option<ProviderIndex
                 TextValue::Value(value) => value,
                 _ => continue,
             };
-            let ids = providers.entry(item_id).or_default();
             match provider_id.as_str() {
-                "imdb" => ids.imdb = Some(provider_value),
-                "tmdb" => ids.tmdb = Some(provider_value),
-                "tvdb" => ids.tvdb = Some(provider_value),
+                "imdb" if valid_imdb(&provider_value) => {
+                    providers.entry(item_id).or_default().imdb = Some(provider_value);
+                }
+                "tmdb" if valid_numeric(&provider_value) => {
+                    providers.entry(item_id).or_default().tmdb = Some(provider_value);
+                }
+                "tvdb" if valid_numeric(&provider_value) => {
+                    providers.entry(item_id).or_default().tvdb = Some(provider_value);
+                }
                 _ => {}
             }
         }

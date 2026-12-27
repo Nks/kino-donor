@@ -290,11 +290,11 @@ fn dedicated_id_regex() -> Option<&'static Regex> {
     regex!(r"(?i)<(?:id|guid|url)\b[^>]*>\s*([^<]+?)\s*</(?:id|guid|url)>")
 }
 
-fn valid_imdb(value: &str) -> bool {
+pub(super) fn valid_imdb(value: &str) -> bool {
     regex!(r"(?i)\Att\d{7,8}\z").is_some_and(|regex| regex.is_match(value))
 }
 
-fn valid_numeric(value: &str) -> bool {
+pub(super) fn valid_numeric(value: &str) -> bool {
     regex!(r"\A\d{1,10}\z").is_some_and(|regex| regex.is_match(value))
 }
 
