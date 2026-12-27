@@ -243,9 +243,13 @@ fn upload_interrupted(app: &Arc<App>) -> BoolCallback {
 fn start_line(app: &App) -> String {
     let config = app.cfg.as_ref();
     format!(
-        "Starting Vas3k.Kino donor agent {} -> {} (pool={}, limit={:.1} Mbps [{}], max_transfers={}, rescan={}s, mtime={}s)",
+        "Starting Vas3k.Kino donor agent {} -> {}{} (pool={}, limit={:.1} Mbps [{}], max_transfers={}, rescan={}s, mtime={}s)",
         env!("CARGO_PKG_VERSION"),
         config.hub.host,
+        config
+            .hub_relay
+            .as_ref()
+            .map_or_else(String::new, |relay| format!(" through the relay {relay}")),
         config.pool_size,
         config.pledged_mbps,
         if app.limiter.enabled() { "ON" } else { "OFF" },
@@ -578,11 +582,12 @@ fn policy(config: &Config) -> (Policy, Vec<String>) {
     let mut write = Vec::new();
     push_path(&mut write, config.state_dir.clone());
     push_path(&mut write, config.tmpdir.clone());
-    let mut connect_ports = vec![config.hub.port];
-    if config.hub.port != 53 {
+    let relay_port = config.hub_relay.as_ref().map(|relay| relay.port);
+    let mut connect_ports = vec![relay_port.unwrap_or(config.hub.port)];
+    if !connect_ports.contains(&53) {
         connect_ports.push(53);
     }
-    if config.hub_ca_file.is_none() && !connect_ports.contains(&443) {
+    if config.hub_ca_file.is_none() && relay_port.is_none() && !connect_ports.contains(&443) {
         connect_ports.push(443);
     }
     let mut policy = Policy {
@@ -757,9 +762,10 @@ mod tests {
     use super::*;
     use crate::landlock::LandlockMode;
 
-    fn connect_ports(hub_url: &str, ca_file: Option<&str>) -> Vec<u16> {
+    fn connect_ports(hub_url: &str, ca_file: Option<&str>, relay: Option<&str>) -> Vec<u16> {
         let (config, _) = Config::from_lookup(&|name| match name {
             "HUB_URL" => Some(hub_url.into()),
+            "HUB_RELAY" => relay.map(Into::into),
             "DONOR_TOKEN" => Some("test-token".into()),
             "HUB_CA_FILE" => ca_file.map(Into::into),
             _ => None,
@@ -983,15 +989,21 @@ mod tests {
 
     #[test]
     fn policy_leaves_the_way_open_to_the_built_in_hub() {
-        assert_eq!(connect_ports("https://hub.example", None), [443, 53]);
+        let ports = |hub_url, ca_file| connect_ports(hub_url, ca_file, None);
+        assert_eq!(ports("https://hub.example", None), [443, 53]);
+        assert_eq!(ports("https://hub.example:8443", None), [8443, 53, 443]);
+        assert_eq!(ports("https://hub.example:53", None), [53, 443]);
         assert_eq!(
-            connect_ports("https://hub.example:8443", None),
-            [8443, 53, 443]
-        );
-        assert_eq!(connect_ports("https://hub.example:53", None), [53, 443]);
-        assert_eq!(
-            connect_ports("https://hub.example:8443", Some("/ca.pem")),
+            ports("https://hub.example:8443", Some("/ca.pem")),
             [8443, 53]
         );
+    }
+
+    #[test]
+    fn policy_with_a_relay_allows_only_its_port_and_name_lookups() {
+        let ports = |relay| connect_ports("https://hub.example:8443", None, Some(relay));
+        assert_eq!(ports("relay"), [8443, 53]);
+        assert_eq!(ports("relay:9000"), [9000, 53]);
+        assert_eq!(ports("relay:53"), [53]);
     }
 }

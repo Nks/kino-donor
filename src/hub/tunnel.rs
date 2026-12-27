@@ -19,6 +19,10 @@ use crate::config::{Config, HubUrl};
 const CONNECT_DEADLINE: Duration = Duration::from_secs(15);
 const TRANSFER_WRITE_TIMEOUT: Duration = Duration::from_secs(260);
 const PROGRESS_CHECK: Duration = Duration::from_millis(250);
+pub(crate) const KEEPALIVE: TcpKeepalive = TcpKeepalive::new()
+    .with_time(Duration::from_secs(30))
+    .with_interval(Duration::from_secs(10))
+    .with_retries(3);
 const MAX_HEAD_BYTES: usize = 16 * 1024;
 const MAX_HEADERS: usize = 64;
 const MAX_COMMAND_BYTES: usize = 8 * 1024;
@@ -427,7 +431,11 @@ pub fn connect_with_timeouts(
         return Err(ConnectError::Timeout);
     }
     let hub: &HubUrl = &cfg.hub;
-    let mut addresses = match (hub.host.as_str(), hub.port).to_socket_addrs() {
+    let (host, port) = match &cfg.hub_relay {
+        Some(relay) => (relay.host.as_str(), relay.port),
+        None => (hub.host.as_str(), hub.port),
+    };
+    let mut addresses = match (host, port).to_socket_addrs() {
         Ok(iter) => iter.collect::<Vec<_>>(),
         Err(error) => {
             return Err(ConnectError::Failed(format!(
@@ -466,7 +474,7 @@ pub fn connect_with_timeouts(
     Err(last_error.unwrap_or(ConnectError::Timeout))
 }
 
-fn connect_share(left: Duration, remaining: usize) -> Duration {
+pub(crate) fn connect_share(left: Duration, remaining: usize) -> Duration {
     if remaining == 0 {
         return left;
     }
@@ -485,6 +493,19 @@ fn connect_share(left: Duration, remaining: usize) -> Duration {
     }
 }
 
+pub(crate) fn open_socket(address: SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
+    let socket = Socket::new(
+        Domain::for_address(address),
+        Type::STREAM,
+        Some(Protocol::TCP),
+    )?;
+    socket.set_tcp_nodelay(true)?;
+    socket.set_keepalive(true)?;
+    socket.set_tcp_keepalive(&KEEPALIVE)?;
+    socket.connect_timeout(&socket2::SockAddr::from(address), timeout)?;
+    Ok(socket.into())
+}
+
 fn try_connect(
     cfg: &Config,
     hub: &HubUrl,
@@ -494,38 +515,7 @@ fn try_connect(
     connect_timeout: Duration,
     transfer_write_timeout: Duration,
 ) -> Result<Tunnel, ConnectError> {
-    if connect_timeout.is_zero() {
-        return Err(ConnectError::Timeout);
-    }
-    let domain = if address.is_ipv4() {
-        Domain::IPV4
-    } else if address.is_ipv6() {
-        Domain::IPV6
-    } else {
-        return Err(ConnectError::Failed(
-            "unsupported hub address family".to_owned(),
-        ));
-    };
-    let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))
-        .map_err(|error| ConnectError::Failed(error.to_string()))?;
-    socket
-        .set_tcp_nodelay(true)
-        .map_err(|error| ConnectError::Failed(error.to_string()))?;
-    socket
-        .set_keepalive(true)
-        .map_err(|error| ConnectError::Failed(error.to_string()))?;
-    socket
-        .set_tcp_keepalive(
-            &TcpKeepalive::new()
-                .with_time(Duration::from_secs(30))
-                .with_interval(Duration::from_secs(10))
-                .with_retries(3),
-        )
-        .map_err(|error| ConnectError::Failed(error.to_string()))?;
-    socket
-        .connect_timeout(&socket2::SockAddr::from(address), connect_timeout)
-        .map_err(map_connect_io_error)?;
-    let stream: TcpStream = socket.into();
+    let stream = open_socket(address, connect_timeout).map_err(map_connect_io_error)?;
     let raw = Arc::new(
         stream
             .try_clone()

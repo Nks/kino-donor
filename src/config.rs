@@ -60,6 +60,22 @@ impl Deref for HubAddress {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HubRelay {
+    pub host: String,
+    pub port: u16,
+}
+
+impl fmt::Display for HubRelay {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.host.contains(':') {
+            write!(formatter, "[{}]:{}", self.host, self.port)
+        } else {
+            write!(formatter, "{}:{}", self.host, self.port)
+        }
+    }
+}
+
 pub struct Secret(String);
 
 impl Secret {
@@ -193,6 +209,7 @@ pub struct Config {
     pub scan_yield_to_streams: bool,
     pub root_missing_grace: Duration,
     pub hub_ca_file: Option<PathBuf>,
+    pub hub_relay: Option<HubRelay>,
     pub landlock: LandlockMode,
     pub allow_root: bool,
     pub child_memory_limit_mb: u64,
@@ -213,6 +230,7 @@ impl Config {
             .string("HUB_URL")?
             .unwrap_or_else(|| BUILT_IN_HUB_URL.to_owned());
         let hub = HubAddress::from(parse_hub_url(&hub_value, allow_insecure_http)?);
+        let hub_relay = parser.hub_relay(&hub)?;
         let token = parser.token()?;
         let webhook = parser.webhook()?;
         let pledged_mbps = parser.pledged_mbps()?;
@@ -356,6 +374,7 @@ impl Config {
             scan_yield_to_streams,
             root_missing_grace,
             hub_ca_file,
+            hub_relay,
             landlock,
             allow_root,
             child_memory_limit_mb,
@@ -495,6 +514,12 @@ impl Config {
         lines.push(format!(
             "HUB_CA_FILE={}",
             render_optional_path(&self.hub_ca_file)
+        ));
+        lines.push(format!(
+            "HUB_RELAY={}",
+            self.hub_relay
+                .as_ref()
+                .map_or_else(String::new, HubRelay::to_string)
         ));
         lines.push(format!("LANDLOCK={}", self.landlock.as_str()));
         lines.push(format!("ALLOW_ROOT={}", render_bool(self.allow_root)));
@@ -729,6 +754,21 @@ impl<'a> Parser<'a> {
         Ok(value)
     }
 
+    fn hub_relay(&self, hub: &HubUrl) -> Result<Option<HubRelay>, ConfigError> {
+        let Some(value) = self.string("HUB_RELAY")? else {
+            return Ok(None);
+        };
+        if !hub.https {
+            return Err(config_error("HUB_RELAY", "needs an https hub"));
+        }
+        let (host, port, _) =
+            parse_authority(value.trim()).map_err(|message| config_error("HUB_RELAY", message))?;
+        Ok(Some(HubRelay {
+            host,
+            port: port.unwrap_or(hub.port),
+        }))
+    }
+
     fn secret(&mut self, name: &str, file_name: &str) -> Result<Zeroizing<String>, ConfigError> {
         let file = self.path(file_name)?;
         Ok(match file {
@@ -893,80 +933,15 @@ fn parse_hub_url(raw: &str, allow_http: bool) -> Result<HubUrl, ConfigError> {
         Some((authority, path)) => (authority, Some(path)),
         None => (rest, None),
     };
-    if authority.is_empty() || authority.contains('@') {
-        return Err(hub_error("invalid authority or userinfo"));
-    }
-    let (host, port_text, bracketed) = if let Some(inner) = authority.strip_prefix('[') {
-        let Some((host, after)) = inner.split_once(']') else {
-            return Err(hub_error("invalid bracketed host"));
-        };
-        if host.is_empty() || !host.contains(':') || after.contains(']') {
-            return Err(hub_error("invalid bracketed host"));
-        }
-        let port_text = if after.is_empty() {
-            None
-        } else {
-            Some(
-                after
-                    .strip_prefix(':')
-                    .ok_or_else(|| hub_error("invalid port"))?,
-            )
-        };
-        (host, port_text, true)
-    } else {
-        if authority.contains('[') || authority.contains(']') {
-            return Err(hub_error("invalid hostname"));
-        }
-        let (host, port_text) = match authority.rsplit_once(':') {
-            Some((host, port)) => {
-                if host.contains(':') {
-                    return Err(hub_error("IPv6 hosts must be bracketed"));
-                }
-                (host, Some(port))
-            }
-            None => (authority, None),
-        };
-        (host, port_text, false)
-    };
-    if host.is_empty()
-        || host.chars().any(|ch| {
-            ch.is_control()
-                || ch.is_whitespace()
-                || matches!(ch, '@' | '/' | '?' | '#' | '[' | ']' | '\\')
-        })
-    {
-        return Err(hub_error("missing or invalid hostname"));
-    }
-    let explicit_port = port_text.is_some();
-    let port = match port_text {
-        Some(value) => {
-            if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
-                return Err(hub_error("invalid port"));
-            }
-            let port = value
-                .parse::<u16>()
-                .map_err(|_| hub_error("invalid port"))?;
-            if port == 0 {
-                return Err(hub_error("invalid port"));
-            }
-            port
-        }
-        None => {
-            if https {
-                443
-            } else {
-                80
-            }
-        }
-    };
-    let host = host.to_lowercase();
+    let (host, explicit_port, bracketed) = parse_authority(authority).map_err(hub_error)?;
+    let port = explicit_port.unwrap_or(if https { 443 } else { 80 });
     let url_host = if bracketed {
         format!("[{host}]")
     } else {
         host.clone()
     };
     let mut base = format!("{}://{}", if https { "https" } else { "http" }, url_host);
-    if explicit_port {
+    if explicit_port.is_some() {
         base.push_str(&format!(":{port}"));
     }
     if let Some(path) = path
@@ -982,6 +957,62 @@ fn parse_hub_url(raw: &str, allow_http: bool) -> Result<HubUrl, ConfigError> {
         port,
         base,
     })
+}
+
+fn parse_authority(authority: &str) -> Result<(String, Option<u16>, bool), &'static str> {
+    if authority.is_empty() || authority.contains('@') {
+        return Err("invalid authority or userinfo");
+    }
+    let (host, port_text, bracketed) = if let Some(inner) = authority.strip_prefix('[') {
+        let Some((host, after)) = inner.split_once(']') else {
+            return Err("invalid bracketed host");
+        };
+        if host.is_empty() || !host.contains(':') || after.contains(']') {
+            return Err("invalid bracketed host");
+        }
+        let port_text = if after.is_empty() {
+            None
+        } else {
+            Some(after.strip_prefix(':').ok_or("invalid port")?)
+        };
+        (host, port_text, true)
+    } else {
+        if authority.contains('[') || authority.contains(']') {
+            return Err("invalid hostname");
+        }
+        let (host, port_text) = match authority.rsplit_once(':') {
+            Some((host, port)) => {
+                if host.contains(':') {
+                    return Err("IPv6 hosts must be bracketed");
+                }
+                (host, Some(port))
+            }
+            None => (authority, None),
+        };
+        (host, port_text, false)
+    };
+    if host.is_empty()
+        || host.chars().any(|ch| {
+            ch.is_control()
+                || ch.is_whitespace()
+                || matches!(ch, '@' | '/' | '?' | '#' | '[' | ']' | '\\')
+        })
+    {
+        return Err("missing or invalid hostname");
+    }
+    let port = match port_text {
+        Some(value) => {
+            if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err("invalid port");
+            }
+            match value.parse::<u16>() {
+                Ok(0) | Err(_) => return Err("invalid port"),
+                Ok(port) => Some(port),
+            }
+        }
+        None => None,
+    };
+    Ok((host.to_lowercase(), port, bracketed))
 }
 
 fn hub_error(message: &str) -> ConfigError {

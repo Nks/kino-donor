@@ -275,6 +275,54 @@ fn folders_must_not_be_the_root_folder() {
 }
 
 #[test]
+fn hub_relay_takes_the_port_of_the_hub_unless_it_names_one() {
+    for (value, host, port, shown) in [
+        ("relay", "relay", 8443, "relay:8443"),
+        (" Relay:9000 ", "relay", 9000, "relay:9000"),
+        ("10.0.0.2", "10.0.0.2", 8443, "10.0.0.2:8443"),
+        ("[fd00::2]", "fd00::2", 8443, "[fd00::2]:8443"),
+        ("[fd00::2]:9000", "fd00::2", 9000, "[fd00::2]:9000"),
+    ] {
+        let (config, _) = parse_with_token(&[
+            ("HUB_URL", "https://hub.example:8443"),
+            ("HUB_RELAY", value),
+        ])
+        .unwrap();
+        let relay = config.hub_relay.as_ref().unwrap();
+        assert_eq!((relay.host.as_str(), relay.port), (host, port), "{value}");
+        assert!(config.render().contains(&format!("HUB_RELAY={shown}\n")));
+        assert_eq!(config.hub.host, "hub.example");
+    }
+    let (config, _) = parse_with_token(&[("HUB_RELAY", " ")]).unwrap();
+    assert_eq!(config.hub_relay, None);
+}
+
+#[test]
+fn hub_relay_refuses_what_is_not_an_address_and_a_hub_without_tls() {
+    for value in [
+        "https://relay",
+        "relay/",
+        "user@relay",
+        "re lay",
+        "relay:",
+        "relay:0",
+        "relay:65536",
+        "relay:x",
+        "fd00::2",
+    ] {
+        let error = parse_with_token(&[("HUB_RELAY", value)]).unwrap_err();
+        assert_eq!(error.variable, "HUB_RELAY", "{value}");
+    }
+    let error = parse_with_token(&[
+        ("HUB_URL", "http://hub.example"),
+        ("ALLOW_INSECURE_HTTP", "1"),
+        ("HUB_RELAY", "relay"),
+    ])
+    .unwrap_err();
+    assert_eq!(error.variable, "HUB_RELAY");
+}
+
+#[test]
 fn booleans_accept_all_documented_spellings() {
     for value in ["1", "true", "yes", "on", "TRUE", " Yes "] {
         let (config, _) = parse_with_token(&[("ACCESS_LOG", value)]).unwrap();

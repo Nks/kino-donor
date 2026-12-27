@@ -902,3 +902,48 @@ fn scan_prints_while_it_walks() {
         ]
     );
 }
+
+#[test]
+fn relay_answers_its_health_check_and_stops_on_sigterm() {
+    let fixture = Fixture::new();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let hub = format!("https://localhost:{port}");
+    let hub = [("HUB_URL", hub.as_str())];
+    let health = || {
+        fixture
+            .output(&["healthcheck", "relay"], &hub)
+            .status
+            .code()
+    };
+    assert_eq!(health(), Some(1));
+    let mut relay = Agent(
+        fixture
+            .command(&["relay"], &hub)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while health() != Some(0) {
+        assert!(Instant::now() < deadline, "the relay does not answer");
+        thread::sleep(Duration::from_millis(20));
+    }
+    let mut held = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let mut output = relay.0.stdout.take().unwrap();
+    let started = Instant::now();
+    relay.stop();
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(held.read(&mut [0]).is_ok_and(|count| count == 0));
+    let mut log = String::new();
+    output.read_to_string(&mut log).unwrap();
+    assert!(
+        log.contains(&format!("on port {port} to localhost")),
+        "{log}"
+    );
+    assert!(log.trim_end().ends_with("Relay stopped cleanly"), "{log}");
+    assert_eq!(log.lines().count(), 3, "{log}");
+}

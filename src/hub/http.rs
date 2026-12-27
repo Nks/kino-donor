@@ -4,6 +4,10 @@ use std::io::{self, Cursor, Read};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use ureq::http::Uri;
+use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
+use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
+
 use crate::catalog::state::Publish;
 use crate::config::{BUILT_IN_HUB_URL, Config, HubAddress, Secret};
 use crate::hub::pool::BoolCallback;
@@ -19,6 +23,7 @@ static HUB_URL_SUGGESTION_LOGGED: std::sync::Once = std::sync::Once::new();
 
 pub struct HubClient {
     hub: HubAddress,
+    relayed: bool,
     replaced_roots: bool,
     switch_refused: std::sync::Once,
     token: Secret,
@@ -40,12 +45,13 @@ impl HubClient {
     pub fn new(cfg: &Config, tls: &TlsSetup) -> Self {
         Self {
             hub: cfg.hub.clone(),
+            relayed: cfg.hub_relay.is_some(),
             replaced_roots: tls.ca_certificates().is_some(),
             switch_refused: std::sync::Once::new(),
             token: Secret::from(cfg.token.expose()),
             interrupted: Arc::new(|| false),
-            health_agent: build_agent(tls, HEALTH_TIMEOUT, Some(HEALTH_TIMEOUT)),
-            heartbeat_agent: build_agent(tls, HEARTBEAT_TIMEOUT, None),
+            health_agent: build_agent(cfg, tls, HEALTH_TIMEOUT, Some(HEALTH_TIMEOUT)),
+            heartbeat_agent: build_agent(cfg, tls, HEARTBEAT_TIMEOUT, None),
         }
     }
 
@@ -156,7 +162,7 @@ impl HubClient {
         if suggestion == self.hub.base {
             return;
         }
-        if suggestion != BUILT_IN_HUB_URL {
+        if self.relayed || suggestion != BUILT_IN_HUB_URL {
             HUB_URL_SUGGESTION_LOGGED.call_once(|| {
                 log::debug!("ignoring hub_url suggestion");
             });
@@ -225,7 +231,31 @@ impl Read for CatalogReader {
     }
 }
 
+#[derive(Debug)]
+struct HubResolver {
+    relay: Option<String>,
+    lookup: DefaultResolver,
+}
+
+impl Resolver for HubResolver {
+    fn resolve(
+        &self,
+        uri: &Uri,
+        config: &ureq::config::Config,
+        timeout: NextTimeout,
+    ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+        match &self.relay {
+            Some(relay) => {
+                let relay = Uri::try_from(relay).map_err(ureq::http::Error::from)?;
+                self.lookup.resolve(&relay, config, timeout)
+            }
+            None => self.lookup.resolve(uri, config, timeout),
+        }
+    }
+}
+
 fn build_agent(
+    cfg: &Config,
     tls: &TlsSetup,
     reply_timeout: Duration,
     global_timeout: Option<Duration>,
@@ -257,7 +287,14 @@ fn build_agent(
         .max_redirects(0)
         .proxy(None)
         .build();
-    ureq::Agent::new_with_config(config)
+    let resolver = HubResolver {
+        relay: cfg
+            .hub_relay
+            .as_ref()
+            .map(|relay| format!("https://{relay}")),
+        lookup: DefaultResolver::default(),
+    };
+    ureq::Agent::with_parts(config, DefaultConnector::default(), resolver)
 }
 
 fn heartbeat_prefix(heartbeat: &Heartbeat, include_items: bool) -> Vec<u8> {

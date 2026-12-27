@@ -103,6 +103,7 @@ pub fn make_config(cert: &TestCert, port: u16) -> Config {
         scan_yield_to_streams: true,
         root_missing_grace: Duration::from_secs(21600),
         hub_ca_file: Some(cert.ca_file.clone()),
+        hub_relay: None,
         landlock: LandlockMode::Auto,
         allow_root: false,
         child_memory_limit_mb: 512,

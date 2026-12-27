@@ -21,8 +21,7 @@ use crate::run;
 use crate::types::Kind;
 use crate::usage::{BYTES_PER_GB, PAUSE_FILE, PauseReason, Usage};
 
-const USAGE: &str =
-    "usage: kino-donor [run|check-config|healthcheck|scan|pause|resume|stats [--json]|version]";
+const USAGE: &str = "usage: kino-donor [run|check-config|healthcheck [relay]|scan|pause|resume|stats [--json]|relay|version]";
 const RESUME_WAIT: Duration = Duration::from_secs(5);
 const RESUME_POLL: Duration = Duration::from_millis(100);
 
@@ -380,7 +379,7 @@ fn without_token(name: &str) -> Option<OsString> {
     }
 }
 
-fn owner_config() -> Result<Config, ExitCode> {
+pub(crate) fn owner_config() -> Result<Config, ExitCode> {
     let loaded = Config::from_lookup(&|name| match name {
         "WEBHOOK_PORT" => None,
         _ => without_token(name),

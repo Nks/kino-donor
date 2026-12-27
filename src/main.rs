@@ -16,7 +16,12 @@ fn main() -> ExitCode {
         "sandbox-exec" => kino_donor::media::sandbox::exec_main(&rest),
         "run" if rest.is_empty() => kino_donor::run::run(),
         "check-config" if rest.is_empty() => kino_donor::cli::check_config(),
-        "healthcheck" if rest.is_empty() => kino_donor::run::healthcheck(),
+        "healthcheck" => match rest.as_slice() {
+            [] => kino_donor::run::healthcheck(),
+            [service] if service.to_str() == Some("relay") => kino_donor::relay::healthcheck(),
+            _ => kino_donor::cli::usage_error(),
+        },
+        "relay" if rest.is_empty() => kino_donor::relay::relay(),
         "scan" if rest.is_empty() => kino_donor::cli::scan(),
         "pause" if rest.is_empty() => kino_donor::cli::pause(),
         "resume" if rest.is_empty() => kino_donor::cli::resume(),

@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
 
 use kino_donor::catalog::state::Publish;
-use kino_donor::config::Config;
+use kino_donor::config::{Config, HubRelay};
 use kino_donor::hub::http::{Heartbeat, HubClient, HubError};
 use kino_donor::hub::pool::{PoolHandle, Supervisor, SupervisorCtx, TunnelHandler};
 use kino_donor::hub::tunnel::{
@@ -46,10 +46,16 @@ struct TestCert {
 }
 
 fn make_cert() -> TestCert {
+    make_cert_for(&["127.0.0.1", "localhost"])
+}
+
+fn make_cert_for(names: &[&str]) -> TestCert {
     let temp = tempfile::tempdir().unwrap();
-    let certified =
-        rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned(), "localhost".to_owned()])
-            .unwrap();
+    let names = names
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect::<Vec<_>>();
+    let certified = rcgen::generate_simple_self_signed(names).unwrap();
     let ca_file = temp.path().join("ca.pem");
     std::fs::write(&ca_file, certified.cert.pem()).unwrap();
     TestCert {
@@ -1228,6 +1234,84 @@ fn hub_switch_is_refused_once_when_the_certificates_are_replaced() {
         own_info_lines(),
         ["INFO Not switching HUB_URL -> https://kino.vas3k.cloud: HUB_CA_FILE is set"]
     );
+}
+
+fn relayed(mut cfg: Config, port: u16) -> Config {
+    cfg.hub_relay = Some(HubRelay {
+        host: "127.0.0.1".to_owned(),
+        port,
+    });
+    cfg
+}
+
+#[test]
+fn hub_relay_carries_both_kinds_of_connection_in_the_name_of_the_hub() {
+    let cert = make_cert_for(&["hub.invalid"]);
+    let (port, tunnels) = start_tunnel_server(
+        &cert,
+        "127.0.0.1",
+        TunnelResponse::Upgrade { glued: Vec::new() },
+    );
+    let cfg = relayed(
+        make_config("hub.invalid", 4443, Some(cert.ca_file.clone())),
+        port,
+    );
+    connect(&cfg, &tls_for(&cfg)).unwrap();
+    let head = String::from_utf8(tunnels.lock().unwrap()[0].head.clone()).unwrap();
+    assert!(head.contains("\r\nHost: hub.invalid\r\n"), "{head}");
+
+    let (port, requests) = start_http_server(
+        &cert,
+        HttpResponse::Json {
+            paused: false,
+            hub_url: None,
+        },
+    );
+    let cfg = relayed(cfg, port);
+    let client = HubClient::new(&cfg, &tls_for(&cfg));
+    client.heartbeat(&Heartbeat::default(), None).unwrap();
+    client.rtt_ms().unwrap();
+    for request in requests.lock().unwrap().iter() {
+        let head = String::from_utf8(request.head.clone()).unwrap();
+        assert!(
+            head.to_ascii_lowercase()
+                .contains("\r\nhost: hub.invalid:4443\r\n"),
+            "{head}"
+        );
+    }
+}
+
+#[test]
+fn hub_relay_with_a_certificate_for_its_own_name_is_refused() {
+    let cert = make_cert();
+    let (port, _) = start_http_server(
+        &cert,
+        HttpResponse::Json {
+            paused: false,
+            hub_url: None,
+        },
+    );
+    let cfg = relayed(
+        make_config("hub.invalid", 4443, Some(cert.ca_file.clone())),
+        port,
+    );
+    let tls = tls_for(&cfg);
+    let error = connect(&cfg, &tls).unwrap_err().to_string();
+    assert!(error.contains("certificate"), "{error}");
+    let error = HubClient::new(&cfg, &tls)
+        .heartbeat(&Heartbeat::default(), None)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("certificate"), "{error}");
+}
+
+#[test]
+fn hub_switch_is_ignored_with_a_relay() {
+    let port = start_plain_heartbeat_server(200, r#"{"hub_url":"https://kino.vas3k.cloud"}"#);
+    let cfg = relayed(make_http_config("hub.invalid", 80, None), port);
+    let client = HubClient::new(&cfg, &tls_for(&cfg));
+    client.heartbeat(&Heartbeat::default(), None).unwrap();
+    assert_eq!(cfg.hub.host, "hub.invalid");
 }
 
 #[test]

@@ -16,9 +16,12 @@ This is the complete list. You need only the token and your two folders; the res
 | --- | --- | --- |
 | `DONOR_TOKEN_FILE` | none; Compose: `/run/secrets/donor_token` | File with the token. It wins over `DONOR_TOKEN`. |
 | `DONOR_TOKEN` | none | The token itself. The file is safer: everybody who can inspect the container sees this value. |
-| `HUB_URL` | `https://kino.vas3k.cloud` | Address of the hub. Another hub can move the agent to the default address until the next restart, unless `HUB_CA_FILE` is set. |
+| `HUB_URL` | `https://kino.vas3k.cloud` | Address of the hub. Another hub can move the agent to the default address until the next restart, unless `HUB_CA_FILE` or `HUB_RELAY` is set. |
 | `HUB_CA_FILE` | none | PEM file with your own certificate authorities for the hub. It replaces the built-in ones. |
+| `HUB_RELAY` | none | Name or address of a relay, such as `relay` or `relay:443`. The agent then connects only to the relay and stays with the hub in `HUB_URL`. The port is the port of the hub if you leave it out. |
 | `ALLOW_INSECURE_HTTP` | `false` | Allows an `http://` hub, for tests. The token is then sent without encryption. |
+
+The command `relay` is the other end of `HUB_RELAY`. It passes connections on to the hub in `HUB_URL` and to nothing else. It needs no token and no films, and it cannot read what it passes on, because the encryption goes from the agent to the hub. It takes 64 connections at the same time, enough for one agent.
 
 ## Limits
 
@@ -214,7 +217,8 @@ In the access log, `closed_by_hub` is normal: players close the connection when 
 | `check-config` | 0: the agent would start. 1: it would not. |
 | `scan` | 0: everything could be read. 1: something could not. 2: wrong setting. |
 | `pause`, `resume`, `stats` | 0: done. 1: failed. 2: wrong setting. |
-| `healthcheck` | 0: healthy. 1: not healthy. |
+| `relay` | 0: stopped normally. 1: cannot start. 2: wrong setting. |
+| `healthcheck`, `healthcheck relay` | 0: healthy. 1: not healthy. |
 
 `version` prints the version. An unknown command exits with 2.
 
