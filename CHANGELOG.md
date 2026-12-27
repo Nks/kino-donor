@@ -15,6 +15,7 @@ First release. It replaces the Python donor agent 2.2 and works with the same hu
 - Images are signed.
 - The speed limit now covers subtitles too.
 - After a problem, the agent comes back to the hub slowly and at random times.
+- The last line of a scan in the log counts the files that could not be opened or read by `ffprobe`.
 - `scan` and the log name the rules in `EXCLUDE_DIRS` that match nothing.
 - A wrong setting stops the start. The Python agent used the default.
 - Plex and Jellyfin databases are read only if you set `PLEX_DB` or `JELLYFIN_DB`. New films, removed films and new film numbers in them then start a scan within about a minute.

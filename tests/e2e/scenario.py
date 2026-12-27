@@ -659,13 +659,18 @@ def log(args) -> int:
     count = len(manifest["catalog"])
     names = [Path(str(item["rel_path"])).name for item in manifest["catalog"]]
     lines = sys.stdin.read().splitlines()
-    prefix = r"\S+ \[donor\] INFO "
-    events = (
-        ("scan", "Catalog scan finished", rf"{count} media files in [0-9]+\.[0-9]s", ": "),
-        ("publish", "Published catalog", rf"\({count} files, RTT [0-9]+\.[0-9] ms\)", " "),
+    # large.mkv holds random bytes, so ffprobe cannot read it.
+    scanned = (
+        rf"{count} media files in [0-9]+\.[0-9]s; films that ffprobe could not read: 1 "
+        r"\(they are published without details; LOG_LEVEL=DEBUG names them\)"
     )
-    for name, text, detail, separator in events:
-        def check(text=text, detail=detail, separator=separator):
+    events = (
+        ("scan", "WARN", "Catalog scan finished", scanned, ": "),
+        ("publish", "INFO", "Published catalog", rf"\({count} files, RTT [0-9]+\.[0-9] ms\)", " "),
+    )
+    for name, level, text, detail, separator in events:
+        def check(level=level, text=text, detail=detail, separator=separator):
+            prefix = rf"\S+ \[donor\] {level} "
             found = [line for line in lines if text in line]
             if len(found) != 1:
                 return f"expected one line, got {len(found)}: {found}"

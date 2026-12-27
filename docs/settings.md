@@ -104,6 +104,8 @@ A rule in `EXCLUDE_DIRS` that matches nothing hides nothing. `scan` names such r
 
 Films that failed are tried for one minute at a time, so that they do not hold back new films.
 
+The last line of a scan in the log is a warning if something could not be read. It counts the files and folders that could not be opened, and the films that `ffprobe` could not read. `scan` lists the first ones; `LOG_LEVEL=DEBUG` names the others when they are tried.
+
 If the log says `media process ... is still there after the kill`, a disk does not answer. No other film is read until it does, so check the disk.
 
 ### Find new films faster

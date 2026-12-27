@@ -636,11 +636,30 @@ impl Scanner {
                     summary.ids_matched, summary.items
                 );
             }
-            info!(
+            let mut line = format!(
                 "Catalog scan finished: {} media files in {:.1}s",
                 summary.items,
                 started.elapsed().as_secs_f64()
             );
+            let not_opened = summary.scan_errors;
+            let not_probed = lock(&self.state).failed.len();
+            if not_opened > 0 {
+                line += &format!(
+                    "; files and folders that could not be opened: {not_opened} \
+                     (the command scan lists them)"
+                );
+            }
+            if not_probed > 0 {
+                line += &format!(
+                    "; films that ffprobe could not read: {not_probed} \
+                     (they are published without details; LOG_LEVEL=DEBUG names them)"
+                );
+            }
+            if not_opened + not_probed > 0 {
+                warn!("{line}");
+            } else {
+                info!("{line}");
+            }
         }
         summary
     }

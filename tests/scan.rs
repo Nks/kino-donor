@@ -50,7 +50,7 @@ impl log::Log for HookedLog {
     fn log(&self, record: &log::Record<'_>) {
         LOG_HOOK.with_borrow_mut(|hook| {
             if let Some(hook) = hook {
-                hook(&record.args().to_string());
+                hook(&format!("{} {}", record.level(), record.args()));
             }
         });
     }
@@ -2838,4 +2838,46 @@ fn rule_with_escaped_brackets_hides_the_folder() {
         false,
         Some(BIG)
     ));
+}
+
+#[test]
+fn last_line_of_a_scan_counts_the_films_that_could_not_be_read() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_temp, movies, tv, state_path) = fixture();
+    write_sparse(&movies.join("a.mkv"), BIG);
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let noted = Arc::clone(&lines);
+    let hook = move |line: &str| {
+        if line.contains("Catalog scan finished") {
+            noted.lock().unwrap().push(line.to_owned());
+        }
+    };
+    let (scanner, _counters, _stop) =
+        build_scanner(&movies, &tv, &state_path, ProbeMode::FailBroken, "");
+    with_log(hook, || {
+        assert!(scanner.scan_once().completed);
+        write_sparse(&movies.join("b.mkv"), BROKEN);
+        write_sparse(&movies.join("closed.mkv"), BIG);
+        let closed = std::fs::Permissions::from_mode(0o000);
+        std::fs::set_permissions(movies.join("closed.mkv"), closed).unwrap();
+        assert!(scanner.scan_once().completed);
+        assert!(scanner.scan_once().completed);
+    });
+    let lines = lines.lock().unwrap();
+    assert_eq!(lines.len(), 3);
+    assert!(lines[0].starts_with("INFO Catalog scan finished: 1 media files in "));
+    assert!(lines[0].ends_with('s'));
+    for line in &lines[1..] {
+        assert!(line.starts_with("WARN Catalog scan finished: 2 media files in "));
+        assert!(
+            line.contains("; files and folders that could not be opened: 1 "),
+            "{line}"
+        );
+        assert!(
+            line.contains("; films that ffprobe could not read: 1 "),
+            "{line}"
+        );
+        assert!(!line.contains(".mkv"), "{line}");
+    }
 }
