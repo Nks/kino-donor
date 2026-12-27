@@ -226,6 +226,63 @@ fn a_peer_that_takes_nothing_is_ended() {
     }
 }
 
+const SHORT: Limits = Limits {
+    connections: 1,
+    stuck: Duration::from_secs(2),
+    ..LIMITS
+};
+
+#[test]
+fn a_silent_side_is_ended_after_the_other_side_has_finished() {
+    let (hub, port) = listener();
+    let relay = relay_to(port, SHORT);
+    for client_first in [true, false] {
+        let (client, server) = pair(relay, &hub);
+        let (first, mut silent) = if client_first {
+            (client, server)
+        } else {
+            (server, client)
+        };
+        thread::sleep(SHORT.stuck * 2);
+        first.shutdown(Shutdown::Write).unwrap();
+        let finished = Instant::now();
+        assert_eq!(silent.read(&mut [0]).unwrap(), 0);
+        assert!(finished.elapsed() < Duration::from_secs(1));
+        assert!(ends(first));
+        let limit = SHORT.stuck.mul_f64(0.95)..SHORT.stuck * 2;
+        assert!(
+            limit.contains(&finished.elapsed()),
+            "{:?}",
+            finished.elapsed()
+        );
+        thread::sleep(Duration::from_millis(200));
+    }
+}
+
+#[test]
+fn a_slow_answer_goes_on_after_the_other_side_has_finished() {
+    let (hub, port) = listener();
+    let relay = relay_to(port, SHORT);
+    for client_first in [true, false] {
+        let (client, server) = pair(relay, &hub);
+        let (mut first, mut slow) = if client_first {
+            (client, server)
+        } else {
+            (server, client)
+        };
+        first.shutdown(Shutdown::Write).unwrap();
+        for byte in 0..6 {
+            thread::sleep(SHORT.stuck / 2);
+            slow.write_all(&[byte]).unwrap();
+        }
+        drop(slow);
+        let mut heard = Vec::new();
+        first.read_to_end(&mut heard).unwrap();
+        assert_eq!(heard, [0, 1, 2, 3, 4, 5]);
+        thread::sleep(Duration::from_millis(200));
+    }
+}
+
 #[test]
 fn a_reader_may_pause_and_gets_every_byte() {
     let (hub, port) = listener();

@@ -214,7 +214,7 @@ fn heartbeat_catalog_send_pause_rules() {
     let paused = publish("paused");
     let mut catalog = CatalogSend::new();
     catalog.mark_sent("accepted", start);
-    catalog.mark_paused("paused", start, retry);
+    catalog.mark_paused("paused", start, retry, 0.0);
     assert!(
         catalog
             .snapshot_for_heartbeat(
@@ -228,12 +228,12 @@ fn heartbeat_catalog_send_pause_rules() {
         catalog.snapshot_for_heartbeat(Some(&paused), start + retry, refresh),
         Some(paused.clone())
     );
-    assert!(catalog.clear_paused());
-    assert!(!catalog.clear_paused());
+    assert!(catalog.hub_answered(false));
+    assert!(!catalog.hub_answered(false));
 
     let mut catalog = CatalogSend::new();
     catalog.mark_sent("accepted", start);
-    catalog.mark_paused("accepted", start, retry);
+    catalog.mark_paused("accepted", start, retry, 0.0);
     assert!(
         catalog
             .snapshot_for_heartbeat(
@@ -250,12 +250,57 @@ fn heartbeat_catalog_send_pause_rules() {
 
     let mut catalog = CatalogSend::new();
     catalog.mark_sent("accepted", start);
-    catalog.mark_paused("paused", start, retry);
-    assert!(catalog.clear_paused());
+    catalog.mark_paused("paused", start, retry, 0.0);
+    assert!(catalog.hub_answered(false));
     assert_eq!(
         catalog.snapshot_for_heartbeat(Some(&paused), start + Duration::from_millis(1), refresh),
         Some(paused)
     );
+}
+
+#[test]
+fn heartbeat_refused_catalog_waits_double_up_to_a_maximum() {
+    let start = Instant::now();
+    let refresh = Duration::from_secs(86_400);
+    let first = Duration::from_secs(600);
+    let list = publish("list");
+    let changed = publish("changed");
+    for random in [0.0, 1.0] {
+        let mut catalog = CatalogSend::new();
+        let mut now = start;
+        for (index, minutes) in [10, 20, 40, 80, 100, 100].into_iter().enumerate() {
+            let wait = Duration::from_secs(minutes * 60).mul_f64(1.0 + 0.2 * random);
+            assert_eq!(catalog.mark_failed("list", now, first, random), wait);
+            assert!(wait <= Duration::from_secs(2 * 3600));
+            assert!(!catalog.hub_answered(false));
+            let before = now + wait - Duration::from_millis(1);
+            assert!(!catalog.due(&list, before, refresh));
+            assert_eq!(catalog.due(&changed, before, refresh), index == 0);
+            now += wait;
+            assert!(catalog.due(&list, now, refresh));
+            assert!(catalog.due(&changed, now, refresh));
+        }
+        catalog.mark_sent("list", now);
+        assert_eq!(catalog.mark_failed("list", now, first, 0.0), first);
+    }
+    let longer = Duration::from_secs(7 * 3600);
+    let mut catalog = CatalogSend::new();
+    for _ in 0..3 {
+        assert_eq!(catalog.mark_paused("list", start, longer, 0.0), longer);
+    }
+}
+
+#[test]
+fn heartbeat_failed_catalog_waits_for_a_hub_that_answers() {
+    let start = Instant::now();
+    let refresh = Duration::from_secs(86_400);
+    let mut catalog = CatalogSend::new();
+    let wait = catalog.mark_failed("list", start, Duration::from_secs(600), 0.0);
+    let later = start + wait * 100;
+    assert!(!catalog.due(&publish("list"), later, refresh));
+    assert!(!catalog.due(&publish("changed"), later, refresh));
+    assert!(!catalog.hub_answered(false));
+    assert!(catalog.due(&publish("list"), later, refresh));
 }
 
 #[test]
@@ -774,6 +819,206 @@ fn heartbeat_run_holds_the_saved_catalog_until_the_first_scan_ends() {
             .iter()
             .all(|(scanning, items)| !scanning && items.is_none())
     );
+}
+
+const FIRST_CATALOG_WAIT: Duration = Duration::from_millis(200);
+
+fn waits_between_offers(
+    publish: impl Fn() -> Option<Publish> + Send + Sync + 'static,
+    answer: impl Fn(bool) -> Result<HeartbeatReply, HubError> + Send + Sync + 'static,
+) -> Vec<Duration> {
+    let mut settings = settings();
+    settings.paused_catalog_retry = FIRST_CATALOG_WAIT;
+    let mut harness = Harness::new(settings);
+    harness.shared.finish_scan();
+    harness.publish = Box::new(publish);
+    let offers = Arc::new(Mutex::new(Vec::new()));
+    let without_list = Arc::new(AtomicUsize::new(0));
+    let recorded = Arc::clone(&offers);
+    let counted = Arc::clone(&without_list);
+    let stop = harness.stop.clone();
+    harness.send = Box::new(move |_, publish| {
+        if publish.is_some() {
+            let mut offers = recorded.lock().unwrap();
+            offers.push(Instant::now());
+            if offers.len() == 5 {
+                stop.request();
+            }
+        } else {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }
+        answer(publish.is_some())
+    });
+    beats(harness.ctx());
+    assert!(harness.shared.last_heartbeat_ok().is_some());
+    assert!(without_list.load(Ordering::SeqCst) >= 4);
+    let offers = offers.lock().unwrap();
+    offers.windows(2).map(|pair| pair[1] - pair[0]).collect()
+}
+
+#[test]
+fn heartbeat_run_offers_a_failing_catalog_after_growing_waits() {
+    let waits = waits_between_offers(
+        || Some(publish("list")),
+        |offered| {
+            if offered {
+                Err(HubError::Status(413))
+            } else {
+                Ok(reply(false))
+            }
+        },
+    );
+    for (index, wait) in waits.iter().enumerate() {
+        assert!(*wait >= FIRST_CATALOG_WAIT * (1 << index), "{waits:?}");
+    }
+}
+
+#[test]
+fn heartbeat_run_pause_in_turn_does_not_shorten_the_growing_wait() {
+    let waits = waits_between_offers(|| Some(publish("list")), |offered| Ok(reply(offered)));
+    assert!(waits[0] < FIRST_CATALOG_WAIT, "{waits:?}");
+    for (index, wait) in waits.iter().enumerate().skip(1) {
+        assert!(*wait >= FIRST_CATALOG_WAIT * (1 << index), "{waits:?}");
+    }
+}
+
+#[test]
+fn heartbeat_run_a_pause_seen_in_between_does_not_shorten_the_growing_wait() {
+    let just_offered = AtomicBool::new(false);
+    let waits = waits_between_offers(
+        || Some(publish("list")),
+        move |offered| {
+            let after_an_offer = just_offered.swap(offered, Ordering::SeqCst);
+            Ok(reply(offered || after_an_offer))
+        },
+    );
+    for (index, wait) in waits.iter().enumerate().skip(1) {
+        assert!(*wait >= FIRST_CATALOG_WAIT * (1 << index), "{waits:?}");
+    }
+}
+
+#[test]
+fn heartbeat_run_offers_the_catalog_at_once_after_a_pause_of_any_length() {
+    for (minutes, offers_in_the_pause) in [(12, 2), (180, 5)] {
+        let mut settings = settings();
+        settings.paused_catalog_retry = FIRST_CATALOG_WAIT;
+        let mut harness = Harness::new(settings);
+        harness.shared.finish_scan();
+        harness.publish = Box::new(|| Some(publish("list")));
+        let beats_after_the_pause = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&beats_after_the_pause);
+        let offers = AtomicUsize::new(0);
+        let stop = harness.stop.clone();
+        harness.send = Box::new(move |_, publish| {
+            if publish.is_some() {
+                offers.fetch_add(1, Ordering::SeqCst);
+            } else if offers.load(Ordering::SeqCst) == offers_in_the_pause {
+                recorded.lock().unwrap().push(false);
+            }
+            let mut after = recorded.lock().unwrap();
+            if after.len() < 3 {
+                return Ok(reply(true));
+            }
+            if publish.is_some() {
+                after.push(true);
+                stop.request();
+            }
+            Ok(reply(false))
+        });
+        beats(harness.ctx());
+        assert_eq!(
+            *beats_after_the_pause.lock().unwrap(),
+            [false, false, false, true],
+            "{minutes} minutes"
+        );
+    }
+}
+
+#[test]
+fn heartbeat_run_offers_the_catalog_at_once_when_the_hub_accepts_the_token() {
+    let mut harness = Harness::new(settings());
+    harness.settings.paused_catalog_retry = Duration::from_secs(600);
+    harness.shared.finish_scan();
+    harness.publish = Box::new(|| Some(publish("list")));
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&sent);
+    let stop = harness.stop.clone();
+    harness.send = Box::new(move |_, publish| {
+        let mut sent = recorded.lock().unwrap();
+        sent.push(publish.is_some());
+        match sent.len() {
+            1..=3 => return Err(HubError::Auth(401)),
+            6 => stop.request(),
+            _ => {}
+        }
+        Ok(reply(false))
+    });
+    beats(harness.ctx());
+    assert_eq!(
+        *sent.lock().unwrap(),
+        [true, false, false, false, true, false]
+    );
+}
+
+#[test]
+fn heartbeat_run_token_refused_only_with_the_catalog_does_not_stop_the_growing_wait() {
+    let waits = waits_between_offers(
+        || Some(publish("list")),
+        |offered| {
+            if offered {
+                Err(HubError::Auth(401))
+            } else {
+                Ok(reply(false))
+            }
+        },
+    );
+    for (index, wait) in waits.iter().skip(1).enumerate() {
+        assert!(*wait >= FIRST_CATALOG_WAIT * (1 << index), "{waits:?}");
+    }
+}
+
+#[test]
+fn heartbeat_run_new_catalogs_do_not_shorten_the_growing_wait() {
+    let scans = AtomicUsize::new(0);
+    let waits = waits_between_offers(
+        move || {
+            Some(publish(&format!(
+                "list {}",
+                scans.fetch_add(1, Ordering::SeqCst)
+            )))
+        },
+        |offered| {
+            if offered {
+                Err(HubError::Transport("connection reset".to_owned()))
+            } else {
+                Ok(reply(false))
+            }
+        },
+    );
+    for (index, wait) in waits.iter().enumerate().skip(1) {
+        assert!(*wait >= FIRST_CATALOG_WAIT * (1 << index), "{waits:?}");
+    }
+}
+
+#[test]
+fn heartbeat_run_keeps_offering_a_catalog_that_never_left() {
+    let mut harness = Harness::new(settings());
+    harness.shared.finish_scan();
+    harness.publish = Box::new(|| Some(publish("list")));
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&sent);
+    let stop = harness.stop.clone();
+    harness.send = Box::new(move |_, publish| {
+        let mut sent = recorded.lock().unwrap();
+        sent.push(publish.is_some());
+        if sent.len() == 4 {
+            stop.request();
+            return Ok(reply(false));
+        }
+        Err(HubError::NotOffered("connection refused".to_owned()))
+    });
+    beats(harness.ctx());
+    assert_eq!(*sent.lock().unwrap(), [true; 4]);
 }
 
 #[test]

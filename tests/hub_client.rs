@@ -9,7 +9,7 @@
 
 use std::ffi::OsString;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Once};
@@ -20,8 +20,8 @@ use kino_donor::config::{Config, HubRelay};
 use kino_donor::hub::http::{Heartbeat, HubClient, HubError};
 use kino_donor::hub::pool::{PoolHandle, Supervisor, SupervisorCtx, TunnelHandler};
 use kino_donor::hub::tunnel::{
-    ConnectError, RefusedCommand, TlsSetup, connect, connect_with_deadline, connect_with_timeouts,
-    load_ca_certificates, public_roots,
+    ConnectError, RefusedCommand, TlsSetup, connect, connect_to_first, connect_with_deadline,
+    connect_with_timeouts, load_ca_certificates, public_roots,
 };
 use kino_donor::shutdown::Stop;
 use kino_donor::types::Verdict;
@@ -602,6 +602,38 @@ fn hub_tunnel_status_codes_map_to_errors() {
 }
 
 #[test]
+fn hub_tunnel_refused_token_is_not_offered_to_the_next_address() {
+    let cert = make_cert();
+    let server = |response| start_tunnel_server(&cert, "127.0.0.1", response);
+    let (open, open_requests) = server(TunnelResponse::Upgrade { glued: Vec::new() });
+    let dead = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let cfg = make_config("127.0.0.1", open, Some(cert.ca_file.clone()));
+    let tls = tls_for(&cfg);
+    let connect_to = |ports: [u16; 2]| {
+        let addresses = ports.map(|port| SocketAddr::from(([127, 0, 0, 1], port)));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        connect_to_first(&cfg, &tls, &addresses, deadline, Duration::from_secs(10)).map(drop)
+    };
+    for status in [401, 403] {
+        let (refusing, refusals) = server(TunnelResponse::Status(status));
+        for (number, ports) in [[refusing, open], [refusing, dead], [dead, refusing]]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(connect_to(ports), Err(ConnectError::Auth(status)));
+            assert_eq!(refusals.lock().unwrap().len(), number + 1);
+        }
+    }
+    assert!(open_requests.lock().unwrap().is_empty());
+    let (busy, _) = server(TunnelResponse::Status(503));
+    assert_eq!(connect_to([busy, open]), Ok(()));
+}
+
+#[test]
 fn hub_tunnel_oversized_head_is_failed() {
     let cert = make_cert();
     let (port, _captured) = start_tunnel_server(&cert, "127.0.0.1", TunnelResponse::Oversized);
@@ -888,7 +920,7 @@ fn assert_refused_without_ca_file(
     );
     let cfg = make_config("127.0.0.1", port, None);
     let error = request(&HubClient::from_config(&cfg).unwrap());
-    let HubError::Transport(message) = error else {
+    let (HubError::Transport(message) | HubError::NotOffered(message)) = error else {
         panic!("not a transport error: {error:?}");
     };
     assert!(message.contains(reason), "{message}");
@@ -1345,7 +1377,7 @@ fn hub_heartbeat_rejects_publish_length_mismatch() {
 }
 
 #[test]
-fn hub_heartbeat_publish_io_error_is_transport() {
+fn hub_heartbeat_tells_whether_the_publish_file_was_offered() {
     let cert = make_cert();
     let (port, captured) = start_http_server(
         &cert,
@@ -1358,17 +1390,42 @@ fn hub_heartbeat_publish_io_error_is_transport() {
     let tls = tls_for(&cfg);
     let client = HubClient::new(&cfg, &tls);
     let temp = tempfile::tempdir().unwrap();
-    let publish = Publish {
+    let missing = Publish {
         path: temp.path().join("missing-publish.json"),
         len: 0,
         sha256: "abc".to_owned(),
         items: 0,
     };
     let error = client
-        .heartbeat(&Heartbeat::default(), Some(&publish))
+        .heartbeat(&Heartbeat::default(), Some(&missing))
         .unwrap_err();
-    assert!(matches!(error, HubError::Transport(_)));
+    assert!(matches!(error, HubError::NotOffered(_)), "{error:?}");
     assert!(captured.lock().unwrap().is_empty());
+
+    let path = temp.path().join("publish.json");
+    std::fs::write(&path, b"[]").unwrap();
+    let publish = Publish {
+        path,
+        len: 2,
+        ..missing
+    };
+    let offer_to = |port| {
+        let cfg = make_config("127.0.0.1", port, Some(cert.ca_file.clone()));
+        HubClient::new(&cfg, &tls_for(&cfg))
+            .heartbeat(&Heartbeat::default(), Some(&publish))
+            .unwrap_err()
+    };
+    let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = closed.local_addr().unwrap().port();
+    let closing = std::thread::spawn(move || drop(closed.accept().unwrap()));
+    let error = offer_to(port);
+    assert!(matches!(error, HubError::NotOffered(_)), "{error:?}");
+    closing.join().unwrap();
+    let error = offer_to(port);
+    assert!(matches!(error, HubError::NotOffered(_)), "{error:?}");
+    let (silent, _captured) = start_http_server(&cert, HttpResponse::Transport);
+    let error = offer_to(silent);
+    assert!(matches!(error, HubError::Transport(_)), "{error:?}");
 }
 
 #[test]
@@ -1406,7 +1463,7 @@ fn hub_catalog_upload_ends_when_it_is_interrupted() {
         .heartbeat(&Heartbeat::default(), Some(&publish))
         .unwrap_err();
     assert!(
-        matches!(&error, HubError::Transport(message) if message.contains("stop or a pause")),
+        matches!(&error, HubError::NotOffered(message) if message.contains("stop or a pause")),
         "{error}"
     );
     client.heartbeat(&Heartbeat::default(), None).unwrap();

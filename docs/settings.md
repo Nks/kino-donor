@@ -21,7 +21,7 @@ This is the complete list. You need only the token and your two folders; the res
 | `HUB_RELAY` | none | Name or address of a relay, such as `relay` or `relay:443`. The agent then connects only to the relay and stays with the hub in `HUB_URL`. The port is the port of the hub if you leave it out. |
 | `ALLOW_INSECURE_HTTP` | `false` | Allows an `http://` hub, for tests. The token is then sent without encryption. |
 
-The command `relay` is the other end of `HUB_RELAY`, see [paranoid mode](paranoid.md). It passes connections on to the hub in `HUB_URL` and to nothing else. It needs no token and no films, and it cannot read what it passes on, because the encryption goes from the agent to the hub. It takes 64 connections at the same time, enough for one agent.
+The command `relay` is the other end of `HUB_RELAY`, see [paranoid mode](paranoid.md). It passes connections on to the hub in `HUB_URL` and to nothing else. It needs no token and no films, and it cannot read what it passes on, because the encryption goes from the agent to the hub. It takes 64 connections at the same time, enough for one agent. When one side has closed a connection and the other side is silent for 5 minutes, the relay ends it.
 
 ## Limits
 
@@ -94,7 +94,9 @@ Never published: files smaller than 1 MiB, hidden files, samples, extras and tra
 | `PROBE_FAIL_RETRY_SEC` | `600` | Wait before such a film is tried again, at least 30. |
 | `PROBE_CACHE_FLUSH_EVERY` | `25` | Number of films between two saves during a scan, at least 1. |
 | `CATALOG_REFRESH_INTERVAL_SEC` | `86400` | Time after which an unchanged list is sent again, at least 300. |
-| `PAUSED_CATALOG_RETRY_SEC` | `600` | Wait before the list is offered again when the hub does not take it, at least 60. |
+| `PAUSED_CATALOG_RETRY_SEC` | `600` | First wait before the list is offered again when the hub does not take it, at least 60. It doubles after each failure in a row. |
+
+While the list waits, the status messages go on without it. Each wait is up to a fifth longer by chance. The longest wait is 2 hours, or longer only if you set more than 100 minutes. The list is sent earlier when the hub ends a pause, when it accepts a token that it refused before, and when the list has changed after the first failure. If the hub does not take it then either, the wait goes on growing. After a restart, the agent offers the list at the end of its first scan and begins again with the first wait.
 
 If the log says `media process ... is still there after the kill`, a disk does not answer. No other film is read until it does, so check the disk.
 

@@ -56,8 +56,8 @@ pub fn run() -> ExitCode {
     }
     let tls = match TlsSetup::new(&config) {
         Ok(tls) => tls,
-        Err(_) => {
-            eprintln!("startup: could not initialize hub TLS");
+        Err(error) => {
+            eprintln!("startup: could not initialize hub TLS: {error}");
             return ExitCode::from(1);
         }
     };
