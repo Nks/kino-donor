@@ -26,7 +26,7 @@
 
 5. Push the tag `vX.Y.Z`. Wait until its workflow has ended before you push another tag.
 
-The workflow builds, signs and publishes the image and writes the release notes. If it fails, use "Re-run failed jobs". Never use "Re-run all jobs" on a finished release: it puts another image behind the same version.
+The workflow builds, tests, signs and publishes the image and writes the release notes. If it fails, use "Re-run failed jobs". Never use "Re-run all jobs" on a finished release: it puts another image behind the same version.
 
 ## After the first release
 

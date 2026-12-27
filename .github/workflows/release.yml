@@ -107,6 +107,11 @@ jobs:
           set -euo pipefail
           docker buildx imagetools inspect "$IMAGE_NAME@$DIGEST" --format '{{ json .SBOM }}' |
             jq -e 'any(.. | objects; .name == "rustls")' > /dev/null
+      - name: Smoke-test the published image
+        env:
+          IMAGE_NAME: ${{ needs.prepare.outputs.image }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: bash tests/image/smoke.sh "$IMAGE_NAME@$DIGEST"
 
   build_arm64:
     name: Image for arm64
@@ -154,6 +159,11 @@ jobs:
           set -euo pipefail
           docker buildx imagetools inspect "$IMAGE_NAME@$DIGEST" --format '{{ json .SBOM }}' |
             jq -e 'any(.. | objects; .name == "rustls")' > /dev/null
+      - name: Smoke-test the published image
+        env:
+          IMAGE_NAME: ${{ needs.prepare.outputs.image }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: bash tests/image/smoke.sh "$IMAGE_NAME@$DIGEST"
 
   merge_release:
     name: Signed release
