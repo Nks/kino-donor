@@ -12,7 +12,8 @@ use crate::usage::PauseReason;
 const DEFAULT_RTT_MS: f64 = 20.0;
 const WAIT_SPREAD: f64 = 0.2;
 const WAIT_SLICE: Duration = Duration::from_secs(1);
-const CATALOG_WAIT_MAX: Duration = Duration::from_secs(6 * 3600);
+// With the random part the longest wait is 2 hours.
+const CATALOG_WAIT_MAX: Duration = Duration::from_secs(100 * 60);
 
 #[derive(Debug, Clone, Copy)]
 pub struct HeartbeatSettings {
@@ -122,16 +123,30 @@ pub struct CatalogSend {
     refused: Option<RefusedCatalog>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct RefusedCatalog {
     hash: String,
     in_a_row: u32,
     retry_after: Option<Instant>,
-    by_pause: bool,
     hub_answers: bool,
+    pause: HubPause,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum HubPause {
+    #[default]
+    NotSeen,
+    Running,
+    EndUsed,
 }
 
 impl RefusedCatalog {
+    fn see_pause(&mut self) {
+        if self.pause == HubPause::NotSeen {
+            self.pause = HubPause::Running;
+        }
+    }
+
     fn holds(&self, publish: &Publish, now: Instant) -> bool {
         let one_early_offer = self.in_a_row == 1 && self.hash != publish.sha256;
         !self.hub_answers || (!one_early_offer && self.retry_after.is_some_and(|retry| now < retry))
@@ -193,7 +208,10 @@ impl CatalogSend {
         first_wait: Duration,
         random: f64,
     ) -> Duration {
-        self.refuse(sent_hash, now, first_wait, random, true)
+        let (refused, wait) = self.refuse(sent_hash, now, first_wait, random);
+        refused.hub_answers = true;
+        refused.see_pause();
+        wait
     }
 
     pub fn mark_failed(
@@ -203,7 +221,9 @@ impl CatalogSend {
         first_wait: Duration,
         random: f64,
     ) -> Duration {
-        self.refuse(sent_hash, now, first_wait, random, false)
+        let (refused, wait) = self.refuse(sent_hash, now, first_wait, random);
+        refused.hub_answers = false;
+        wait
     }
 
     fn refuse(
@@ -212,34 +232,33 @@ impl CatalogSend {
         now: Instant,
         first_wait: Duration,
         random: f64,
-        by_pause: bool,
-    ) -> Duration {
-        let before = self.refused.as_ref().map_or(0, |refused| refused.in_a_row);
+    ) -> (&mut RefusedCatalog, Duration) {
+        let refused = self.refused.get_or_insert_default();
         let wait = first_wait
-            .saturating_mul(1u32 << before.min(16))
+            .saturating_mul(1u32 << refused.in_a_row.min(16))
             .min(CATALOG_WAIT_MAX.max(first_wait));
         let wait = spread(wait, random);
-        self.refused = Some(RefusedCatalog {
-            hash: sent_hash.to_owned(),
-            in_a_row: before.saturating_add(1),
-            retry_after: Some(later(now, wait)),
-            by_pause,
-            hub_answers: by_pause,
-        });
-        wait
+        refused.hash = sent_hash.to_owned();
+        refused.in_a_row = refused.in_a_row.saturating_add(1);
+        refused.retry_after = Some(later(now, wait));
+        (refused, wait)
     }
 
-    pub fn hub_answered(&mut self) {
-        if let Some(refused) = &mut self.refused {
-            refused.hub_answers = true;
+    pub fn hub_answered(&mut self, paused: bool) -> bool {
+        let Some(refused) = &mut self.refused else {
+            return false;
+        };
+        refused.hub_answers = true;
+        if paused {
+            refused.see_pause();
+            return false;
         }
-    }
-
-    pub fn clear_paused(&mut self) -> bool {
-        self.refused
-            .as_mut()
-            .filter(|refused| refused.by_pause && refused.in_a_row == 1)
-            .is_some_and(|refused| refused.retry_after.take().is_some())
+        let pause_ended = refused.pause == HubPause::Running;
+        if pause_ended {
+            refused.pause = HubPause::EndUsed;
+            refused.retry_after = None;
+        }
+        pause_ended
     }
 }
 
@@ -526,8 +545,7 @@ fn apply_reply(
             false
         }
         None => {
-            catalog.hub_answered();
-            let unpaused = !reply.paused && catalog.clear_paused();
+            let unpaused = catalog.hub_answered(reply.paused);
             if unpaused {
                 log::info!("Hub unpaused catalog ingest; will republish catalog on next heartbeat");
             }

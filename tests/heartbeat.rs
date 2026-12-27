@@ -228,8 +228,8 @@ fn heartbeat_catalog_send_pause_rules() {
         catalog.snapshot_for_heartbeat(Some(&paused), start + retry, refresh),
         Some(paused.clone())
     );
-    assert!(catalog.clear_paused());
-    assert!(!catalog.clear_paused());
+    assert!(catalog.hub_answered(false));
+    assert!(!catalog.hub_answered(false));
 
     let mut catalog = CatalogSend::new();
     catalog.mark_sent("accepted", start);
@@ -251,7 +251,7 @@ fn heartbeat_catalog_send_pause_rules() {
     let mut catalog = CatalogSend::new();
     catalog.mark_sent("accepted", start);
     catalog.mark_paused("paused", start, retry, 0.0);
-    assert!(catalog.clear_paused());
+    assert!(catalog.hub_answered(false));
     assert_eq!(
         catalog.snapshot_for_heartbeat(Some(&paused), start + Duration::from_millis(1), refresh),
         Some(paused)
@@ -268,11 +268,11 @@ fn heartbeat_refused_catalog_waits_double_up_to_a_maximum() {
     for random in [0.0, 1.0] {
         let mut catalog = CatalogSend::new();
         let mut now = start;
-        for (index, minutes) in [10, 20, 40, 80, 160, 320, 360, 360].into_iter().enumerate() {
+        for (index, minutes) in [10, 20, 40, 80, 100, 100].into_iter().enumerate() {
             let wait = Duration::from_secs(minutes * 60).mul_f64(1.0 + 0.2 * random);
             assert_eq!(catalog.mark_failed("list", now, first, random), wait);
-            assert!(!catalog.clear_paused());
-            catalog.hub_answered();
+            assert!(wait <= Duration::from_secs(2 * 3600));
+            assert!(!catalog.hub_answered(false));
             let before = now + wait - Duration::from_millis(1);
             assert!(!catalog.due(&list, before, refresh));
             assert_eq!(catalog.due(&changed, before, refresh), index == 0);
@@ -299,7 +299,7 @@ fn heartbeat_failed_catalog_waits_for_a_hub_that_answers() {
     let later = start + wait * 100;
     assert!(!catalog.due(&publish("list"), later, refresh));
     assert!(!catalog.due(&publish("changed"), later, refresh));
-    catalog.hub_answered();
+    assert!(!catalog.hub_answered(false));
     assert!(catalog.due(&publish("list"), later, refresh));
 }
 
@@ -879,6 +879,58 @@ fn heartbeat_run_pause_in_turn_does_not_shorten_the_growing_wait() {
     assert!(waits[0] < FIRST_CATALOG_WAIT, "{waits:?}");
     for (index, wait) in waits.iter().enumerate().skip(1) {
         assert!(*wait >= FIRST_CATALOG_WAIT * (1 << index), "{waits:?}");
+    }
+}
+
+#[test]
+fn heartbeat_run_a_pause_seen_in_between_does_not_shorten_the_growing_wait() {
+    let just_offered = AtomicBool::new(false);
+    let waits = waits_between_offers(
+        || Some(publish("list")),
+        move |offered| {
+            let after_an_offer = just_offered.swap(offered, Ordering::SeqCst);
+            Ok(reply(offered || after_an_offer))
+        },
+    );
+    for (index, wait) in waits.iter().enumerate().skip(1) {
+        assert!(*wait >= FIRST_CATALOG_WAIT * (1 << index), "{waits:?}");
+    }
+}
+
+#[test]
+fn heartbeat_run_offers_the_catalog_at_once_after_a_pause_of_any_length() {
+    for (minutes, offers_in_the_pause) in [(12, 2), (180, 5)] {
+        let mut settings = settings();
+        settings.paused_catalog_retry = FIRST_CATALOG_WAIT;
+        let mut harness = Harness::new(settings);
+        harness.shared.finish_scan();
+        harness.publish = Box::new(|| Some(publish("list")));
+        let beats_after_the_pause = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&beats_after_the_pause);
+        let offers = AtomicUsize::new(0);
+        let stop = harness.stop.clone();
+        harness.send = Box::new(move |_, publish| {
+            if publish.is_some() {
+                offers.fetch_add(1, Ordering::SeqCst);
+            } else if offers.load(Ordering::SeqCst) == offers_in_the_pause {
+                recorded.lock().unwrap().push(false);
+            }
+            let mut after = recorded.lock().unwrap();
+            if after.len() < 3 {
+                return Ok(reply(true));
+            }
+            if publish.is_some() {
+                after.push(true);
+                stop.request();
+            }
+            Ok(reply(false))
+        });
+        beats(harness.ctx());
+        assert_eq!(
+            *beats_after_the_pause.lock().unwrap(),
+            [false, false, false, true],
+            "{minutes} minutes"
+        );
     }
 }
 
