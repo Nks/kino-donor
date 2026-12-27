@@ -15,7 +15,7 @@ use super::is_refusal;
 use super::sandbox::{self, ChildError, ChildSpec, Limits, MediaSlot, SlotError};
 use crate::config::Config;
 use crate::fsroot::{FileId, FsError, MediaRoot, OpenFile, normalize_rel};
-use crate::types::{Kind, SubTrack, VIDEO_EXTENSIONS};
+use crate::types::{Kind, SubTrack, is_subtitle_name, is_video_name};
 
 pub const MAX_SUB_TRACK_BYTES: usize = 5 * 1024 * 1024;
 pub const MAX_SUB_TOTAL_BYTES: usize = 15 * 1024 * 1024;
@@ -30,7 +30,6 @@ const STDERR_TAIL_BYTES: usize = 300;
 const FAILURE_CACHE_MAX: usize = 2_048;
 const FAILURE_COST_FACTOR: u32 = 10;
 const TEMP_PREFIX: &str = "vkd_sub_";
-const SUBTITLE_EXTENSIONS: [&str; 4] = ["srt", "ass", "ssa", "vtt"];
 const TEXT_SUBTITLE_CODECS: [&str; 9] = [
     "subrip", "srt", "ass", "ssa", "webvtt", "vtt", "mov_text", "text", "utf8",
 ];
@@ -243,11 +242,10 @@ fn collect(
         return Ok(error_reply("not_allowed", tracks));
     }
     let target_name = target.rel.rsplit('/').next().unwrap_or(&target.rel);
-    let (target_stem, target_extension) = split_name(target_name);
-    if target.kind != NodeKind::File || !is_video_extension(target_extension) {
+    if target.kind != NodeKind::File || !is_video_name(target_name) {
         return Ok(error_reply("not_allowed", tracks));
     }
-    let target_stem = target_stem.to_owned();
+    let target_stem = split_name(target_name).0.to_owned();
     let target_stem_low = target_stem.to_lowercase();
     let parent = match target.rel.rsplit_once('/') {
         Some((parent, _)) => parent.to_owned(),
@@ -324,7 +322,7 @@ fn collect(
                 continue;
             };
             let (sidecar_stem, sidecar_extension) = split_name(&entry.name);
-            if !is_subtitle_extension(sidecar_extension) {
+            if !is_subtitle_name(&entry.name) {
                 continue;
             }
             let sidecar_stem_low = sidecar_stem.to_lowercase();
@@ -974,11 +972,6 @@ fn list_entries_at(
     Some(entries)
 }
 
-fn is_subtitle_name(name: &str) -> bool {
-    let (_, extension) = split_name(name);
-    is_subtitle_extension(extension)
-}
-
 fn read_capped(
     file: File,
     size: u64,
@@ -1009,23 +1002,6 @@ fn split_name(name: &str) -> (&str, &str) {
         return (stem, extension);
     }
     (name, "")
-}
-
-fn is_video_name(name: &str) -> bool {
-    let (_, extension) = split_name(name);
-    is_video_extension(extension)
-}
-
-fn is_video_extension(extension: &str) -> bool {
-    VIDEO_EXTENSIONS
-        .iter()
-        .any(|candidate| extension.eq_ignore_ascii_case(candidate))
-}
-
-fn is_subtitle_extension(extension: &str) -> bool {
-    SUBTITLE_EXTENSIONS
-        .iter()
-        .any(|candidate| extension.eq_ignore_ascii_case(candidate))
 }
 
 fn is_subtitle_directory(name: &str) -> bool {

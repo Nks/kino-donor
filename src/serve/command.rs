@@ -1,10 +1,9 @@
 use std::fmt;
-use std::path::Path;
 
 use serde_json::{Map, Value};
 
 use crate::fsroot::normalize_rel;
-use crate::types::{Kind, VIDEO_EXTENSIONS, Verdict};
+use crate::types::{Kind, Verdict, is_video_name};
 
 const MAX_LINE_BYTES: usize = 8 * 1024;
 const DEFAULT_MAX_BYTES: usize = 5 * 1024 * 1024;
@@ -121,19 +120,10 @@ fn parse_identity(object: &Map<String, Value>) -> Result<(Kind, String), WireErr
         _ => return Err(WireError::InvalidPath),
     };
     let path = normalize_rel(raw_path).ok_or(WireError::NotAllowed)?;
-    if !has_video_extension(&path) {
+    if !is_video_name(&path) {
         return Err(WireError::NotAllowed);
     }
     Ok((kind, path))
-}
-
-fn has_video_extension(path: &str) -> bool {
-    let Some(extension) = Path::new(path).extension().and_then(|value| value.to_str()) else {
-        return false;
-    };
-    VIDEO_EXTENSIONS
-        .iter()
-        .any(|candidate| extension.eq_ignore_ascii_case(candidate))
 }
 
 fn parse_range(object: &Map<String, Value>) -> Result<(u64, u64), WireError> {

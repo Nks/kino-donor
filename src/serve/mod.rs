@@ -13,7 +13,7 @@ use crate::fsroot::{FileId, FsError, MediaRoot, OpenFile, normalize_rel};
 use crate::media::subs::{self, SubsCtx, SubsError, SubsReply};
 use crate::serve::command::{Command, WireError};
 use crate::serve::range::{RangeCtx, RangeOutcome, serve_file};
-use crate::types::{Kind, VIDEO_EXTENSIONS, Verdict};
+use crate::types::{Kind, Verdict, is_subtitle_name, is_video_name};
 
 pub mod command;
 pub mod permits;
@@ -21,7 +21,6 @@ pub mod range;
 pub mod ratelimit;
 
 const REPLY_BUFFER_BYTES: usize = 16 * 1024;
-const SUBTITLE_EXTENSIONS: [&str; 4] = ["srt", "ass", "ssa", "vtt"];
 
 pub fn handle_line(
     app: &App,
@@ -321,9 +320,9 @@ fn handle_subs(
     let is_excluded = |rel: &str, is_dir: bool| {
         let mode = if is_dir {
             PathMode::Any
-        } else if has_extension(rel, PathMode::Subtitle) {
+        } else if is_subtitle_name(rel) {
             PathMode::Subtitle
-        } else if has_extension(rel, PathMode::Video) {
+        } else if is_video_name(rel) {
             PathMode::Video
         } else {
             PathMode::Any
@@ -621,7 +620,7 @@ fn authorize_path(
     if require_index && index.get(kind, &resolved).is_none() {
         return Err(WireError::NotAllowed);
     }
-    if !is_dir && (!has_extension(&normalized, mode) || !has_extension(&resolved, mode)) {
+    if !is_dir && (!fits_mode(&normalized, mode) || !fits_mode(&resolved, mode)) {
         return Err(WireError::NotAllowed);
     }
     let requested_metadata = root
@@ -751,18 +750,12 @@ fn path_excluded(app: &App, root: &MediaRoot, path: &str, is_dir: bool, size: u6
     })
 }
 
-fn has_extension(path: &str, mode: PathMode) -> bool {
-    let extensions: &[&str] = match mode {
-        PathMode::Video => &VIDEO_EXTENSIONS,
-        PathMode::Subtitle => &SUBTITLE_EXTENSIONS,
-        PathMode::Any => return true,
-    };
-    let Some(extension) = Path::new(path).extension().and_then(|value| value.to_str()) else {
-        return false;
-    };
-    extensions
-        .iter()
-        .any(|candidate| candidate.eq_ignore_ascii_case(extension))
+fn fits_mode(path: &str, mode: PathMode) -> bool {
+    match mode {
+        PathMode::Video => is_video_name(path),
+        PathMode::Subtitle => is_subtitle_name(path),
+        PathMode::Any => true,
+    }
 }
 
 fn resolve_error(error: io::Error) -> WireError {
