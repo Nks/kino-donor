@@ -94,7 +94,9 @@ Never published: files smaller than 1 MiB, hidden files, samples, extras and tra
 | `PROBE_FAIL_RETRY_SEC` | `600` | Wait before such a film is tried again, at least 30. |
 | `PROBE_CACHE_FLUSH_EVERY` | `25` | Number of films between two saves during a scan, at least 1. |
 | `CATALOG_REFRESH_INTERVAL_SEC` | `86400` | Time after which an unchanged list is sent again, at least 300. |
-| `PAUSED_CATALOG_RETRY_SEC` | `600` | Wait before the list is offered again when the hub does not take it, at least 60. |
+| `PAUSED_CATALOG_RETRY_SEC` | `600` | First wait before the list is offered again when the hub does not take it, at least 60. It doubles after each failure in a row, up to 6 hours. |
+
+While the list waits, the status messages go on without it. Once after the first failure, the list is sent earlier if it has changed, or if the hub ends its pause. After a restart, the agent offers the list at the end of its first scan and begins again with the first wait.
 
 If the log says `media process ... is still there after the kill`, a disk does not answer. No other film is read until it does, so check the disk.
 

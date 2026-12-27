@@ -920,7 +920,7 @@ fn assert_refused_without_ca_file(
     );
     let cfg = make_config("127.0.0.1", port, None);
     let error = request(&HubClient::from_config(&cfg).unwrap());
-    let HubError::Transport(message) = error else {
+    let (HubError::Transport(message) | HubError::NotOffered(message)) = error else {
         panic!("not a transport error: {error:?}");
     };
     assert!(message.contains(reason), "{message}");
@@ -1377,7 +1377,7 @@ fn hub_heartbeat_rejects_publish_length_mismatch() {
 }
 
 #[test]
-fn hub_heartbeat_publish_io_error_is_transport() {
+fn hub_heartbeat_tells_whether_the_publish_file_was_offered() {
     let cert = make_cert();
     let (port, captured) = start_http_server(
         &cert,
@@ -1390,17 +1390,42 @@ fn hub_heartbeat_publish_io_error_is_transport() {
     let tls = tls_for(&cfg);
     let client = HubClient::new(&cfg, &tls);
     let temp = tempfile::tempdir().unwrap();
-    let publish = Publish {
+    let missing = Publish {
         path: temp.path().join("missing-publish.json"),
         len: 0,
         sha256: "abc".to_owned(),
         items: 0,
     };
     let error = client
-        .heartbeat(&Heartbeat::default(), Some(&publish))
+        .heartbeat(&Heartbeat::default(), Some(&missing))
         .unwrap_err();
-    assert!(matches!(error, HubError::Transport(_)));
+    assert!(matches!(error, HubError::NotOffered(_)), "{error:?}");
     assert!(captured.lock().unwrap().is_empty());
+
+    let path = temp.path().join("publish.json");
+    std::fs::write(&path, b"[]").unwrap();
+    let publish = Publish {
+        path,
+        len: 2,
+        ..missing
+    };
+    let offer_to = |port| {
+        let cfg = make_config("127.0.0.1", port, Some(cert.ca_file.clone()));
+        HubClient::new(&cfg, &tls_for(&cfg))
+            .heartbeat(&Heartbeat::default(), Some(&publish))
+            .unwrap_err()
+    };
+    let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = closed.local_addr().unwrap().port();
+    let closing = std::thread::spawn(move || drop(closed.accept().unwrap()));
+    let error = offer_to(port);
+    assert!(matches!(error, HubError::NotOffered(_)), "{error:?}");
+    closing.join().unwrap();
+    let error = offer_to(port);
+    assert!(matches!(error, HubError::NotOffered(_)), "{error:?}");
+    let (silent, _captured) = start_http_server(&cert, HttpResponse::Transport);
+    let error = offer_to(silent);
+    assert!(matches!(error, HubError::Transport(_)), "{error:?}");
 }
 
 #[test]
@@ -1438,7 +1463,7 @@ fn hub_catalog_upload_ends_when_it_is_interrupted() {
         .heartbeat(&Heartbeat::default(), Some(&publish))
         .unwrap_err();
     assert!(
-        matches!(&error, HubError::Transport(message) if message.contains("stop or a pause")),
+        matches!(&error, HubError::NotOffered(message) if message.contains("stop or a pause")),
         "{error}"
     );
     client.heartbeat(&Heartbeat::default(), None).unwrap();

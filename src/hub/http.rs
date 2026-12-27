@@ -2,6 +2,7 @@ use std::fmt;
 use std::fs::File;
 use std::io::{self, Cursor, Read};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use ureq::http::Uri;
@@ -95,12 +96,12 @@ impl HubClient {
         let (file, file_len) = match publish {
             Some(item) => {
                 let file = File::open(&item.path).map_err(|error| {
-                    self.transport(format!("cannot open publish file: {error}"))
+                    HubError::NotOffered(format!("cannot open publish file: {error}"))
                 })?;
                 let actual_len = file
                     .metadata()
                     .map_err(|error| {
-                        self.transport(format!("cannot inspect publish file: {error}"))
+                        HubError::NotOffered(format!("cannot inspect publish file: {error}"))
                     })?
                     .len();
                 if actual_len != item.len {
@@ -114,10 +115,12 @@ impl HubClient {
             .checked_add(file_len)
             .and_then(|length| length.checked_add(suffix.len() as u64))
             .ok_or_else(|| self.transport("heartbeat body too large"))?;
+        let offered = Arc::new(AtomicBool::new(false));
         let file_reader: Box<dyn Read> = match file {
             Some(file) => Box::new(CatalogReader {
                 file: file.take(file_len),
                 interrupted: Arc::clone(&self.interrupted),
+                offered: Arc::clone(&offered),
             }),
             None => Box::new(io::empty()),
         };
@@ -134,7 +137,14 @@ impl HubClient {
             .header("X-Donor-Token", self.token.expose())
             .header("User-Agent", "Vas3kDonor/1.2")
             .send(body)
-            .map_err(|error| self.map_error(error))?;
+            .map_err(|error| match self.map_error(error) {
+                HubError::Transport(message)
+                    if publish.is_some() && !offered.load(Ordering::Acquire) =>
+                {
+                    HubError::NotOffered(message)
+                }
+                error => error,
+            })?;
         let status = response.status().as_u16();
         if status == 401 || status == 403 {
             return Err(HubError::Auth(status));
@@ -218,11 +228,14 @@ impl HubClient {
 struct CatalogReader {
     file: io::Take<File>,
     interrupted: BoolCallback,
+    offered: Arc<AtomicBool>,
 }
 
 impl Read for CatalogReader {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        if (self.interrupted)() {
+        let interrupted = (self.interrupted)();
+        self.offered.store(!interrupted, Ordering::Release);
+        if interrupted {
             return Err(io::Error::other(
                 "catalog upload ended by a stop or a pause",
             ));
@@ -354,6 +367,7 @@ pub enum HubError {
     Auth(u16),
     Status(u16),
     Transport(String),
+    NotOffered(String),
     PublishChanged,
 }
 
@@ -362,7 +376,9 @@ impl fmt::Display for HubError {
         match self {
             HubError::Auth(status) => write!(formatter, "hub authentication rejected ({status})"),
             HubError::Status(status) => write!(formatter, "unexpected hub status ({status})"),
-            HubError::Transport(message) => formatter.write_str(message),
+            HubError::Transport(message) | HubError::NotOffered(message) => {
+                formatter.write_str(message)
+            }
             HubError::PublishChanged => formatter.write_str("publish file changed"),
         }
     }

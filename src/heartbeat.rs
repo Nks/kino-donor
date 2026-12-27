@@ -10,8 +10,9 @@ use crate::shutdown::Stop;
 use crate::usage::PauseReason;
 
 const DEFAULT_RTT_MS: f64 = 20.0;
-const FAILURE_SPREAD: f64 = 0.2;
+const WAIT_SPREAD: f64 = 0.2;
 const WAIT_SLICE: Duration = Duration::from_secs(1);
+const CATALOG_WAIT_MAX: Duration = Duration::from_secs(6 * 3600);
 
 #[derive(Debug, Clone, Copy)]
 pub struct HeartbeatSettings {
@@ -118,13 +119,23 @@ pub struct HeartbeatCtx<'a> {
 pub struct CatalogSend {
     last_sent_hash: Option<String>,
     last_sent_at: Option<Instant>,
-    paused: Option<PausedCatalog>,
+    refused: Option<RefusedCatalog>,
 }
 
 #[derive(Debug)]
-struct PausedCatalog {
+struct RefusedCatalog {
     hash: String,
-    retry_after: Instant,
+    in_a_row: u32,
+    retry_after: Option<Instant>,
+    by_pause: bool,
+    hub_answers: bool,
+}
+
+impl RefusedCatalog {
+    fn holds(&self, publish: &Publish, now: Instant) -> bool {
+        let one_early_offer = self.in_a_row == 1 && self.hash != publish.sha256;
+        !self.hub_answers || (!one_early_offer && self.retry_after.is_some_and(|retry| now < retry))
+    }
 }
 
 impl CatalogSend {
@@ -148,9 +159,9 @@ impl CatalogSend {
 
     pub fn due(&self, publish: &Publish, now: Instant, refresh_interval: Duration) -> bool {
         if self
-            .paused
+            .refused
             .as_ref()
-            .is_some_and(|paused| paused.hash == publish.sha256 && now < paused.retry_after)
+            .is_some_and(|refused| refused.holds(publish, now))
         {
             return false;
         }
@@ -162,28 +173,73 @@ impl CatalogSend {
             Some(sent) => now.saturating_duration_since(sent) >= refresh_interval,
             None => true,
         };
-        let paused_due = self
-            .paused
+        let refused_before = self
+            .refused
             .as_ref()
-            .is_some_and(|paused| paused.hash == publish.sha256 && now >= paused.retry_after);
-        changed || refresh_due || paused_due
+            .is_some_and(|refused| refused.hash == publish.sha256);
+        changed || refresh_due || refused_before
     }
 
     pub fn mark_sent(&mut self, sent_hash: &str, now: Instant) {
         self.last_sent_hash = Some(sent_hash.to_owned());
         self.last_sent_at = Some(now);
-        self.paused = None;
+        self.refused = None;
     }
 
-    pub fn mark_paused(&mut self, sent_hash: &str, now: Instant, retry: Duration) {
-        self.paused = Some(PausedCatalog {
+    pub fn mark_paused(
+        &mut self,
+        sent_hash: &str,
+        now: Instant,
+        first_wait: Duration,
+        random: f64,
+    ) -> Duration {
+        self.refuse(sent_hash, now, first_wait, random, true)
+    }
+
+    pub fn mark_failed(
+        &mut self,
+        sent_hash: &str,
+        now: Instant,
+        first_wait: Duration,
+        random: f64,
+    ) -> Duration {
+        self.refuse(sent_hash, now, first_wait, random, false)
+    }
+
+    fn refuse(
+        &mut self,
+        sent_hash: &str,
+        now: Instant,
+        first_wait: Duration,
+        random: f64,
+        by_pause: bool,
+    ) -> Duration {
+        let before = self.refused.as_ref().map_or(0, |refused| refused.in_a_row);
+        let wait = first_wait
+            .saturating_mul(1u32 << before.min(16))
+            .min(CATALOG_WAIT_MAX.max(first_wait));
+        let wait = spread(wait, random);
+        self.refused = Some(RefusedCatalog {
             hash: sent_hash.to_owned(),
-            retry_after: later(now, retry),
+            in_a_row: before.saturating_add(1),
+            retry_after: Some(later(now, wait)),
+            by_pause,
+            hub_answers: by_pause,
         });
+        wait
+    }
+
+    pub fn hub_answered(&mut self) {
+        if let Some(refused) = &mut self.refused {
+            refused.hub_answers = true;
+        }
     }
 
     pub fn clear_paused(&mut self) -> bool {
-        self.paused.take().is_some()
+        self.refused
+            .as_mut()
+            .filter(|refused| refused.by_pause && refused.in_a_row == 1)
+            .is_some_and(|refused| refused.retry_after.take().is_some())
     }
 }
 
@@ -397,8 +453,7 @@ fn perform_beat(ctx: &HeartbeatCtx<'_>, state: &mut BeatState) {
             }
             log::warn!("Heartbeat failed: {error}");
             let interval = period(ctx.settings.heartbeat_interval);
-            let spread = FAILURE_SPREAD * (ctx.random)().clamp(0.0, 1.0);
-            state.next_heartbeat = later(finished, interval + interval.mul_f64(spread));
+            state.next_heartbeat = later(finished, spread(interval, (ctx.random)()));
         }
     }
 }
@@ -417,9 +472,14 @@ fn send_with_retry(
     publish: Option<Publish>,
     retry: Duration,
 ) -> Result<bool, HubError> {
-    let result = (ctx.send)(heartbeat, publish.as_ref());
-    match result {
-        Ok(reply) => Ok(apply_reply(
+    let mut publish = publish;
+    let mut result = (ctx.send)(heartbeat, publish.as_ref());
+    if publish.is_some() && matches!(result, Err(HubError::PublishChanged)) {
+        publish = (ctx.publish)();
+        result = (ctx.send)(heartbeat, publish.as_ref());
+    }
+    match (result, publish) {
+        (Ok(reply), publish) => Ok(apply_reply(
             ctx,
             catalog,
             publish,
@@ -427,24 +487,21 @@ fn send_with_retry(
             retry,
             heartbeat.rtt_ms,
         )),
-        Err(error) => {
-            if publish.is_some() && matches!(&error, HubError::PublishChanged) {
-                let fresh = (ctx.publish)();
-                let retry_result = (ctx.send)(heartbeat, fresh.as_ref());
-                return match retry_result {
-                    Ok(reply) => Ok(apply_reply(
-                        ctx,
-                        catalog,
-                        fresh,
-                        reply,
-                        retry,
-                        heartbeat.rtt_ms,
-                    )),
-                    Err(retry_error) => Err(retry_error),
-                };
-            }
+        (Err(error @ (HubError::NotOffered(_) | HubError::PublishChanged)), _) => Err(error),
+        (Err(error), Some(publish)) => {
+            let wait = catalog.mark_failed(
+                publish.sha256.as_str(),
+                Instant::now(),
+                retry,
+                (ctx.random)(),
+            );
+            log::warn!(
+                "Hub did not take the catalog; sending it again in {}s at the earliest",
+                wait.as_secs()
+            );
             Err(error)
         }
+        (Err(error), None) => Err(error),
     }
 }
 
@@ -461,10 +518,10 @@ fn apply_reply(
     match publish {
         Some(publish) => {
             if reply.paused {
-                catalog.mark_paused(publish.sha256.as_str(), now, retry);
+                let wait = catalog.mark_paused(publish.sha256.as_str(), now, retry, (ctx.random)());
                 log::info!(
                     "Hub paused catalog ingest; deferring catalog resend for {}s",
-                    retry.as_secs()
+                    wait.as_secs()
                 );
             } else {
                 catalog.mark_sent(publish.sha256.as_str(), now);
@@ -476,6 +533,7 @@ fn apply_reply(
             false
         }
         None => {
+            catalog.hub_answered();
             let unpaused = !reply.paused && catalog.clear_paused();
             if unpaused {
                 log::info!("Hub unpaused catalog ingest; will republish catalog on next heartbeat");
@@ -520,6 +578,10 @@ fn later(now: Instant, duration: Duration) -> Instant {
         Some(value) => value,
         None => now,
     }
+}
+
+fn spread(wait: Duration, random: f64) -> Duration {
+    wait + wait.mul_f64(WAIT_SPREAD * random.clamp(0.0, 1.0))
 }
 
 fn period(duration: Duration) -> Duration {
