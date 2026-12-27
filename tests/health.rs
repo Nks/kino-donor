@@ -160,7 +160,13 @@ fn read_rejects_a_damaged_file() {
 #[test]
 fn read_rejects_an_oversized_file() {
     let directory = tempdir().unwrap();
-    fs::write(directory.path().join("status.json"), vec![b' '; 65 * 1024]).unwrap();
+    let mut text = serde_json::to_vec(&status()).unwrap();
+    text.resize(64 * 1024, b' ');
+    let path = directory.path().join("status.json");
+    fs::write(&path, &text).unwrap();
+    assert_eq!(health::read(directory.path()).unwrap(), status());
+    text.push(b' ');
+    fs::write(&path, &text).unwrap();
     let error = health::read(directory.path()).unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
 }

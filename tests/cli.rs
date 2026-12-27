@@ -11,7 +11,7 @@
 mod landlock;
 
 use std::fs;
-use std::io::Read;
+use std::io::{BufRead, Read};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -861,9 +861,17 @@ fn scan_reports_ignore_files_over_a_limit_as_errors() {
 fn scan_shows_invisible_characters_in_names() {
     let fixture = Fixture::new();
     fs::write(fixture.movies.join("a\u{202e}b\u{2069}c\u{200b}.txt"), "").unwrap();
+    fs::File::create(fixture.movies.join("a\u{202e}b.mkv"))
+        .unwrap()
+        .set_len(1_048_576)
+        .unwrap();
     let stdout = text(&fixture.output(&["scan"], &[]).stdout);
     assert!(
         stdout.contains("exclude\tmovies\tnot a video file\ta\\u202eb\\u2069c\\u200b.txt\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("publish\tmovies\t1048576\ta\\u202eb.mkv\n"),
         "{stdout}"
     );
 }
@@ -1027,4 +1035,50 @@ fn paranoid_mode_ends_before_the_hub_hears_anything() {
         shown.contains("files: the root file system is writable"),
         "{shown}"
     );
+}
+
+#[test]
+fn relay_locks_itself_in_and_takes_64_connections() {
+    let fixture = Fixture::new();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let hub = format!("https://localhost:{port}");
+    let mut relay = Agent(
+        fixture
+            .command(&["relay"], &[("HUB_URL", &hub)])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut log = std::io::BufReader::new(relay.0.stdout.take().unwrap()).lines();
+    let limits = log.next().unwrap().unwrap();
+    if !landlock::skip_requested() {
+        assert!(limits.contains(" files=true network=true "), "{limits}");
+    }
+    assert!(log.next().unwrap().unwrap().contains("passes connections"));
+    let mut open = (0..70)
+        .map(|_| {
+            let stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            stream.set_nonblocking(true).unwrap();
+            stream
+        })
+        .collect::<Vec<_>>();
+    let mut drop_refused = || {
+        open.retain_mut(|stream| {
+            stream
+                .read(&mut [0])
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::WouldBlock)
+        });
+        open.len()
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while drop_refused() > 64 {
+        assert!(Instant::now() < deadline, "more than 64 connections");
+        thread::sleep(Duration::from_millis(20));
+    }
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(drop_refused(), 64);
 }

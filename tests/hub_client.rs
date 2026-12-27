@@ -1635,3 +1635,91 @@ fn hub_token_never_appears_in_errors_or_logs() {
         assert!(!entry.contains(TOKEN), "log entry contains token: {entry}");
     }
 }
+
+fn start_slow_server(head: &'static str, chunk: Vec<u8>, pause: Duration) -> u16 {
+    let listener = TcpListener::bind(("127.0.0.1", 0u16)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let chunk = chunk.clone();
+            std::thread::spawn(move || {
+                let request = read_head(&mut stream);
+                let _ = read_body(&mut stream, &request);
+                let _ = stream.write_all(head.as_bytes());
+                while stream.write_all(&chunk).is_ok() {
+                    std::thread::sleep(pause);
+                }
+            });
+        }
+    });
+    port
+}
+
+fn asked_in_the_background<T: Send + 'static>(
+    port: u16,
+    ask: impl FnOnce(&HubClient) -> T + Send + 'static,
+) -> std::sync::mpsc::Receiver<(T, Duration)> {
+    let (answer, answers) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let cfg = make_http_config("127.0.0.1", port, None);
+        let client = HubClient::new(&cfg, &tls_for(&cfg));
+        let started = Instant::now();
+        let result = ask(&client);
+        let _ = answer.send((result, started.elapsed()));
+    });
+    answers
+}
+
+#[test]
+fn hub_reply_of_any_size_is_read_up_to_64_kib_only() {
+    const ENDLESS: &str = "HTTP/1.1 200 OK\r\nContent-Length: 10000000000\r\n\r\n";
+    let too_much = || {
+        let mut body = br#"{"paused":true}"#.to_vec();
+        body.resize(64 * 1024 + 1, b' ');
+        start_slow_server(ENDLESS, body, Duration::from_secs(60))
+    };
+    let heartbeat = asked_in_the_background(too_much(), |client| {
+        client.heartbeat(&Heartbeat::default(), None).map(drop)
+    });
+    let health = asked_in_the_background(too_much(), |client| client.rtt_ms().map(drop));
+    for answers in [heartbeat, health] {
+        let (result, took) = answers.recv_timeout(Duration::from_secs(60)).unwrap();
+        assert_eq!(
+            result,
+            Err(HubError::Transport(
+                "hub response body too large".to_owned()
+            )),
+            "{took:?}"
+        );
+    }
+    let paused = r#"{"paused":true}"#.to_owned();
+    let largest = paused.clone() + &" ".repeat(64 * 1024 - paused.len());
+    let port = start_plain_heartbeat_server(200, largest.leak());
+    let fits =
+        asked_in_the_background(port, |client| client.heartbeat(&Heartbeat::default(), None));
+    let (result, _) = fits.recv_timeout(Duration::from_secs(60)).unwrap();
+    assert!(result.unwrap().paused);
+}
+
+#[test]
+fn hub_that_never_finishes_a_heartbeat_reply_is_left_after_20_seconds() {
+    let waits = [
+        "",
+        "HTTP/1.1 200 OK\r\nX-Slow: ",
+        "HTTP/1.1 200 OK\r\nContent-Length: 60000\r\n\r\n",
+    ]
+    .map(|head| {
+        let chunk = if head.is_empty() { "" } else { " " };
+        let port = start_slow_server(head, chunk.into(), Duration::from_millis(500));
+        let beat = |client: &HubClient| client.heartbeat(&Heartbeat::default(), None).map(drop);
+        (head, asked_in_the_background(port, beat))
+    });
+    for (head, answers) in waits {
+        let (result, took) = answers
+            .recv_timeout(Duration::from_secs(45))
+            .unwrap_or_else(|_| panic!("still waiting after {head:?}"));
+        assert!(matches!(result, Err(HubError::Transport(_))), "{head:?}");
+        assert!(took >= Duration::from_secs(19), "{head:?}: {took:?}");
+    }
+}
