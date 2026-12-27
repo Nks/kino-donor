@@ -188,6 +188,8 @@ impl Agent {
         let index = SharedIndex::new();
         let passes = Arc::new(Mutex::new(Vec::new()));
         let started = Arc::clone(&passes);
+        let ended = Arc::new(AtomicBool::new(false));
+        let first_ended = Arc::clone(&ended);
         let database = library.database.clone();
         let loaded_database = library.database.clone();
         let faults = Arc::clone(&library.faults);
@@ -229,7 +231,7 @@ impl Agent {
             }),
             transfers_in_use: Box::new(|| 0),
             on_published: Box::new(|| {}),
-            end_pass: Box::new(|_| {}),
+            end_pass: Box::new(move |_| ended.store(true, Ordering::SeqCst)),
             trigger_distance,
         }));
         let running = Arc::clone(&scanner);
@@ -240,7 +242,10 @@ impl Agent {
             stop,
             thread: Some(thread::spawn(move || running.run())),
         };
-        assert!(agent.reaches(1), "no first scan");
+        assert!(
+            wait_until(|| first_ended.load(Ordering::SeqCst)),
+            "no first scan"
+        );
         agent
     }
 
@@ -538,7 +543,8 @@ fn a_database_that_never_loads_is_tried_less_and_less_often() {
     server.run("PRAGMA journal_mode = DELETE;");
     server.add_film("one");
     library.faults.every_load.store(true, Ordering::SeqCst);
-    let agent = library.start_with(Duration::from_millis(1_500), |config| {
+    let distance = Duration::from_millis(1_500);
+    let agent = library.start_with(distance, |config| {
         config.media_db_check_interval = Duration::ZERO;
     });
     thread::sleep(Duration::from_secs(16));
@@ -551,8 +557,8 @@ fn a_database_that_never_loads_is_tried_less_and_less_often() {
         .collect();
     let waits: Vec<Duration> = starts.windows(2).map(|pair| pair[1] - pair[0]).collect();
     assert_eq!(waits.len(), 3, "{waits:?}");
-    assert!(waits[1] > waits[0] * 3 / 2, "{waits:?}");
-    assert!(waits[2] > waits[1] * 3 / 2, "{waits:?}");
+    assert!(waits[1] >= distance * 2, "{waits:?}");
+    assert!(waits[2] >= distance * 4, "{waits:?}");
     assert_eq!(lines_with(&library.database, "during the scan"), 1);
 }
 
@@ -584,19 +590,30 @@ fn a_webhook_call_looks_at_folders_and_databases_at_once() {
 #[test]
 fn many_webhook_calls_share_one_look_and_the_last_one_counts() {
     let library = Library::new();
-    let agent = library.start_with(Duration::from_secs(50), |config| {
+    drop(library.server());
+    let distance = Duration::from_secs(50);
+    let agent = library.start_with(distance, |config| {
         config.media_db_check_interval = Duration::ZERO;
     });
+    fs::write(&library.database, "no database").unwrap();
+    let first_call = Instant::now();
     agent.scanner.look_soon();
-    thread::sleep(Duration::from_millis(1_500));
+    assert!(wait_until(|| lines_with(
+        &library.database,
+        "cannot be read"
+    ) == 1));
     library.write_film("two", 1_048_577);
     let until = Instant::now() + Duration::from_secs(4);
     while Instant::now() < until {
         agent.scanner.look_soon();
         thread::sleep(Duration::from_millis(1));
     }
-    assert_eq!(agent.passes(), 1, "the calls were not held back");
     assert!(agent.reaches(2), "the last call was lost");
+    let second = agent.passes.lock().unwrap()[1].started;
+    assert!(
+        second - first_call >= distance / 10,
+        "the calls were not held back"
+    );
 }
 
 #[test]
