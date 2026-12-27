@@ -371,9 +371,14 @@ fn run_names_a_ca_file_that_it_cannot_use() {
     let empty = fixture.tmp.join("empty.pem");
     fs::write(&empty, "").unwrap();
     let empty = empty.to_str().unwrap();
+    let damaged = fixture.tmp.join("damaged.pem");
+    let marks = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+    fs::write(&damaged, marks).unwrap();
+    let damaged = damaged.to_str().unwrap();
     for (path, reason) in [
         ("/nonexistent/path", "No such file"),
         (empty, "no certificate"),
+        (damaged, "invalid peer certificate"),
     ] {
         let extra = [("DONOR_TOKEN", "check-token"), ("HUB_CA_FILE", path)];
         let run = fixture.output(&["run"], &extra);

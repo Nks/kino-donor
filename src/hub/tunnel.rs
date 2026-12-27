@@ -66,9 +66,9 @@ impl TlsSetup {
                     ));
                 }
                 for cert in &certs {
-                    root_store
-                        .add(cert.clone())
-                        .map_err(|error| io::Error::other(error.to_string()))?;
+                    root_store.add(cert.clone()).map_err(|error| {
+                        io::Error::other(format!("HUB_CA_FILE {}: {error}", path.display()))
+                    })?;
                 }
                 ca_certificates = Some(certs.iter().map(|cert| cert.as_ref().to_vec()).collect());
                 root_store
