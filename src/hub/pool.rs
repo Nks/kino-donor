@@ -73,6 +73,7 @@ pub struct PoolState {
     backoff_until: Option<Instant>,
     auth_until: Option<Instant>,
     auth_probe_needed: bool,
+    refusals_count_from: u64,
     probe_in_flight: bool,
     probe_attempt: Option<u64>,
     pending_probe: Option<PendingProbe>,
@@ -113,6 +114,7 @@ impl PoolState {
             backoff_until: None,
             auth_until: None,
             auth_probe_needed: false,
+            refusals_count_from: 0,
             probe_in_flight: false,
             probe_attempt: None,
             pending_probe: None,
@@ -367,6 +369,9 @@ impl PoolState {
         random: f64,
     ) -> bool {
         self.remove_attempt(attempt);
+        if attempt.id < self.refusals_count_from {
+            return false;
+        }
         self.auth_rejected_with_jitter(now, code, random)
     }
 
@@ -406,6 +411,7 @@ impl PoolState {
             return;
         }
         self.auth_until = None;
+        self.refusals_count_from = self.next_attempt;
         if self.auth_probe_needed || self.failures > 0 {
             self.phase = PoolPhase::Probing;
         } else {

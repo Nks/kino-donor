@@ -172,6 +172,42 @@ fn pool_state_auth_pause_requires_a_successful_probe() {
 }
 
 #[test]
+fn pool_state_refusal_from_before_auth_ok_does_not_pause_again() {
+    let now = Instant::now();
+    let mut state = PoolState::new(
+        2,
+        Duration::from_millis(100),
+        Duration::from_secs(1),
+        Duration::from_secs(300),
+    );
+    let [first, late] = [now; 2].map(|at| state.start_connect(at));
+    assert!(state.connect_auth_rejected_with_jitter(now, first, 401, 0.0));
+    state.auth_ok(now);
+    assert!(!state.connect_auth_rejected_with_jitter(now, late, 401, 0.0));
+    assert_eq!(state.phase(now), PoolPhase::Probing);
+    assert_eq!(state.wanted(now), 1);
+    let probe = state.start_connect(now);
+    assert!(state.connect_auth_rejected_with_jitter(now, probe, 401, 0.0));
+    assert_eq!(state.phase(now), PoolPhase::AuthPaused);
+}
+
+#[test]
+fn pool_state_refusal_counts_after_a_failure_of_another_connect() {
+    let now = Instant::now();
+    let mut state = PoolState::new(
+        2,
+        Duration::from_millis(100),
+        Duration::from_secs(1),
+        Duration::from_secs(300),
+    );
+    let [failed, refused] = [now; 2].map(|at| state.start_connect(at));
+    let _ = state.connect_failed(now, failed, 1.0);
+    state.auth_ok(now);
+    assert!(state.connect_auth_rejected_with_jitter(now, refused, 401, 0.0));
+    assert_eq!(state.phase(now), PoolPhase::AuthPaused);
+}
+
+#[test]
 fn pool_state_idle_end_is_not_a_failure_and_full_pool_has_no_timer() {
     let started = Instant::now();
     let mut state = PoolState::new(
