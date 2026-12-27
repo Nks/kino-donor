@@ -10,6 +10,7 @@ use jiff::{Timestamp, civil::Date, tz::TimeZone};
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
+use crate::health::read_small;
 use crate::heartbeat::random_fraction;
 
 const REASON_OWNER: u8 = 1;
@@ -472,7 +473,7 @@ fn load_days(usage_path: &Path, bad_path: &Path) -> io::Result<BTreeMap<String, 
 }
 
 fn read_days(usage_path: &Path) -> io::Result<BTreeMap<String, u64>> {
-    let data = match fs::read(usage_path) {
+    let data = match read_small(usage_path) {
         Ok(data) => data,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             return Ok(BTreeMap::new());

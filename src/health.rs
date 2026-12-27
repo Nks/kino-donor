@@ -9,7 +9,7 @@ use crate::usage::PauseReason;
 
 pub const STATUS_FILE: &str = "status.json";
 
-const MAX_STATUS_BYTES: usize = 64 * 1024;
+const MAX_SMALL_FILE_BYTES: u64 = 64 * 1024;
 pub const STALE_AFTER_SEC: u64 = 120;
 const STARTUP_GRACE_SEC: u64 = 120;
 const ACTIVE_SINCE_SLACK_SEC: u64 = 2;
@@ -107,17 +107,22 @@ pub fn write(dir: &Path, status: &Status) -> io::Result<()> {
 }
 
 pub fn read(dir: &Path) -> io::Result<Status> {
-    let file = fs::File::open(dir.join(STATUS_FILE))?;
+    let data = read_small(&dir.join(STATUS_FILE))?;
+    serde_json::from_slice(&data).map_err(json_error)
+}
+
+pub(crate) fn read_small(path: &Path) -> io::Result<Vec<u8>> {
     let mut data = Vec::new();
-    file.take((MAX_STATUS_BYTES as u64).saturating_add(1))
+    fs::File::open(path)?
+        .take(MAX_SMALL_FILE_BYTES.saturating_add(1))
         .read_to_end(&mut data)?;
-    if data.len() > MAX_STATUS_BYTES {
+    if data.len() as u64 > MAX_SMALL_FILE_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "status file is too large",
+            "file is too large",
         ));
     }
-    serde_json::from_slice(&data).map_err(json_error)
+    Ok(data)
 }
 
 pub fn verdict(status: &Status, now: u64) -> Result<(), String> {

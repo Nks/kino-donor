@@ -724,6 +724,24 @@ fn rejected_tokens_do_not_echo_their_values() {
     .unwrap_err();
     assert_eq!(error.variable, "DONOR_TOKEN_FILE");
     assert!(!error.to_string().contains("super-secret"));
+    assert!(error.message.contains("No such file"), "{error}");
+    let folder = temp.path().to_str().unwrap();
+    let error = parse(&[("DONOR_TOKEN_FILE", folder)]).unwrap_err();
+    assert!(error.message.contains("Is a directory"), "{error}");
+}
+
+#[test]
+fn a_token_file_is_read_up_to_a_limit() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("token");
+    let read = |bytes: usize| {
+        std::fs::write(&path, "x".repeat(bytes)).unwrap();
+        parse(&[("DONOR_TOKEN_FILE", path.to_str().unwrap())])
+    };
+    assert_eq!(read(16 * 1024).unwrap().0.token.expose().len(), 16 * 1024);
+    let error = read(16 * 1024 + 1).unwrap_err();
+    assert_eq!(error.variable, "DONOR_TOKEN_FILE");
+    assert!(error.message.contains("too large"), "{error}");
 }
 
 #[cfg(unix)]

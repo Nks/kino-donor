@@ -1,6 +1,7 @@
 use std::ffi::OsString;
 use std::fmt;
 use std::fs;
+use std::io::{self, Read};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -12,6 +13,7 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::usage::parse_active_hours;
 
 pub const BUILT_IN_HUB_URL: &str = "https://kino.vas3k.cloud";
+const MAX_SECRET_BYTES: usize = 16 * 1024;
 const DEFAULT_MBPS: f64 = 300.0;
 const MAX_DURATION_SECONDS: f64 = 366.0 * 24.0 * 60.0 * 60.0;
 
@@ -777,10 +779,9 @@ impl<'a> Parser<'a> {
         let file = self.path(file_name)?;
         Ok(match file {
             Some(path) if !path.as_os_str().is_empty() => {
-                let contents = Zeroizing::new(
-                    fs::read_to_string(&path)
-                        .map_err(|_| config_error(file_name, "could not be read"))?,
-                );
+                let contents = read_secret(&path).map_err(|error| {
+                    config_error(file_name, &format!("could not be read: {error}"))
+                })?;
                 #[cfg(unix)]
                 if let Ok(metadata) = fs::metadata(&path) {
                     use std::os::unix::fs::PermissionsExt;
@@ -862,6 +863,18 @@ pub(crate) fn tmpdir_from_env() -> Result<PathBuf, ConfigError> {
 pub(crate) fn is_file_system_root(path: &Path) -> bool {
     path.canonicalize()
         .is_ok_and(|resolved| resolved.parent().is_none())
+}
+
+fn read_secret(path: &Path) -> io::Result<Zeroizing<String>> {
+    // The text never grows: a string that moves leaves a copy of the secret in memory.
+    let mut contents = Zeroizing::new(String::with_capacity(MAX_SECRET_BYTES.saturating_add(1)));
+    fs::File::open(path)?
+        .take((MAX_SECRET_BYTES as u64).saturating_add(1))
+        .read_to_string(&mut contents)?;
+    if contents.len() > MAX_SECRET_BYTES {
+        return Err(io::Error::other("too large"));
+    }
+    Ok(contents)
 }
 
 fn config_error(variable: &str, message: &str) -> ConfigError {

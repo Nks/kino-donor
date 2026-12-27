@@ -288,6 +288,17 @@ fn damaged_usage_file_is_kept_aside() {
 }
 
 #[test]
+fn a_huge_usage_file_is_damaged() {
+    let directory = tempdir().expect("temporary directory");
+    let config = config(directory.path(), &[]);
+    let huge = format!("{}{}", r#"{"2026-01-01":5}"#, " ".repeat(64 * 1024));
+    fs::write(usage_path(directory.path()), huge).expect("huge file");
+    let usage = open_at(&config, &ManualClock::new(ts("2026-01-01T12:00:00Z")));
+    assert_eq!(usage.snapshot().day_bytes, 0);
+    assert!(directory.path().join("usage.json.bad").exists());
+}
+
+#[test]
 fn backwards_clock_never_lowers_counters() {
     let directory = tempdir().expect("temporary directory");
     let config = config(directory.path(), &[]);
