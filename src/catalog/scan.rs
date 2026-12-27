@@ -417,6 +417,7 @@ impl<'a> CatalogPlan<'a> {
 enum ScanAction {
     FullPass,
     MtimeCheck,
+    LibraryCheck,
     DatabaseCheck,
     CopyCheck,
     Look,
@@ -427,6 +428,7 @@ enum ScanAction {
 struct Schedule {
     full_pass: Instant,
     mtime_check: Instant,
+    library_check: Option<Instant>,
     database_check: Option<Instant>,
     look: Option<Instant>,
     look_from: Instant,
@@ -453,6 +455,11 @@ impl Schedule {
     fn write_succeeded(&mut self) {
         self.write_retry = None;
         self.write_delay = None;
+    }
+
+    fn library_missing(&mut self, now: Instant, grace_end: Option<Instant>) {
+        self.library_check = Some(now + self.write_base);
+        self.full_pass = grace_end.map_or(self.full_pass, |end| self.full_pass.min(end));
     }
 
     fn trigger(&mut self, found: &str, now: Instant) {
@@ -489,10 +496,11 @@ fn action_rank(action: ScanAction) -> u8 {
     match action {
         ScanAction::RetryFailed => 0,
         ScanAction::MtimeCheck => 1,
-        ScanAction::DatabaseCheck => 2,
-        ScanAction::CopyCheck => 3,
-        ScanAction::Look => 4,
-        ScanAction::FullPass => 5,
+        ScanAction::LibraryCheck => 2,
+        ScanAction::DatabaseCheck => 3,
+        ScanAction::CopyCheck => 4,
+        ScanAction::Look => 5,
+        ScanAction::FullPass => 6,
     }
 }
 
@@ -528,6 +536,9 @@ fn next_action(schedule: &Schedule, now: Instant) -> (ScanAction, Instant) {
         }
     };
     earliest = earlier_action(earliest, (ScanAction::MtimeCheck, schedule.mtime_check));
+    if let Some(at) = schedule.library_check {
+        earliest = earlier_action(earliest, (ScanAction::LibraryCheck, at));
+    }
     if let Some(at) = schedule.database_check {
         earliest = earlier_action(earliest, (ScanAction::DatabaseCheck, at));
     }
@@ -1046,24 +1057,23 @@ impl Scanner {
     }
 
     fn dirs_changed(&self, dirs: &HashMap<String, i64>) -> bool {
-        for kind in Kind::ALL {
-            let prefix = encode_dir_key(kind, "");
-            let root = self.ctx.roots.get(kind);
-            if root.is_some() != dirs.contains_key(&prefix) {
-                return true;
-            }
-            let Some(root) = root else {
-                continue;
-            };
-            let changed = dirs.iter().any(|(key, saved)| {
+        Kind::ALL
+            .into_iter()
+            .any(|kind| self.library_changed(kind, dirs))
+    }
+
+    fn library_changed(&self, kind: Kind, dirs: &HashMap<String, i64>) -> bool {
+        let prefix = encode_dir_key(kind, "");
+        let root = self.ctx.roots.get(kind);
+        if root.is_some() != dirs.contains_key(&prefix) {
+            return true;
+        }
+        root.is_some_and(|root| {
+            dirs.iter().any(|(key, saved)| {
                 key.strip_prefix(prefix.as_str())
                     .is_some_and(|rel| path_changed(&root, rel, *saved))
-            });
-            if changed {
-                return true;
-            }
-        }
-        false
+            })
+        })
     }
 
     pub fn run(&self) {
@@ -1075,9 +1085,11 @@ impl Scanner {
             return;
         }
         let finished = Instant::now();
+        let mut missing = first.roots_failed.clone();
         let mut schedule = Schedule {
             full_pass: finished,
             mtime_check: finished + self.ctx.config.mtime_check_interval,
+            library_check: None,
             database_check: self.next_database_check(finished),
             look: None,
             look_from: finished,
@@ -1119,6 +1131,7 @@ impl Scanner {
                     let finished = Instant::now();
                     schedule.quiet_until = finished + self.ctx.trigger_distance;
                     self.after_full(&mut schedule, &summary, finished);
+                    missing = summary.roots_failed;
                 }
                 ScanAction::MtimeCheck => {
                     let changed = self.mtime_changed();
@@ -1127,6 +1140,18 @@ impl Scanner {
                     if changed {
                         log_early_rescan();
                         schedule.full_pass = finished;
+                    }
+                }
+                ScanAction::LibraryCheck => {
+                    let changed = {
+                        let state = lock(&self.state);
+                        let mut missing = missing.iter();
+                        missing.any(|kind| self.library_changed(*kind, &state.saved_dirs))
+                    };
+                    let finished = Instant::now();
+                    schedule.library_check = Some(finished + schedule.write_base);
+                    if changed {
+                        schedule.trigger("A missing media folder has changed", finished);
                     }
                 }
                 ScanAction::DatabaseCheck => {
@@ -1198,11 +1223,17 @@ impl Scanner {
             + if summary.changed_meanwhile {
                 log_early_rescan();
                 Duration::ZERO
-            } else if summary.roots_failed.is_empty() {
+            } else if summary.roots_failed.is_empty() || summary.completed {
                 self.ctx.config.rescan_interval
             } else {
                 schedule.write_base
             };
+        schedule.library_check = None;
+        if summary.completed && !summary.roots_failed.is_empty() {
+            let since = lock(&self.state).first_missing.values().min().copied();
+            let grace_end = since.and_then(|at| at.checked_add(self.ctx.config.root_missing_grace));
+            schedule.library_missing(finished, grace_end);
+        }
         schedule.copy_check = self.next_copy_check(finished);
         let lost = lock(&self.databases).lost(&summary.unread_databases);
         schedule.numbers_wait = lost.map(|database| {
@@ -2294,6 +2325,7 @@ mod schedule_tests {
         Schedule {
             full_pass: now + Duration::from_secs(60),
             mtime_check: now + Duration::from_secs(30),
+            library_check: None,
             database_check: None,
             look: None,
             look_from: now,
@@ -2343,6 +2375,25 @@ mod schedule_tests {
             next_action(&schedule, now),
             (ScanAction::FullPass, now + Duration::from_secs(60))
         );
+    }
+
+    #[test]
+    fn a_missing_library_is_looked_at_often_and_scanned_when_its_grace_ends() {
+        let now = Instant::now();
+        let hours = |count: u64| now + Duration::from_secs(count * 3_600);
+        let mut schedule = schedule(now);
+        schedule.failed_probes = None;
+        schedule.mtime_check = hours(1);
+        schedule.full_pass = hours(24);
+        schedule.library_missing(now, Some(hours(6)));
+        assert_eq!(
+            next_action(&schedule, now),
+            (ScanAction::LibraryCheck, now + Duration::from_secs(60))
+        );
+        assert_eq!(schedule.full_pass, hours(6));
+        schedule.full_pass = hours(2);
+        schedule.library_missing(now, Some(hours(6)));
+        assert_eq!(schedule.full_pass, hours(2));
     }
 
     #[test]

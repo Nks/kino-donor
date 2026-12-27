@@ -188,6 +188,11 @@ fn build_scanner_with_retry_timing(
 }
 
 fn build_scanner_with_config(config: Arc<Config>, mode: ProbeMode) -> (Scanner, Counters, Stop) {
+    let (ctx, counters, stop) = scan_ctx(config, mode);
+    (Scanner::new(ctx), counters, stop)
+}
+
+fn scan_ctx(config: Arc<Config>, mode: ProbeMode) -> (ScanCtx, Counters, Stop) {
     let counters = Counters::new();
     let roots = Roots::open(&config);
     let index = SharedIndex::new();
@@ -269,7 +274,7 @@ fn build_scanner_with_config(config: Arc<Config>, mode: ProbeMode) -> (Scanner, 
         published_count.fetch_add(1, Ordering::SeqCst);
     });
     (
-        Scanner::new(ScanCtx {
+        ScanCtx {
             config,
             roots,
             index,
@@ -282,7 +287,7 @@ fn build_scanner_with_config(config: Arc<Config>, mode: ProbeMode) -> (Scanner, 
             on_published,
             end_pass,
             trigger_distance: TRIGGER_DISTANCE,
-        }),
+        },
         counters,
         stop,
     )
@@ -2565,4 +2570,124 @@ fn folder_replaced_by_a_link_leaves_the_list() {
         published_paths(&state_path),
         vec!["a/a.mkv", "b/b.mkv", "moved/y.mkv", "z/z.mkv"]
     );
+}
+
+struct Running {
+    counters: Counters,
+    stop: Stop,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Running {
+    fn start(ctx: (ScanCtx, Counters, Stop)) -> Self {
+        let (ctx, counters, stop) = ctx;
+        let scanner = Scanner::new(ctx);
+        let running = Self {
+            counters,
+            stop,
+            thread: Some(std::thread::spawn(move || scanner.run())),
+        };
+        assert!(running.reaches(1));
+        running
+    }
+
+    fn passes(&self) -> usize {
+        self.counters.ended.lock().unwrap().len()
+    }
+
+    fn reaches(&self, passes: usize) -> bool {
+        wait_until(|| self.passes() >= passes)
+    }
+
+    fn stays_at(&self, passes: usize) -> bool {
+        std::thread::sleep(Duration::from_millis(3_300));
+        self.passes() == passes
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.stop.request();
+        let ended = self.thread.take().unwrap().join();
+        if !std::thread::panicking() {
+            ended.unwrap();
+        }
+    }
+}
+
+fn checking_every_second(
+    dirs: (&Path, &Path, &Path),
+    change: impl FnOnce(&mut Config),
+) -> (ScanCtx, Counters, Stop) {
+    let (movies, tv, state_path) = dirs;
+    let mut config = make_config(movies, tv, state_path, "");
+    let config_mut = Arc::get_mut(&mut config).unwrap();
+    config_mut.mtime_check_interval = Duration::from_secs(1);
+    change(config_mut);
+    let (mut ctx, counters, stop) = scan_ctx(config, ProbeMode::Ok);
+    ctx.trigger_distance = Duration::from_millis(100);
+    (ctx, counters, stop)
+}
+
+#[test]
+fn missing_library_starts_no_full_scan_until_something_changes() {
+    let (temp, movies, tv, state_path) = fixture();
+    write_sparse(&movies.join("a/a.mkv"), BIG);
+    write_sparse(&tv.join("b.mkv"), BIG);
+    let agent = Running::start(checking_every_second((&movies, &tv, &state_path), |_| {}));
+    let away = temp.path().join("away");
+    std::fs::rename(&tv, &away).unwrap();
+    assert!(agent.reaches(2));
+    assert!(agent.stays_at(2), "{} passes", agent.passes());
+    write_sparse(&movies.join("a/new.mkv"), BIG);
+    assert!(agent.reaches(3));
+    assert_eq!(
+        published_paths(&state_path),
+        vec!["a/a.mkv", "a/new.mkv", "b.mkv"]
+    );
+    std::fs::rename(&away, &tv).unwrap();
+    write_sparse(&tv.join("c.mkv"), BIG);
+    assert!(agent.reaches(4));
+    assert_eq!(published_paths(&state_path).len(), 4);
+    assert!(agent.stays_at(4), "{} passes", agent.passes());
+}
+
+#[test]
+fn films_of_a_missing_library_leave_when_the_grace_time_ends() {
+    let (_temp, movies, tv, state_path) = fixture();
+    write_sparse(&movies.join("a.mkv"), BIG);
+    write_sparse(&tv.join("b.mkv"), BIG);
+    let agent = Running::start(checking_every_second(
+        (&movies, &tv, &state_path),
+        |config| config.root_missing_grace = Duration::from_secs(2),
+    ));
+    std::fs::remove_dir_all(&tv).unwrap();
+    assert!(agent.reaches(2));
+    assert_eq!(published_paths(&state_path), vec!["a.mkv", "b.mkv"]);
+    assert!(agent.reaches(3));
+    assert_eq!(published_paths(&state_path), vec!["a.mkv"]);
+    assert!(agent.stays_at(3), "{} passes", agent.passes());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn folders_that_go_on_failing_start_no_full_scan() {
+    let (_temp, movies, tv, state_path) = fixture();
+    let films = four_films(&movies);
+    walk_marker(&movies.join("m"));
+    let (ctx, counters, stop) = checking_every_second((&movies, &tv, &state_path), |_| {});
+    let scanner = Scanner::new(ctx);
+    assert!(scanner.scan_once().published);
+    let thread = std::thread::spawn(move || {
+        let hook = at_marker("m", || refuse_system_call(libc::SYS_getdents64, libc::EIO));
+        with_log(hook, || scanner.run());
+    });
+    let agent = Running {
+        counters,
+        stop,
+        thread: Some(thread),
+    };
+    assert!(agent.reaches(2));
+    assert!(agent.stays_at(2), "{} passes", agent.passes());
+    assert_eq!(published_paths(&state_path), films);
 }
