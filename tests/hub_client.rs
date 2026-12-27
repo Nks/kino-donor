@@ -9,7 +9,7 @@
 
 use std::ffi::OsString;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Once};
@@ -20,8 +20,8 @@ use kino_donor::config::{Config, HubRelay};
 use kino_donor::hub::http::{Heartbeat, HubClient, HubError};
 use kino_donor::hub::pool::{PoolHandle, Supervisor, SupervisorCtx, TunnelHandler};
 use kino_donor::hub::tunnel::{
-    ConnectError, RefusedCommand, TlsSetup, connect, connect_with_deadline, connect_with_timeouts,
-    load_ca_certificates, public_roots,
+    ConnectError, RefusedCommand, TlsSetup, connect, connect_to_first, connect_with_deadline,
+    connect_with_timeouts, load_ca_certificates, public_roots,
 };
 use kino_donor::shutdown::Stop;
 use kino_donor::types::Verdict;
@@ -599,6 +599,38 @@ fn hub_tunnel_status_codes_map_to_errors() {
             other => panic!("unexpected error for {status}: {other:?}"),
         }
     }
+}
+
+#[test]
+fn hub_tunnel_refused_token_is_not_offered_to_the_next_address() {
+    let cert = make_cert();
+    let server = |response| start_tunnel_server(&cert, "127.0.0.1", response);
+    let (open, open_requests) = server(TunnelResponse::Upgrade { glued: Vec::new() });
+    let dead = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let cfg = make_config("127.0.0.1", open, Some(cert.ca_file.clone()));
+    let tls = tls_for(&cfg);
+    let connect_to = |ports: [u16; 2]| {
+        let addresses = ports.map(|port| SocketAddr::from(([127, 0, 0, 1], port)));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        connect_to_first(&cfg, &tls, &addresses, deadline, Duration::from_secs(10)).map(drop)
+    };
+    for status in [401, 403] {
+        let (refusing, refusals) = server(TunnelResponse::Status(status));
+        for (number, ports) in [[refusing, open], [refusing, dead], [dead, refusing]]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(connect_to(ports), Err(ConnectError::Auth(status)));
+            assert_eq!(refusals.lock().unwrap().len(), number + 1);
+        }
+    }
+    assert!(open_requests.lock().unwrap().is_empty());
+    let (busy, _) = server(TunnelResponse::Status(503));
+    assert_eq!(connect_to([busy, open]), Ok(()));
 }
 
 #[test]

@@ -435,7 +435,7 @@ pub fn connect_with_timeouts(
         Some(relay) => (relay.host.as_str(), relay.port),
         None => (hub.host.as_str(), hub.port),
     };
-    let mut addresses = match (host, port).to_socket_addrs() {
+    let addresses = match (host, port).to_socket_addrs() {
         Ok(iter) => iter.collect::<Vec<_>>(),
         Err(error) => {
             return Err(ConnectError::Failed(format!(
@@ -446,32 +446,39 @@ pub fn connect_with_timeouts(
     if addresses.is_empty() {
         return Err(ConnectError::Failed("no addresses for hub host".to_owned()));
     }
-    let mut remaining_addresses = addresses.len();
-    let mut last_error: Option<ConnectError> = None;
-    for address in addresses.drain(..) {
+    connect_to_first(cfg, tls, &addresses, deadline, transfer_write_timeout)
+}
+
+#[doc(hidden)]
+pub fn connect_to_first(
+    cfg: &Config,
+    tls: &TlsSetup,
+    addresses: &[SocketAddr],
+    deadline: Instant,
+    transfer_write_timeout: Duration,
+) -> Result<Tunnel, ConnectError> {
+    let hub: &HubUrl = &cfg.hub;
+    let mut last_error = ConnectError::Timeout;
+    for (tried, address) in addresses.iter().enumerate() {
         let Some(left) = remaining(deadline) else {
             break;
         };
-        let share = connect_share(left, remaining_addresses);
-        let result = try_connect(
+        let share = connect_share(left, addresses.len().saturating_sub(tried));
+        match try_connect(
             cfg,
             hub,
             tls,
-            address,
+            *address,
             deadline,
             share,
             transfer_write_timeout,
-        );
-        remaining_addresses = remaining_addresses.saturating_sub(1);
-        match result {
+        ) {
             Ok(tunnel) => return Ok(tunnel),
-            Err(error) => last_error = Some(error),
-        }
-        if remaining(deadline).is_none() {
-            break;
+            Err(error @ ConnectError::Auth(_)) => return Err(error),
+            Err(error) => last_error = error,
         }
     }
-    Err(last_error.unwrap_or(ConnectError::Timeout))
+    Err(last_error)
 }
 
 pub(crate) fn connect_share(left: Duration, remaining: usize) -> Duration {
