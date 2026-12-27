@@ -411,6 +411,31 @@ check_pause() {
 }
 
 check_returning() {
+    attempts=0
+    while :; do
+        attempts=$((attempts + 1))
+        look_at_return
+        if [ "$rounds" -gt 0 ] || [ "$attempts" -ge 4 ]; then
+            break
+        fi
+        # The agent waits a random time of up to a minute. A short one is over before the second look.
+        stop_agent || die 'active hours: could not stop agent for another look'
+    done
+    printf '%s\n' "$returning"
+    case "$returning" in ok*) ;; *) RESULT=1 ;; esac
+    if [ "$rounds" -gt 0 ] && [ -z "$problem" ]; then
+        printf 'ok rust returning: healthy, no request to the hub, over after %s s (look %s)\n' \
+            "$(($(date +%s) - returning_since))" "$attempts"
+    else
+        printf 'FAIL rust returning: %s\n' "${problem:-over before it could be checked, $attempts times}"
+        RESULT=1
+    fi
+    check_stats 'rust stats serving in active hours' serving
+    scenario serve --hub https://hub:8443 --ca /certs/ca.crt --manifest /fixtures/manifest.json \
+        --label 'rust active hours: '
+}
+
+look_at_return() {
     restart_hub || die 'active hours: hub did not restart'
     window=$(docker_cmd exec "$RUNNER" python3 -c '
 import time
@@ -419,9 +444,7 @@ clock = lambda at: time.strftime("%H:%M", time.gmtime(at))
 print(clock(start) + "-" + clock(start + 72000))') || die 'active hours: no window'
     create_agent 0 1000 "$window" || die 'could not start active-hours agent'
     check_stats 'rust stats outside hours' outside_hours
-    STATS_WAIT=100
-    check_stats 'rust stats returning' returning
-    STATS_WAIT=45
+    returning=$(STATS_WAIT=100; check_stats 'rust stats returning' returning)
     returning_since=$(date +%s)
     rounds=0
     problem=
@@ -442,16 +465,6 @@ print(clock(start) + "-" + clock(start + 72000))') || die 'active hours: no wind
         fi
         sleep 1
     done
-    if [ "$rounds" -gt 0 ] && [ -z "$problem" ]; then
-        printf 'ok rust returning: healthy, no request to the hub, over after %s s\n' \
-            "$(($(date +%s) - returning_since))"
-    else
-        printf 'FAIL rust returning: %s\n' "${problem:-over before it could be checked}"
-        RESULT=1
-    fi
-    check_stats 'rust stats serving in active hours' serving
-    scenario serve --hub https://hub:8443 --ca /certs/ca.crt --manifest /fixtures/manifest.json \
-        --label 'rust active hours: '
 }
 
 check_log_events() {
