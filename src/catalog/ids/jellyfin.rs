@@ -1,13 +1,15 @@
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
-use super::database::{self, IntegerValue, TextValue};
-use super::merge::ProviderIndex;
-use super::watch::Fingerprint;
+use super::database::{self, Database};
+use super::merge::{IDS_BYTES, ProviderIndex};
+use super::nfo::{valid_imdb, valid_numeric};
+use super::watch::{Fingerprint, Unread};
 use crate::types::ProviderIds;
 
-const PROVIDERS: &str = concat!(
+const PROVIDERS: &[&str] = &[concat!(
     "SELECT p.ItemId, lower(p.ProviderId), lower(trim(p.ProviderValue)) ",
     "FROM BaseItemProviders p JOIN BaseItems i ON i.Id = p.ItemId ",
     "WHERE i.Type IN ('MediaBrowser.Controller.Entities.Movies.Movie',",
@@ -17,13 +19,16 @@ const PROVIDERS: &str = concat!(
     "AND typeof(p.ProviderValue) = 'text' ",
     "AND lower(p.ProviderId) IN ('imdb','tmdb','tvdb') ",
     "AND trim(coalesce(p.ProviderValue,'')) != ''"
-);
-const BASE_ITEMS_WITH_SIZE: &str = "SELECT Id, Type, Path, SeriesId, COALESCE(Size, 0) FROM BaseItems WHERE IsVirtualItem=0 AND Path IS NOT NULL AND Type IN ('MediaBrowser.Controller.Entities.Movies.Movie','MediaBrowser.Controller.Entities.TV.Episode')";
-const BASE_ITEMS_WITHOUT_SIZE: &str = "SELECT Id, Type, Path, SeriesId FROM BaseItems WHERE IsVirtualItem=0 AND Path IS NOT NULL AND Type IN ('MediaBrowser.Controller.Entities.Movies.Movie','MediaBrowser.Controller.Entities.TV.Episode')";
+)];
+const BASE_ITEMS: &[&str] = &[
+    "SELECT Id, Type, Path, SeriesId, COALESCE(Size, 0) FROM BaseItems WHERE IsVirtualItem=0 AND Path IS NOT NULL AND Type IN ('MediaBrowser.Controller.Entities.Movies.Movie','MediaBrowser.Controller.Entities.TV.Episode')",
+    "SELECT Id, Type, Path, SeriesId, 0 FROM BaseItems WHERE IsVirtualItem=0 AND Path IS NOT NULL AND Type IN ('MediaBrowser.Controller.Entities.Movies.Movie','MediaBrowser.Controller.Entities.TV.Episode')",
+];
 
-pub fn fingerprint(path: &Path) -> Option<Fingerprint> {
-    let items: &[&str] = &[BASE_ITEMS_WITH_SIZE, BASE_ITEMS_WITHOUT_SIZE];
-    database::fingerprint(path, &[&[PROVIDERS], items])
+const TABLES: &[&str] = &["BaseItems", "BaseItemProviders"];
+
+pub fn fingerprint(path: &Path) -> Result<Fingerprint, Unread> {
+    database::fingerprint(path, TABLES, &[PROVIDERS, BASE_ITEMS])
 }
 
 pub fn load(path: &Path) -> Option<ProviderIndex> {
@@ -31,156 +36,45 @@ pub fn load(path: &Path) -> Option<ProviderIndex> {
 }
 
 pub fn load_with_timeout(path: &Path, timeout: Duration) -> Option<ProviderIndex> {
-    let connection = database::open_database(path, timeout)?.connection;
-    let mut index = ProviderIndex::new();
-    let mut providers: HashMap<String, ProviderIds> = HashMap::new();
-
-    {
-        let mut statement = connection.prepare(PROVIDERS).ok()?;
-        let mut rows = statement.query([]).ok()?;
-        loop {
-            let row = match rows.next() {
-                Ok(Some(row)) => row,
-                Ok(None) => break,
-                Err(_) => return None,
-            };
-            let item_id = match database::text(row, 0) {
-                TextValue::Value(value) => value,
-                _ => continue,
-            };
-            let provider_id = match database::text(row, 1) {
-                TextValue::Value(value) => value,
-                _ => continue,
-            };
-            let provider_value = match database::text(row, 2) {
-                TextValue::Value(value) => value,
-                _ => continue,
-            };
-            let ids = providers.entry(item_id).or_default();
-            match provider_id.as_str() {
-                "imdb" => ids.imdb = Some(provider_value),
-                "tmdb" => ids.tmdb = Some(provider_value),
-                "tvdb" => ids.tvdb = Some(provider_value),
-                _ => {}
-            }
-        }
-    }
-
-    let mut loaded_with_size = false;
-    let mut loaded_parts = false;
-    if let Ok(mut statement) = connection.prepare(BASE_ITEMS_WITH_SIZE)
-        && let Ok(mut rows) = statement.query([])
-    {
-        loaded_with_size = true;
-        loaded_parts = true;
-        loop {
-            let row = match rows.next() {
-                Ok(Some(row)) => row,
-                Ok(None) => break,
-                Err(_) => return None,
-            };
-            let id = match database::text(row, 0) {
-                TextValue::Value(value) => value,
-                _ => continue,
-            };
-            let item_type = match database::text(row, 1) {
-                TextValue::Value(value) => value,
-                _ => continue,
-            };
-            let file = match database::text(row, 2) {
-                TextValue::Value(value) => value,
-                _ => continue,
-            };
-            let series_id = match database::text(row, 3) {
-                TextValue::Null => None,
-                TextValue::Value(value) => Some(value),
-                TextValue::Skip => continue,
-            };
-            let size = match database::integer(row, 4) {
-                IntegerValue::Null => None,
-                IntegerValue::Value(value) => database::positive_size(value),
-                IntegerValue::Skip => continue,
-            };
-            add_base_item(
-                &mut index,
-                &providers,
-                &id,
-                &item_type,
-                &file,
-                series_id.as_deref(),
-                size,
-            );
-        }
-    }
-    if !loaded_with_size
-        && let Ok(mut statement) = connection.prepare(BASE_ITEMS_WITHOUT_SIZE)
-        && let Ok(mut rows) = statement.query([])
-    {
-        loaded_parts = true;
-        loop {
-            let row = match rows.next() {
-                Ok(Some(row)) => row,
-                Ok(None) => break,
-                Err(_) => return None,
-            };
-            let id = match database::text(row, 0) {
-                TextValue::Value(value) => value,
-                _ => continue,
-            };
-            let item_type = match database::text(row, 1) {
-                TextValue::Value(value) => value,
-                _ => continue,
-            };
-            let file = match database::text(row, 2) {
-                TextValue::Value(value) => value,
-                _ => continue,
-            };
-            let series_id = match database::text(row, 3) {
-                TextValue::Null => None,
-                TextValue::Value(value) => Some(value),
-                TextValue::Skip => continue,
-            };
-            add_base_item(
-                &mut index,
-                &providers,
-                &id,
-                &item_type,
-                &file,
-                series_id.as_deref(),
-                None,
-            );
-        }
-    }
-    if !loaded_parts {
-        return None;
-    }
-    Some(index)
+    database::load(path, timeout, TABLES, collect)
 }
 
-fn add_base_item(
-    index: &mut ProviderIndex,
-    providers: &HashMap<String, ProviderIds>,
-    id: &str,
-    item_type: &str,
-    file: &str,
-    series_id: Option<&str>,
-    size: Option<u64>,
-) {
-    let ids = if item_type.ends_with(".Episode") {
-        match series_id {
-            Some(series) if !series.is_empty() => providers.get(series),
-            _ => providers.get(id),
+fn collect(database: &mut Database) -> Result<ProviderIndex, Unread> {
+    let mut index = ProviderIndex::new();
+    let mut providers: HashMap<String, Arc<ProviderIds>> = HashMap::new();
+
+    database.for_each_row(PROVIDERS, |row| {
+        let item_id = database::text(row, 0)??;
+        let provider = database::text(row, 1)??;
+        let value = database::text(row, 2)??;
+        let valid = match provider {
+            "imdb" => valid_imdb(value),
+            _ => valid_numeric(value),
+        };
+        if !valid {
+            return None;
         }
-    } else {
-        providers.get(id)
-    };
-    let Some(ids) = ids else {
-        return;
-    };
-    if ids.is_empty() {
-        return;
-    }
-    index.add_video(file, ids, size);
+        let known = providers.contains_key(item_id);
+        let ids = Arc::make_mut(providers.entry(item_id.to_owned()).or_default());
+        let number = match provider {
+            "imdb" => &mut ids.imdb,
+            "tmdb" => &mut ids.tmdb,
+            _ => &mut ids.tvdb,
+        };
+        *number = Some(value.to_owned());
+        (!known).then_some(IDS_BYTES + item_id.len())
+    })?;
+    database.for_each_row(BASE_ITEMS, |row| {
+        let id = database::text(row, 0)??;
+        let item_type = database::text(row, 1)??;
+        let file = database::text(row, 2)??;
+        let series = database::text(row, 3)?.filter(|series| !series.is_empty());
+        let size = u64::try_from(database::integer(row, 4)??).ok();
+        let owner = series.filter(|_| item_type.ends_with(".Episode"));
+        let ids = providers.get(owner.unwrap_or(id))?;
+        Some(index.add_video(file, ids, size))
+    })?;
+    Ok(index)
 }
 
 #[cfg(test)]
@@ -228,7 +122,7 @@ mod tests {
     #[test]
     fn providers_are_limited_to_movies_episodes_and_series() {
         let connection = provider_connection();
-        let mut statement = connection.prepare(PROVIDERS).unwrap();
+        let mut statement = connection.prepare(PROVIDERS[0]).unwrap();
         let mut rows = statement.query([]).unwrap();
         let mut ids = Vec::new();
         while let Some(row) = rows.next().unwrap() {
@@ -241,7 +135,7 @@ mod tests {
     #[test]
     fn providers_select_only_used_columns() {
         let connection = provider_connection();
-        let statement = connection.prepare(PROVIDERS).unwrap();
+        let statement = connection.prepare(PROVIDERS[0]).unwrap();
         assert_eq!(statement.column_count(), 3);
     }
 }

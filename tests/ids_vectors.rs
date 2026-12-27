@@ -8,8 +8,8 @@
 )]
 
 use std::fs::{self, OpenOptions};
-use std::sync::mpsc;
-use std::time::Duration;
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -56,7 +56,7 @@ fn entries_json<'a>(entries: impl Iterator<Item = (&'a str, &'a ProviderIndexEnt
         if let Some(size) = entry.size {
             object.insert("_size".to_owned(), Value::from(size));
         }
-        if let Value::Object(ids) = serde_json::to_value(&entry.ids).unwrap() {
+        if let Value::Object(ids) = serde_json::to_value(entry.ids.as_ref()).unwrap() {
             for (name, value) in ids {
                 object.insert(name, value);
             }
@@ -115,16 +115,16 @@ fn apply_lookup_operation(index: &mut ProviderIndex, operation: &Value, base_sto
         },
     };
     let empty = Value::Null;
-    let ids = provider_from_value(operation.get("pids").unwrap_or(&empty));
+    let ids = Arc::new(provider_from_value(operation.get("pids").unwrap_or(&empty)));
     let size = operation_size(operation);
     let strict = operation
         .get("strict_single")
         .and_then(Value::as_bool)
         .unwrap_or(false);
     if base_store {
-        index.add_base(&key, &ids, size, strict);
+        index.add_base(key.as_str().into(), &ids, size, strict);
     } else {
-        index.add_path(&key, &ids, size, strict);
+        index.add_path(key.as_str().into(), &ids, size, strict);
     }
 }
 
@@ -380,6 +380,17 @@ fn hostile_nfo_text_is_parsed_quickly() {
     } {
         assert!(empty, "{piece}");
     }
+}
+
+#[test]
+fn nfo_text_without_numbers_costs_next_to_nothing() {
+    let actor = "<actor><name>Somebody</name><thumb>https://image.example/1.jpg</thumb></actor>\n";
+    let text = actor.repeat(256 * 1024 / actor.len());
+    let started = Instant::now();
+    for _ in 0..100 {
+        assert!(parse(&text).is_empty());
+    }
+    assert!(started.elapsed() < Duration::from_secs(30));
 }
 
 #[test]
