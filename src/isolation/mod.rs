@@ -551,10 +551,7 @@ fn judge_containers(containers: &[IpAddr]) -> Option<Line> {
     (!containers.is_empty()).then(|| {
         line(
             Level::Warning,
-            format!(
-                "network: {} is another container. The agent can reach it, and through a fault in it all that it can reach",
-                list(containers)
-            ),
+            "network: there is another container at an address where Docker normally puts its host. The agent can reach it, and through a fault in it all that it can reach",
         )
     })
 }
@@ -754,7 +751,7 @@ fn judge_bypasses(past: &[Tried], through: &[Tried]) -> Line {
     };
     let unclear = past
         .iter()
-        .find(|(hub, _, reply)| matches!(reply, Reply::Silent | Reply::Pending) && !up(hub));
+        .any(|(hub, _, reply)| matches!(reply, Reply::Silent | Reply::Pending) && !up(hub));
     if let Some(link) = with(Reply::Connected) {
         line(
             Level::Fail,
@@ -774,12 +771,10 @@ fn judge_bypasses(past: &[Tried], through: &[Tried]) -> Line {
             Level::Warning,
             "network: cannot test the way past the VPN. It needs Linux 5.7",
         )
-    } else if let Some((hub, _, _)) = unclear {
+    } else if unclear {
         line(
             Level::Warning,
-            format!(
-                "network: cannot test the way past the VPN now: the hub ({hub}) does not answer through the VPN either"
-            ),
+            "network: cannot test the way past the VPN now: the hub does not answer through the VPN either",
         )
     } else {
         line(Level::Ok, "network: the hub answers only through the VPN")
@@ -787,21 +782,13 @@ fn judge_bypasses(past: &[Tried], through: &[Tried]) -> Line {
 }
 
 fn judge_docker_host(tried: &[Tried]) -> Line {
-    let found = tried
-        .iter()
-        .filter(|(_, _, reply)| answered(*reply))
-        .map(|(ip, _, _)| *ip)
-        .collect::<Vec<_>>();
-    if found.is_empty() {
-        return line(Level::Ok, "network: the Docker host does not answer");
+    if tried.iter().any(|(_, _, reply)| answered(*reply)) {
+        return line(
+            Level::Warning,
+            "network: the Docker host probably answers. The relay setup in docs/paranoid.md closes this",
+        );
     }
-    line(
-        Level::Warning,
-        format!(
-            "network: {} answers, probably the Docker host. The relay setup in docs/paranoid.md closes this",
-            list(&found)
-        ),
-    )
+    line(Level::Ok, "network: the Docker host does not answer")
 }
 
 fn list(ips: &[IpAddr]) -> String {
@@ -1006,6 +993,25 @@ mod tests {
         ] {
             assert!(line.text.contains("e\\u001b[31mX\\n"), "{line}");
             assert!(!line.text.contains(char::is_control), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_warning_stays_the_same_when_other_addresses_answer() {
+        let (first, second) = (ip("192.0.2.1"), ip("192.0.2.2"));
+        let silent = |hub| (hub, Some("eth0".to_owned()), Reply::Silent);
+        let refused = |host| (host, None, Reply::Refused);
+        let texts = |found: &[IpAddr]| {
+            [
+                judge_bypasses(&found.iter().map(|ip| silent(*ip)).collect::<Vec<_>>(), &[]),
+                judge_docker_host(&found.iter().map(|ip| refused(*ip)).collect::<Vec<_>>()),
+                judge_containers(found).unwrap(),
+            ]
+        };
+        let before = texts(&[first, second]);
+        assert_eq!(levels(&before), [Level::Warning; 3]);
+        for now in [&[second, first][..], &[first], &[second]] {
+            assert_eq!(texts(now), before);
         }
     }
 
@@ -1236,7 +1242,6 @@ mod tests {
         assert!(judge_containers(&[]).is_none());
         let line = judge_containers(&[first]).unwrap();
         assert_eq!(line.level, Level::Warning);
-        assert!(line.text.contains("172.18.0.1"), "{line}");
     }
 
     #[test]
