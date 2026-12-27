@@ -153,7 +153,7 @@ A call only means "look now". The agent throws away what is in it, and starts a 
 | --- | --- | --- |
 | `SUB_TIMEOUT_MAX_SEC` | `3600` | Longest time to take subtitles out of one film, at least 90. |
 | `SUB_MIN_READ_MBYTES_PER_SEC` | `30` | Expected speed of your disk in MB/s, at least 1. A lower value gives large films more time. |
-| `SUB_FAIL_RETRY_SEC` | `1800` | Wait before a film without a result is tried again, at least 60. The wait is longer after a long run. |
+| `SUB_FAIL_RETRY_SEC` | `1800` | Wait before a film without a result is tried again, at least 60. The wait is longer after a long run. If `ffprobe` ran out of time, the wait is only ten times `PROBE_TIMEOUT_SEC`. |
 
 A subtitle request can read the whole film from your disk, each time. The speed limit and the traffic limits count only what is sent. The agent reads one film at a time for this, and `MAX_SUB_EXTRACTIONS` limits how many requests can wait.
 

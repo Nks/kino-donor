@@ -1363,6 +1363,40 @@ fn a_film_on_which_ffprobe_failed_rests() {
 }
 
 #[test]
+fn a_timeout_of_ffprobe_lets_a_film_rest_only_for_ten_times_its_cost() {
+    keep_warnings();
+    let library = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    std::fs::write(library.path().join("sleepy-film.mkv"), b"not media").unwrap();
+    let root = MediaRoot::open(Kind::Movies, library.path()).unwrap();
+    let mut config = test_config(scratch.path());
+    config.landlock = LandlockMode::Off;
+    config.ffprobe_path = scratch.path().join("sleepy-ffprobe");
+    config.probe_timeout = Duration::from_millis(200);
+    config.sub_fail_retry = Duration::from_secs(86_400);
+    write_program(&config.ffprobe_path, "#!/bin/sh\nexec sleep 20\n");
+    let ctx = SubsCtx {
+        config: &config,
+        is_stopped: &|| false,
+        failures: &FailureMemory::new(),
+        is_excluded: &|_, _| false,
+    };
+    let runs_after_a_request = || {
+        let reply = extract(&ctx, &root, "sleepy-film.mkv", MAX_SUB_TRACK_BYTES).unwrap();
+        assert_eq!(reply.error, Some(SubsFailure::FfprobeTimeout));
+        warnings_with("ffprobe subtitle extraction failed for sleepy-film.mkv").len()
+    };
+    assert_eq!(runs_after_a_request(), 1);
+    let failed = Instant::now();
+    while runs_after_a_request() == 1 {
+        assert!(failed.elapsed() < Duration::from_secs(60), "no new try");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let rest = failed.elapsed();
+    assert!(rest >= Duration::from_secs(2), "{rest:?}");
+}
+
+#[test]
 fn an_ffprobe_that_did_not_start_or_was_stopped_is_not_the_fault_of_the_film() {
     let library = tempfile::tempdir().unwrap();
     let scratch = tempfile::tempdir().unwrap();

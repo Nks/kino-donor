@@ -133,7 +133,12 @@ impl FailureMemory {
     fn cached(&self, key: &FailureKey, retry: Duration) -> Option<Result<(), SubsFailure>> {
         let mut entries = lock(&self.entries);
         let entry = entries.get(key)?;
-        if entry.at.elapsed() < retry.max(entry.cost.saturating_mul(FAILURE_COST_FACTOR)) {
+        // A disk that wakes up can cause this timeout, so the film may be fine.
+        let least = match entry.outcome {
+            Err(SubsFailure::FfprobeTimeout) => Duration::ZERO,
+            _ => retry,
+        };
+        if entry.at.elapsed() < least.max(entry.cost.saturating_mul(FAILURE_COST_FACTOR)) {
             return Some(entry.outcome.map_err(SubsFailure::remembered));
         }
         entries.remove(key);
