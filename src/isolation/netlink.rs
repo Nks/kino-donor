@@ -222,7 +222,7 @@ fn parse_link(reply: &[u8]) -> Option<Link> {
     let carries_ip_only = u16_at(reply, 2)? == libc::ARPHRD_NONE;
     let kind = match driver.as_deref() {
         _ if u32_at(reply, 8)? & IFF_LOOPBACK != 0 => LinkKind::Loopback,
-        Some("tun" | "wireguard") if carries_ip_only => LinkKind::Tunnel,
+        Some("tun" | "wireguard" | "ovpn" | "ovpn-dco") if carries_ip_only => LinkKind::Tunnel,
         None | Some("bridge") => LinkKind::Host,
         Some("macvlan" | "ipvlan") => LinkKind::Shared,
         Some(_) => LinkKind::Other,
@@ -377,7 +377,10 @@ mod tests {
         for (hardware, flags, driver, kind) in [
             (libc::ARPHRD_NONE, 0, Some("wireguard"), LinkKind::Tunnel),
             (libc::ARPHRD_NONE, 0, Some("tun"), LinkKind::Tunnel),
+            (libc::ARPHRD_NONE, 0, Some("ovpn"), LinkKind::Tunnel),
+            (libc::ARPHRD_NONE, 0, Some("ovpn-dco"), LinkKind::Tunnel),
             (ethernet, 0, Some("tun"), LinkKind::Other),
+            (ethernet, 0, Some("ovpn"), LinkKind::Other),
             (ethernet, 0, Some("veth"), LinkKind::Other),
             (ethernet, 0, Some("macvlan"), LinkKind::Shared),
             (ethernet, 0, Some("ipvlan"), LinkKind::Shared),
