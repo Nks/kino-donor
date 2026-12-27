@@ -74,7 +74,6 @@ pub struct PoolState {
     auth_until: Option<Instant>,
     auth_probe_needed: bool,
     refusals_count_from: u64,
-    probe_in_flight: bool,
     probe_attempt: Option<u64>,
     pending_probe: Option<PendingProbe>,
     short_lifetime: Duration,
@@ -115,7 +114,6 @@ impl PoolState {
             auth_until: None,
             auth_probe_needed: false,
             refusals_count_from: 0,
-            probe_in_flight: false,
             probe_attempt: None,
             pending_probe: None,
             short_lifetime: SHORT_TUNNEL_LIFETIME,
@@ -162,7 +160,7 @@ impl PoolState {
                 None => self.missing(),
             },
             PoolPhase::Probing => {
-                if self.probe_in_flight || self.pending_probe.is_some() {
+                if self.probe_attempt.is_some() || self.pending_probe.is_some() {
                     0
                 } else {
                     1
@@ -227,7 +225,7 @@ impl PoolState {
     pub fn start_connect(&mut self, now: Instant) -> ConnectAttempt {
         self.refresh(now);
         let probe = self.phase == PoolPhase::Probing
-            && !self.probe_in_flight
+            && self.probe_attempt.is_none()
             && self.pending_probe.is_none();
         let replaces_held = self.held > 0 && self.unheld() == 0;
         let id = self.next_attempt;
@@ -239,7 +237,6 @@ impl PoolState {
             probe,
         };
         if probe {
-            self.probe_in_flight = true;
             self.probe_attempt = Some(id);
         }
         if replaces_held {
@@ -349,7 +346,6 @@ impl PoolState {
             _ => until,
         });
         self.phase = PoolPhase::Backoff;
-        self.probe_in_flight = false;
         self.probe_attempt = None;
         self.recovery = self.recovery.wrapping_add(1);
         if self
@@ -394,7 +390,6 @@ impl PoolState {
         });
         self.auth_probe_needed = true;
         self.phase = PoolPhase::AuthPaused;
-        self.probe_in_flight = false;
         self.probe_attempt = None;
         self.clear_loss();
         self.recovery = self.recovery.wrapping_add(1);
@@ -653,7 +648,6 @@ impl PoolState {
         self.backoff_until = None;
         self.auth_until = None;
         self.auth_probe_needed = false;
-        self.probe_in_flight = false;
         self.probe_attempt = None;
         self.held = self.missing();
         self.recovered_at = Some(now);
@@ -722,7 +716,6 @@ impl PoolState {
         let removed = self.attempts.remove(&attempt.id).is_some();
         if removed && self.probe_attempt == Some(attempt.id) {
             self.probe_attempt = None;
-            self.probe_in_flight = false;
         }
         removed
     }
@@ -1436,8 +1429,7 @@ fn worker_main(worker: WorkerCtx) {
         return;
     };
     let own_close = inner.stopping || inner.blocked || blocked_now || stop.is_set();
-    let auth_paused = inner.pool.phase == PoolPhase::AuthPaused
-        || inner.pool.auth_until.is_some_and(|until| now < until);
+    let auth_paused = inner.pool.phase(now) == PoolPhase::AuthPaused;
     let lived = now.saturating_duration_since(idle.started);
     let short_lived = lived < inner.pool.short_lifetime;
     let refused = command == IdleCommand::Refused;
