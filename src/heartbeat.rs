@@ -448,20 +448,13 @@ fn perform_beat(ctx: &HeartbeatCtx<'_>, state: &mut BeatState) {
             };
         }
         Err(error) => {
-            if let Some(code) = auth_rejection_code(&error) {
+            if let HubError::Auth(code) = error {
                 (ctx.auth_rejected)(code);
             }
             log::warn!("Heartbeat failed: {error}");
             let interval = period(ctx.settings.heartbeat_interval);
             state.next_heartbeat = later(finished, spread(interval, (ctx.random)()));
         }
-    }
-}
-
-fn auth_rejection_code(error: &HubError) -> Option<u16> {
-    match error {
-        HubError::Auth(code) if *code == 401 || *code == 403 => Some(*code),
-        _ => None,
     }
 }
 

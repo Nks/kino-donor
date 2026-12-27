@@ -74,14 +74,8 @@ impl HubClient {
             .get(&url)
             .header("User-Agent", "Vas3kDonor/1.2")
             .call()
-            .map_err(|error| self.map_error(error))?;
-        let status = response.status().as_u16();
-        if status == 401 || status == 403 {
-            return Err(HubError::Auth(status));
-        }
-        if !(200..300).contains(&status) {
-            return Err(HubError::Status(status));
-        }
+            .map_err(|error| self.transport(error.to_string()))?;
+        check_status(&response)?;
         let _ = self.read_capped(response)?;
         Ok((started.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0)
     }
@@ -137,7 +131,7 @@ impl HubClient {
             .header("X-Donor-Token", self.token.expose())
             .header("User-Agent", "Vas3kDonor/1.2")
             .send(body)
-            .map_err(|error| match self.map_error(error) {
+            .map_err(|error| match self.transport(error.to_string()) {
                 HubError::Transport(message)
                     if publish.is_some() && !offered.load(Ordering::Acquire) =>
                 {
@@ -145,13 +139,7 @@ impl HubClient {
                 }
                 error => error,
             })?;
-        let status = response.status().as_u16();
-        if status == 401 || status == 403 {
-            return Err(HubError::Auth(status));
-        }
-        if !(200..300).contains(&status) {
-            return Err(HubError::Status(status));
-        }
+        check_status(&response)?;
         let bytes = self.read_capped(response)?;
         let parsed = serde_json::from_slice::<serde_json::Value>(&bytes).ok();
         let paused = parsed
@@ -185,18 +173,6 @@ impl HubClient {
         }
     }
 
-    fn map_error(&self, error: ureq::Error) -> HubError {
-        let status = match &error {
-            ureq::Error::StatusCode(status) => Some(*status),
-            _ => None,
-        };
-        match status {
-            Some(status @ (401 | 403)) => HubError::Auth(status),
-            Some(status) => HubError::Status(status),
-            None => self.transport(error.to_string()),
-        }
-    }
-
     fn transport(&self, message: impl Into<String>) -> HubError {
         let message = message.into();
         let token = self.token.expose();
@@ -222,6 +198,14 @@ impl HubClient {
             return Err(self.transport("hub response body too large"));
         }
         Ok(bytes)
+    }
+}
+
+fn check_status(response: &ureq::http::Response<ureq::Body>) -> Result<(), HubError> {
+    match response.status().as_u16() {
+        200..300 => Ok(()),
+        status @ (401 | 403) => Err(HubError::Auth(status)),
+        status => Err(HubError::Status(status)),
     }
 }
 
@@ -298,6 +282,7 @@ fn build_agent(
         .timeout_recv_body(Some(reply_timeout))
         .timeout_per_read(Some(reply_timeout))
         .max_redirects(0)
+        .http_status_as_error(false)
         .proxy(None)
         .build();
     let resolver = HubResolver {
