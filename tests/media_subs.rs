@@ -981,6 +981,25 @@ fn the_owner_check_covers_every_name_and_every_target_of_a_link() {
 }
 
 #[test]
+fn a_subtitle_that_is_not_utf8_is_sent_as_it_is() {
+    let library = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let cp1251 = b"1\n00:00:00,000 --> 00:00:01,000\n\xcf\xf0\xe8\xe2\xe5\xf2\n";
+    std::fs::write(library.path().join("film.mkv"), b"not media").unwrap();
+    std::fs::write(library.path().join("film.ru.srt"), cp1251).unwrap();
+    let root = MediaRoot::open(Kind::Movies, library.path()).unwrap();
+    let ctx = SubsCtx {
+        config: &test_config(scratch.path()),
+        is_stopped: &|| false,
+        failures: &FailureMemory::new(),
+        is_excluded: &|_, _| false,
+    };
+    let reply = extract(&ctx, &root, "film.mkv", MAX_SUB_TRACK_BYTES).unwrap();
+    assert_eq!(reply.tracks.len(), 1);
+    assert_eq!(reply.tracks[0].data, cp1251);
+}
+
+#[test]
 fn a_broken_subtitle_link_is_logged_only_for_its_own_film() {
     keep_warnings();
     let library = tempfile::tempdir().unwrap();
@@ -1351,17 +1370,19 @@ fn an_ffprobe_that_did_not_start_or_was_stopped_is_not_the_fault_of_the_film() {
     let root = MediaRoot::open(Kind::Movies, library.path()).unwrap();
     let mut config = test_config(scratch.path());
     config.landlock = LandlockMode::Off;
-    config.ffprobe_path = PathBuf::from("/nonexistent-kd-ffprobe");
     let failures = FailureMemory::new();
-    let ctx = SubsCtx {
-        config: &config,
-        is_stopped: &|| false,
-        failures: &failures,
-        is_excluded: &|_, _| false,
-    };
-    let reply = extract(&ctx, &root, "movie.mkv", MAX_SUB_TRACK_BYTES).unwrap();
-    assert_eq!(reply.error.map(SubsFailure::as_str), Some("ffprobe_failed"));
-    assert!(failures.is_empty());
+    for path in ["/nonexistent-kd-ffprobe", "/a\0path"] {
+        config.ffprobe_path = PathBuf::from(path);
+        let ctx = SubsCtx {
+            config: &config,
+            is_stopped: &|| false,
+            failures: &failures,
+            is_excluded: &|_, _| false,
+        };
+        let reply = extract(&ctx, &root, "movie.mkv", MAX_SUB_TRACK_BYTES).unwrap();
+        assert_eq!(reply.error.map(SubsFailure::as_str), Some("ffprobe_failed"));
+        assert!(failures.is_empty(), "{path}");
+    }
 
     let gate = scratch.path().join("gate");
     let created = std::process::Command::new("mkfifo")

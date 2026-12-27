@@ -302,6 +302,18 @@ mod tests {
     }
 
     #[test]
+    fn a_link_to_a_name_with_a_backslash_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("a\\b.mkv"), b"film").unwrap();
+        std::os::unix::fs::symlink("a\\b.mkv", temp.path().join("film.mkv")).unwrap();
+        let root = MediaRoot::open(Kind::Movies, temp.path()).unwrap();
+        assert_eq!(
+            canonical_relative(&root, "film.mkv"),
+            Err(FsError::NotAllowed)
+        );
+    }
+
+    #[test]
     fn opens_only_regular_files_inside_the_root() {
         let temp = tempfile::tempdir().unwrap();
         let root_path = temp.path().join("root");
