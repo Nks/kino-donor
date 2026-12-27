@@ -2998,6 +2998,45 @@ fn film_that_has_waited_longest_is_tried_first() {
 }
 
 #[test]
+fn failed_film_that_has_changed_is_tried_at_the_next_folder_check() {
+    let (_temp, movies, tv, state_path) = fixture();
+    let long_ago = UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    let copy = |name: &str, size| {
+        write_sparse(&movies.join(name), size);
+        let film = File::open(movies.join(name)).unwrap();
+        film.set_modified(long_ago).unwrap();
+    };
+    copy("a.mkv", BROKEN);
+    copy("b.mkv", BROKEN);
+    let (mut ctx, counters, stop) = checking_every_second((&movies, &tv, &state_path), |config| {
+        config.probe_fail_retry = Duration::from_secs(3_600);
+    });
+    let probes = Arc::clone(&counters.probe_calls);
+    ctx.probe = Box::new(move |film| {
+        probes.fetch_add(1, Ordering::SeqCst);
+        if film.metadata().unwrap().len() == BROKEN {
+            ProbeOutcome::Failed {
+                at_unix: now_unix(),
+            }
+        } else {
+            ProbeOutcome::Ok(ProbeMeta::default())
+        }
+    });
+    let agent = Running::start((ctx, counters, stop));
+    copy("a.mkv", BIG);
+    assert!(agent.reaches(2));
+    assert_eq!(agent.counters.probe_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        published_index(&state_path)
+            .get(Kind::Movies, "a.mkv")
+            .unwrap()
+            .size,
+        BIG
+    );
+    assert!(agent.stays_at(2), "{} passes", agent.passes());
+}
+
+#[test]
 fn failed_film_that_has_changed_waits_as_after_its_first_failure() {
     let (_temp, movies, tv, state_path) = fixture();
     let film = movies.join("a.mkv");

@@ -751,7 +751,7 @@ impl Scanner {
                 due.push((film, key, *entry));
             }
         }
-        due.sort_by_key(|(film, _, _)| film.due());
+        due.sort_by_key(|(film, _, _)| (!film.wait.is_zero(), film.due()));
         let mut retried = HashMap::new();
         for (film, key, entry) in due {
             if self.ctx.stop.is_set() {
@@ -954,6 +954,28 @@ impl Scanner {
         pass.journal.as_ref()
     }
 
+    fn failed_film_changed(&self) -> bool {
+        let index = self.ctx.index.load();
+        let mut state = lock(&self.state);
+        let mut found = false;
+        for kind in Kind::ALL {
+            let Some(root) = self.ctx.roots.get(kind) else {
+                continue;
+            };
+            for ((_, rel), film) in state.failed.iter_mut().filter(|((of, _), _)| *of == kind) {
+                let (Some(entry), Ok(metadata)) = (index.get(kind, rel), root.dir().metadata(rel))
+                else {
+                    continue;
+                };
+                if (entry.size, entry.mtime_ns) != (metadata.len(), mtime_from(&metadata)) {
+                    film.wait = Duration::ZERO;
+                    found = true;
+                }
+            }
+        }
+        found
+    }
+
     pub fn mtime_changed(&self) -> bool {
         self.dirs_changed(&lock(&self.state).saved_dirs)
     }
@@ -1042,6 +1064,8 @@ impl Scanner {
                     if changed {
                         log_early_rescan();
                         schedule.full_pass = finished;
+                    } else if self.failed_film_changed() {
+                        schedule.failed_probes = Some(finished);
                     }
                 }
                 ScanAction::LibraryCheck => {
