@@ -77,8 +77,22 @@ pub struct Walk {
     pub counts: WalkCounts,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PassEnd {
+    #[default]
+    NothingToDo,
+    Aborted,
+    NoLibrary,
+    NotSaved,
+    Done {
+        published: bool,
+        changed_meanwhile: bool,
+    },
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ScanSummary {
+    pub end: PassEnd,
     pub found: usize,
     pub items: usize,
     pub probed: usize,
@@ -91,11 +105,30 @@ pub struct ScanSummary {
     pub excluded_dirs: usize,
     pub ids_matched: usize,
     pub roots_failed: Vec<Kind>,
-    pub published: bool,
-    pub completed: bool,
-    pub changed_meanwhile: bool,
     pub unread_databases: Vec<&'static str>,
-    pub aborted: bool,
+}
+
+impl ScanSummary {
+    pub fn completed(&self) -> bool {
+        matches!(self.end, PassEnd::Done { .. })
+    }
+
+    pub fn published(&self) -> bool {
+        matches!(self.end, PassEnd::Done { published, .. } if published)
+    }
+
+    pub fn aborted(&self) -> bool {
+        self.end == PassEnd::Aborted
+    }
+
+    pub fn changed_meanwhile(&self) -> bool {
+        matches!(self.end, PassEnd::Done { changed_meanwhile, .. } if changed_meanwhile)
+    }
+
+    fn ended(mut self, end: PassEnd) -> Self {
+        self.end = end;
+        self
+    }
 }
 
 #[derive(Debug, Default)]
@@ -157,7 +190,6 @@ pub struct Scanner {
     state: Mutex<ScannerState>,
     databases: Mutex<DatabaseWatch>,
     look_wanted: AtomicBool,
-    write_failed: AtomicBool,
 }
 
 #[derive(Clone)]
@@ -610,7 +642,6 @@ impl Scanner {
             ctx,
             state: Mutex::new(state),
             look_wanted: AtomicBool::new(false),
-            write_failed: AtomicBool::new(false),
         }
     }
 
@@ -621,17 +652,13 @@ impl Scanner {
     }
 
     pub fn scan_once(&self) -> ScanSummary {
-        self.write_failed.store(false, Ordering::Release);
         if self.ctx.stop.is_set() {
-            return ScanSummary {
-                aborted: true,
-                ..ScanSummary::default()
-            };
+            return ScanSummary::default().ended(PassEnd::Aborted);
         }
         let started = Instant::now();
         lock(&self.databases).begin_pass();
         let summary = self.run_pass(|pass| self.scan_library(pass));
-        if summary.completed {
+        if summary.completed() {
             if summary.excluded_dirs > 0 {
                 info!(
                     "Skipped {} excluded/hidden subfolder(s) locally",
@@ -678,7 +705,7 @@ impl Scanner {
             journal_map: self.ctx.state.load_journal(),
             ..Pass::default()
         });
-        (self.ctx.end_pass)(summary.completed);
+        (self.ctx.end_pass)(summary.completed());
         summary
     }
 
@@ -778,8 +805,7 @@ impl Scanner {
             missed.extend(films_except(&previous_index, kind, &files));
             for file in files {
                 if self.ctx.stop.is_set() {
-                    pass.summary.aborted = true;
-                    return pass.summary;
+                    return pass.summary.ended(PassEnd::Aborted);
                 }
                 pass.summary.found += 1;
                 let entry = previous_index.get(kind, &file.rel);
@@ -807,8 +833,7 @@ impl Scanner {
                 };
                 let record = match checked {
                     Checked::Aborted => {
-                        pass.summary.aborted = true;
-                        return pass.summary;
+                        return pass.summary.ended(PassEnd::Aborted);
                     }
                     Checked::Unopened(rel) => {
                         pass.summary.scan_errors += 1;
@@ -830,14 +855,13 @@ impl Scanner {
             }
         }
         if self.ctx.stop.is_set() {
-            pass.summary.aborted = true;
-            return pass.summary;
+            return pass.summary.ended(PassEnd::Aborted);
         }
         if !any_root && !completed {
             warn!("no media root is mounted yet; publishing nothing and trying again shortly");
             lock(&self.state).first_missing = first_missing;
             pass.summary.roots_failed = Kind::ALL.to_vec();
-            return pass.summary;
+            return pass.summary.ended(PassEnd::NoLibrary);
         }
         let changed = self.dirs_changed(&dirs);
         pass.unopened.extend(if changed {
@@ -854,8 +878,7 @@ impl Scanner {
                 &mut first_missing,
             );
             if self.ctx.stop.is_set() {
-                pass.summary.aborted = true;
-                return pass.summary;
+                return pass.summary.ended(PassEnd::Aborted);
             }
         }
         for kind in walked_kinds {
@@ -863,7 +886,6 @@ impl Scanner {
                 first_missing.remove(&kind);
             }
         }
-        pass.summary.changed_meanwhile = !completed && changed;
         let unsaved = {
             let mut guard = lock(&self.state);
             guard.first_missing = first_missing;
@@ -871,17 +893,17 @@ impl Scanner {
         };
         if unsaved && let Err(error) = self.ctx.state.save_dirs(&dirs) {
             warn!("cannot save the scanned folders: {error}");
-            pass.summary.scan_errors += 1;
-            self.write_failed.store(true, Ordering::Release);
-            return pass.summary;
+            return pass.summary.ended(PassEnd::NotSaved);
         }
-        let summary = self.finish_pass(pass, plan, previous_index.len(), had_catalog, |state| {
+        let changed_meanwhile = !completed && changed;
+        let had = (previous_index.len(), had_catalog);
+        let summary = self.finish_pass(pass, plan, had, changed_meanwhile, |state| {
             state.saved_dirs = dirs;
             state.recent = recent;
             state.read_kinds = read_kinds;
             state.completed = true;
         });
-        if summary.completed
+        if summary.completed()
             && let Some(warning) = unmatched.and_then(|rules| rules.warning())
         {
             warn!("{warning}");
@@ -890,14 +912,12 @@ impl Scanner {
     }
 
     pub fn retry_failed_probes(&self) -> ScanSummary {
-        self.write_failed.store(false, Ordering::Release);
-        let aborted = self.ctx.stop.is_set();
+        if self.ctx.stop.is_set() {
+            return ScanSummary::default().ended(PassEnd::Aborted);
+        }
         let started = Instant::now();
-        if aborted || self.failed_due_instant().is_none_or(|due| due > started) {
-            return ScanSummary {
-                aborted,
-                ..ScanSummary::default()
-            };
+        if self.failed_due_instant().is_none_or(|due| due > started) {
+            return ScanSummary::default();
         }
         self.run_pass(|pass| self.retry_files(pass, started))
     }
@@ -937,8 +957,7 @@ impl Scanner {
         let mut retried = HashMap::new();
         for (film, key, entry) in due {
             if self.ctx.stop.is_set() {
-                pass.summary.aborted = true;
-                return pass.summary;
+                return pass.summary.ended(PassEnd::Aborted);
             }
             if pass.summary.found > 0 && started.elapsed() >= self.ctx.retry_pass {
                 pass.summary.reused += 1;
@@ -968,8 +987,7 @@ impl Scanner {
             let old = self.previous_record(entry);
             match self.check_file(&mut pass, &root, *kind, rel.clone(), old.as_ref()) {
                 Checked::Aborted => {
-                    pass.summary.aborted = true;
-                    return pass.summary;
+                    return pass.summary.ended(PassEnd::Aborted);
                 }
                 Checked::Unopened(_) => {
                     pass.summary.preserved += 1;
@@ -998,11 +1016,11 @@ impl Scanner {
                 &mut first_missing,
             );
             if self.ctx.stop.is_set() {
-                pass.summary.aborted = true;
-                return pass.summary;
+                return pass.summary.ended(PassEnd::Aborted);
             }
         }
-        self.finish_pass(pass, plan, previous_index.len(), had_catalog, |state| {
+        let had = (previous_index.len(), had_catalog);
+        self.finish_pass(pass, plan, had, false, |state| {
             for key in locked_dirs {
                 state.saved_dirs.insert(key, UNREADABLE_MTIME);
             }
@@ -1013,22 +1031,19 @@ impl Scanner {
         &self,
         mut pass: Pass,
         plan: CatalogPlan<'_>,
-        previous_len: usize,
-        had_catalog: bool,
+        (previous_len, had_catalog): (usize, bool),
+        changed_meanwhile: bool,
         update: impl FnOnce(&mut ScannerState),
     ) -> ScanSummary {
         let finished = match plan.finish(previous_len, had_catalog) {
             Ok(finished) => finished,
             Err(error) => {
                 warn!("cannot save the catalog: {error}");
-                pass.summary.scan_errors += 1;
-                self.write_failed.store(true, Ordering::Release);
-                return pass.summary;
+                return pass.summary.ended(PassEnd::NotSaved);
             }
         };
         pass.summary.items = finished.as_ref().map_or(previous_len, Index::len);
-        pass.summary.published = finished.is_some();
-        pass.summary.completed = true;
+        let published = finished.is_some();
         if let Some(index) = finished {
             self.ctx.index.store(index);
         }
@@ -1045,10 +1060,13 @@ impl Scanner {
             }
             self.journal_set_aside(&pass.set_aside);
         }
-        if pass.summary.published {
+        if published {
             (self.ctx.on_published)();
         }
-        pass.summary
+        pass.summary.ended(PassEnd::Done {
+            published,
+            changed_meanwhile,
+        })
     }
 
     fn check_file(
@@ -1173,7 +1191,7 @@ impl Scanner {
             return;
         }
         let first = self.scan_once();
-        if self.ctx.stop.is_set() || first.aborted {
+        if self.ctx.stop.is_set() || first.aborted() {
             return;
         }
         let finished = Instant::now();
@@ -1217,7 +1235,7 @@ impl Scanner {
             match action {
                 ScanAction::FullPass => {
                     let summary = self.scan_once();
-                    if self.ctx.stop.is_set() || summary.aborted {
+                    if self.ctx.stop.is_set() || summary.aborted() {
                         return;
                     }
                     let finished = Instant::now();
@@ -1274,10 +1292,16 @@ impl Scanner {
                 }
                 ScanAction::RetryFailed => {
                     let summary = self.retry_failed_probes();
-                    if self.ctx.stop.is_set() || summary.aborted {
+                    if self.ctx.stop.is_set() || summary.aborted() {
                         return;
                     }
-                    self.after_pass(&mut schedule, ScanAction::RetryFailed, Instant::now());
+                    let finished = Instant::now();
+                    self.after_pass(
+                        &mut schedule,
+                        ScanAction::RetryFailed,
+                        summary.end,
+                        finished,
+                    );
                 }
             }
         }
@@ -1312,16 +1336,16 @@ impl Scanner {
 
     fn after_full(&self, schedule: &mut Schedule, summary: &ScanSummary, finished: Instant) {
         schedule.full_pass = finished
-            + if summary.changed_meanwhile {
+            + if summary.changed_meanwhile() {
                 log_early_rescan();
                 Duration::ZERO
-            } else if summary.roots_failed.is_empty() || summary.completed {
+            } else if summary.roots_failed.is_empty() || summary.completed() {
                 self.ctx.config.rescan_interval
             } else {
                 schedule.write_base
             };
         schedule.library_check = None;
-        if summary.completed && !summary.roots_failed.is_empty() {
+        if summary.completed() && !summary.roots_failed.is_empty() {
             let since = lock(&self.state).first_missing.values().min().copied();
             let grace_end = since.and_then(|at| at.checked_add(self.ctx.config.root_missing_grace));
             schedule.library_missing(finished, grace_end);
@@ -1341,10 +1365,16 @@ impl Scanner {
             schedule.full_pass = schedule.full_pass.min(finished + wait);
             wait
         });
-        self.after_pass(schedule, ScanAction::FullPass, finished);
+        self.after_pass(schedule, ScanAction::FullPass, summary.end, finished);
     }
 
-    fn after_pass(&self, schedule: &mut Schedule, action: ScanAction, finished: Instant) {
+    fn after_pass(
+        &self,
+        schedule: &mut Schedule,
+        action: ScanAction,
+        end: PassEnd,
+        finished: Instant,
+    ) {
         schedule.failed_probes = self.failed_due_instant().map(|due| {
             if action == ScanAction::RetryFailed && due <= finished {
                 finished + self.ctx.retry_pass
@@ -1352,7 +1382,7 @@ impl Scanner {
                 due
             }
         });
-        if self.write_failed.load(Ordering::Acquire) {
+        if end == PassEnd::NotSaved {
             let maximum = Duration::from_secs(WRITE_RETRY_MAX_SEC);
             schedule.write_failed(
                 action,
