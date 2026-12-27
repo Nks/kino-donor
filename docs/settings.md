@@ -27,7 +27,7 @@ The command `relay` is the other end of `HUB_RELAY`, see [paranoid mode](paranoi
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `PLEDGED_MBPS` | `300` | Speed that you promise to the hub, and the speed limit. `0` means no limit. |
+| `PLEDGED_MBPS` | `300` | Speed that you promise to the hub, and the speed limit. `0` means no limit. Write `1000`, not `1,000`. |
 | `RATE_LIMIT_MBPS`, `MAX_MBPS` | none | Old names, used when `PLEDGED_MBPS` is not set. `compose.yaml` always sets it. |
 | `RATE_LIMIT_ENABLED` | `true` | `false` removes the speed limit. |
 | `MAX_ACTIVE_TRANSFERS` | `8` | Video streams at the same time, at least 1. |

@@ -838,18 +838,21 @@ impl<'a> Parser<'a> {
         Ok(Secret::from(token.as_str()))
     }
 
-    fn pledged_mbps(&mut self) -> Result<f64, ConfigError> {
+    fn pledged_mbps(&self) -> Result<f64, ConfigError> {
         for name in ["PLEDGED_MBPS", "RATE_LIMIT_MBPS", "MAX_MBPS"] {
             if let Some(raw) = self.string(name)? {
                 if raw.trim_start().starts_with('-') {
                     return Err(config_error(name, "must not be negative"));
                 }
-                return Ok(leading_mbps(&raw).unwrap_or_else(|| {
-                    self.warnings.push(format!(
-                        "{name} does not start with a number, using {DEFAULT_MBPS} Mbps"
+                if has_thousands_comma(&raw) {
+                    return Err(config_error(
+                        name,
+                        "a number such as 1,000 can mean 1 or 1000. Write 1000 or 1.0",
                     ));
-                    DEFAULT_MBPS
-                }));
+                }
+                return leading_mbps(&raw).ok_or_else(|| {
+                    config_error(name, "must start with a number, such as 50 or 12.5")
+                });
             }
         }
         Ok(DEFAULT_MBPS)
@@ -896,11 +899,16 @@ pub fn parse_bool(raw: &str) -> Option<bool> {
     }
 }
 
-pub fn parse_pledged_mbps(raw: Option<&str>, default: f64) -> f64 {
-    raw.and_then(leading_mbps).unwrap_or(default)
+fn has_thousands_comma(raw: &str) -> bool {
+    let digits = |text: &str| text.bytes().take_while(u8::is_ascii_digit).count();
+    raw.trim_start()
+        .split_once(',')
+        .is_some_and(|(whole, rest)| {
+            !whole.is_empty() && digits(whole) == whole.len() && digits(rest) == 3
+        })
 }
 
-fn leading_mbps(raw: &str) -> Option<f64> {
+pub fn leading_mbps(raw: &str) -> Option<f64> {
     let mut chars = raw.trim_start().chars().peekable();
     let mut number = String::new();
     while chars.peek().is_some_and(|ch| ch.is_ascii_digit()) {

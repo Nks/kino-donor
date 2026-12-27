@@ -12,7 +12,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use kino_donor::config::{Config, ConfigError, LandlockMode, LogFormat, parse_pledged_mbps};
+use kino_donor::config::{Config, ConfigError, LandlockMode, LogFormat, leading_mbps};
 use log::LevelFilter;
 use serde_json::Value;
 
@@ -360,17 +360,32 @@ fn pledged_aliases_and_precedence_match_python() {
 }
 
 #[test]
-fn unusable_speed_limits_warn_about_the_default() {
+fn a_speed_limit_that_cannot_be_read_stops_the_start() {
     for name in ["PLEDGED_MBPS", "RATE_LIMIT_MBPS", "MAX_MBPS"] {
-        for raw in [".5", "~50", "fast"] {
-            let (config, warnings) = parse_with_token(&[(name, raw)]).unwrap();
-            assert_eq!(config.pledged_mbps, 300.0);
-            assert_eq!(warnings.len(), 1, "{warnings:?}");
-            assert!(warnings[0].contains(name) && warnings[0].contains("300"));
+        for raw in [".5", "~50", "fast", "+5", ","] {
+            let error = parse_with_token(&[(name, raw)]).unwrap_err();
+            assert_eq!(error.variable, name, "{raw}");
+            assert!(error.message.contains("start with a number"), "{error}");
+        }
+        for raw in ["1,000", " 1,000 ", "12,345 mbps", "1,000,000", "0,500"] {
+            let error = parse_with_token(&[(name, raw)]).unwrap_err();
+            assert_eq!(error.variable, name, "{raw}");
+            assert!(error.message.contains("1 or 1000"), "{error}");
         }
     }
-    for raw in ["", "0", "50 mbps"] {
-        let (_, warnings) = parse_with_token(&[("PLEDGED_MBPS", raw)]).unwrap();
+    for (raw, expected) in [
+        ("", 300.0),
+        ("0", 0.0),
+        ("50 mbps", 50.0),
+        ("1,5", 1.5),
+        ("1,25", 1.25),
+        ("1,0000", 1.0),
+        ("1.000", 1.0),
+        ("1,", 1.0),
+        ("50 to 1,000", 50.0),
+    ] {
+        let (config, warnings) = parse_with_token(&[("PLEDGED_MBPS", raw)]).unwrap();
+        assert_eq!(config.pledged_mbps, expected, "{raw}");
         assert!(warnings.is_empty(), "{warnings:?}");
     }
 }
@@ -412,7 +427,7 @@ fn all_pledged_vector_cases_pass() {
             _ => panic!("unsupported vector input"),
         };
         assert_eq!(
-            parse_pledged_mbps(raw.as_deref(), default),
+            raw.as_deref().and_then(leading_mbps).unwrap_or(default),
             expected,
             "vector {vector}"
         );
