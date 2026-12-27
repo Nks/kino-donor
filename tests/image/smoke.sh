@@ -58,13 +58,13 @@ printf '%s\n' '0123456789abcdef0123456789abcdef' |
   docker_cmd run --rm -i --name "$secret_container" --network none \
     --mount "type=volume,source=$secret_volume,target=/secrets" \
     --entrypoint /bin/sh \
-    alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf \
+    alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e \
     -c 'cat > /secrets/donor_token' || fail "could not create the token file"
 
 if ! helper_loader=$(docker_cmd run --rm --name "$helper_container" --network none \
   --mount "type=volume,source=$helper_volume,target=/helper" \
   --entrypoint /bin/sh \
-  alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf \
+  alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e \
   -c 'cp /bin/busybox /helper/busybox && cp -R /lib /helper/lib && basename /lib/ld-musl-*.so.1'); then
   fail "could not create the helper binary"
 fi
@@ -73,7 +73,7 @@ fi
 docker_cmd run --rm -i --name "$helper_container" --network none \
   --mount "type=volume,source=$helper_volume,target=/helper" \
   --entrypoint /bin/sh \
-  alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf \
+  alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e \
   -c 'base64 -d > /helper/film.mkv' <<'FILM' || fail "could not create the test film"
 GkXfo6NChoEBQveBAULygQRC84EIQoKIbWF0cm9za2FCh4EEQoWBAhhTgGcBAAAAAAACrBFNm3TA
 v4Stp66GTbuLU6uEFUmpZlOsgaFNu4tTq4QWVK5rU6yBzE27jFOrhBJUw2dTrIIBkk27jFOrhBxT

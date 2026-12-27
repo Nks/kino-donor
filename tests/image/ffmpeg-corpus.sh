@@ -177,7 +177,8 @@ mkvinfo corpus/hevc-zlib.mkv | grep -q 'Content compression' \
   -map 0:v -map 1:a -map 2 -c:v libx264 -c:a aac -c:s mov_text \
   -metadata title=corpus-movtext corpus/movtext.mp4
 tail -c 8192 corpus/movtext.mp4 > movtext-tail.bin
-grep -a -q 'moov' movtext-tail.bin || fail "movtext.mp4 does not have moov at the end"
+# -F: as a regular expression busybox grep misses a match next to bytes that are not valid UTF-8
+grep -a -q -F 'moov' movtext-tail.bin || fail "movtext.mp4 does not have moov at the end"
 
 "$GEN_FFMPEG" -hide_banner -loglevel error -y \
   -f lavfi -i testsrc2=size=320x240:rate=10:duration=2 \
