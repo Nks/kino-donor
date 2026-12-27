@@ -345,6 +345,8 @@ fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
+    use rustix::net::socketpair;
+
     use super::*;
 
     fn attribute(kind: u16, value: &[u8]) -> Vec<u8> {
@@ -454,6 +456,51 @@ mod tests {
         }
         assert!(parse_neighbour(&reply).is_some());
         assert_eq!(attributes(&[0; 64]).count(), 0);
+    }
+
+    #[test]
+    fn an_answer_that_is_too_large_is_refused() {
+        let pair = socketpair(
+            AddressFamily::UNIX,
+            SocketType::DGRAM,
+            SocketFlags::CLOEXEC,
+            None,
+        );
+        let (socket, kernel) = pair.unwrap();
+        let netlink = Netlink { socket };
+        for (length, is_read) in [(1024_u32, true), (64 * 1024, false)] {
+            let mut answer = length.to_ne_bytes().to_vec();
+            answer.resize(length as usize, 0);
+            send(&kernel, &answer, SendFlags::empty()).unwrap();
+            let mut taken = false;
+            let asked = netlink.ask(0, 0, &[], &mut |_| taken = true);
+            let refused = asked.err().map(|error| error.kind());
+            assert_eq!(taken, is_read, "{length}");
+            assert_eq!(
+                refused,
+                (!is_read).then_some(io::ErrorKind::InvalidData),
+                "{length}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_kernel_that_does_not_answer_is_not_waited_for_without_an_end() {
+        const NOT_A_REQUEST: u16 = 0;
+        let (answer, answers) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let asked = Netlink::open().unwrap().ask(
+                libc::RTM_GETLINK,
+                NOT_A_REQUEST,
+                &[0; LINK_BYTES],
+                &mut |_| {},
+            );
+            let _ = answer.send(asked.map_err(|error| error.kind()));
+        });
+        assert_eq!(
+            answers.recv_timeout(Duration::from_secs(60)),
+            Ok(Err(io::ErrorKind::WouldBlock))
+        );
     }
 
     #[test]

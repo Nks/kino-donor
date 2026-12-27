@@ -1043,6 +1043,15 @@ mod tests {
     }
 
     #[test]
+    fn a_huge_file_of_proc_is_not_read_to_its_end() {
+        const HUGE: u64 = 64 * 1024 * 1024;
+        let file = tempfile::NamedTempFile::new().unwrap();
+        file.as_file().set_len(HUGE).unwrap();
+        let text = read_proc(file.path().to_str().unwrap());
+        assert!((text.len() as u64) < HUGE, "{}", text.len());
+    }
+
+    #[test]
     fn a_hardened_process_passes_and_each_missing_limit_fails() {
         assert_eq!(levels(&judge_process(STATUS)), [Level::Ok; 4]);
         for (from, to, about) in [
