@@ -64,7 +64,18 @@ If there is no released image yet, [build it yourself](#build-it-yourself).
 - The old cache is not used. The first scan reads the details of every film again.
 - Plex and Jellyfin databases are read only if you [set their path](docs/settings.md#library).
 
-### NixOS
+## Commands
+
+```sh
+docker compose exec kino-donor /kino-donor pause    # go offline, also after a restart
+docker compose exec kino-donor /kino-donor resume   # go online again
+docker compose exec kino-donor /kino-donor stats    # state, traffic, speed, number of files
+docker compose exec kino-donor /kino-donor scan     # what is published, what is not, and why
+```
+
+The speed, the traffic per day and month, the hours and all other settings, and how to change them, are in [docs/settings.md](docs/settings.md).
+
+## NixOS
 
 Add the flake to your inputs and include `kino-donor` in the arguments to your
 `outputs` function.
@@ -122,7 +133,7 @@ sudo -u kino-donor env STATE_DIR=/var/lib/kino-donor TMPDIR=/run/kino-donor kino
 
 Use the same command with `pause` or `resume` in place of `stats`.
 
-#### CLI only
+### CLI only
 
 To install just the CLI on x86_64 or aarch64 Linux, add this module to the
 list instead. The package includes FFmpeg and FFprobe.
@@ -148,17 +159,6 @@ kino-donor scan
 
 Review the scan before starting `kino-donor run`. From a local checkout,
 use `nix run . -- version` to try the package without installing it.
-
-## Commands
-
-```sh
-docker compose exec kino-donor /kino-donor pause    # go offline, also after a restart
-docker compose exec kino-donor /kino-donor resume   # go online again
-docker compose exec kino-donor /kino-donor stats    # state, traffic, speed, number of files
-docker compose exec kino-donor /kino-donor scan     # what is published, what is not, and why
-```
-
-The speed, the traffic per day and month, the hours and all other settings, and how to change them, are in [docs/settings.md](docs/settings.md).
 
 ## Hide files with .kinoignore
 
