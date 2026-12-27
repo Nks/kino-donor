@@ -1219,12 +1219,18 @@ fn hub_auth_rejection_pauses_connects_until_auth_ok() {
     let mut config = make_config(&cert, hub.port);
     config.pool_size = 2;
     config.auth_revoked_retry = Duration::from_secs(60);
-    let pool = start_pool(config, never_blocked(), no_handler());
+    let pool = start_pool_with_times(
+        config,
+        never_blocked(),
+        no_handler(),
+        LONG_IDLE,
+        SHORT_LIFETIME,
+        YOUNG_LIFETIME,
+    );
     assert!(wait_until(
-        || hub.connections() >= 1,
+        || hub.connections() >= 1 && pool.handle.workers() == 0,
         Duration::from_secs(5)
     ));
-    std::thread::sleep(Duration::from_millis(150));
     let paused_connections = hub.connections();
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(hub.connections(), paused_connections);
