@@ -8,6 +8,43 @@
 
 ## Install
 
+### NixOS
+
+Add the flake to your inputs and include `kino-donor` in the arguments to your
+`outputs` function.
+
+```nix
+inputs.kino-donor.url = "github:GaMeRaM/kino-donor/feat/nix-flake";
+```
+
+Add this module to your `nixosSystem.modules` list.
+
+```nix
+({ pkgs, ... }: {
+  environment.systemPackages = [
+    kino-donor.packages.${pkgs.stdenv.hostPlatform.system}.default
+  ];
+})
+```
+
+This installs the CLI with FFmpeg and FFprobe on x86_64 and aarch64 Linux.
+It does not start the agent. Run it as a user with read access to your
+library. Keep the token file private and outside the Nix store.
+
+```sh
+export DONOR_TOKEN_FILE="$HOME/.config/kino-donor/token"
+export MOVIES_DIR=/srv/media/movies TV_DIR=/srv/media/tv
+export STATE_DIR="$HOME/.local/state/kino-donor"
+mkdir -p "$STATE_DIR"
+kino-donor check-config
+kino-donor scan
+```
+
+Review the scan before starting `kino-donor run`. From a local checkout,
+use `nix run . -- version` to try the package without installing it.
+
+### Docker Compose
+
 You need Linux (amd64 or arm64), Docker with Compose, and a donor token.
 
 **Mount your disks before you start the container.** Otherwise the library looks empty.
