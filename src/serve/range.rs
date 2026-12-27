@@ -3,6 +3,7 @@ use std::io::{self, Write};
 use std::os::unix::fs::FileExt;
 use std::time::{Duration, Instant};
 
+use crate::serve::command::WireError;
 use crate::serve::ratelimit::{RateLimiter, Throughput};
 use crate::shutdown::Stop;
 
@@ -11,7 +12,39 @@ pub struct RangeCtx<'a> {
     pub throughput: &'a Throughput,
     pub stop: &'a Stop,
     pub is_blocked: &'a dyn Fn() -> bool,
-    pub on_bytes: &'a dyn Fn(u64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RangePlan {
+    start: u64,
+    length: u64,
+    total: u64,
+}
+
+impl RangePlan {
+    pub fn new((start, end): (u64, u64), size: u64) -> Result<Self, WireError> {
+        if end < start {
+            return Err(WireError::InvalidRange);
+        }
+        if size == 0 {
+            return Err(WireError::EmptyFile);
+        }
+        if start >= size {
+            return Err(WireError::RangeOutOfBounds);
+        }
+        Ok(Self {
+            start,
+            length: end.min(size - 1) - start + 1,
+            total: size,
+        })
+    }
+
+    pub fn header(&self) -> String {
+        format!(
+            "{{\"ok\": true, \"length\": {}, \"total\": {}}}\n",
+            self.length, self.total
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,35 +56,18 @@ pub struct RangeOutcome {
 
 pub fn serve_file(
     file: &File,
-    size: u64,
-    range: (u64, u64),
+    plan: RangePlan,
     out: &mut impl Write,
     ctx: &RangeCtx<'_>,
 ) -> io::Result<RangeOutcome> {
-    let (start, end) = range;
-    if end < start {
-        write_error(out, "invalid_range")?;
-        return Ok(no_transfer());
-    }
-    if size == 0 {
-        write_error(out, "empty_file")?;
-        return Ok(no_transfer());
-    }
-    if start >= size {
-        write_error(out, "range_out_of_bounds")?;
-        return Ok(no_transfer());
-    }
-    let end = end.min(size - 1);
-    let length = end - start + 1;
-    let header = format!("{{\"ok\": true, \"length\": {length}, \"total\": {size}}}\n");
-    out.write_all(header.as_bytes())?;
+    out.write_all(plan.header().as_bytes())?;
 
     let started = Instant::now();
     let chunk_size = ctx.limiter.chunk_size();
     let mut buffer = vec![0_u8; chunk_size];
     let mut sent = 0_u64;
-    let mut remaining = length;
-    let mut offset = start;
+    let mut remaining = plan.length;
+    let mut offset = plan.start;
     while remaining > 0 {
         if ctx.stop.is_set() || (ctx.is_blocked)() {
             break;
@@ -76,7 +92,6 @@ pub fn serve_file(
         let written = chunk
             .get(..read)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid positioned read"))?;
-        (ctx.on_bytes)(count);
         out.write_all(written)?;
         sent += count;
         remaining -= count;
@@ -94,18 +109,4 @@ pub fn serve_file(
         complete,
         elapsed,
     })
-}
-
-fn write_error(out: &mut impl Write, error: &str) -> io::Result<()> {
-    let line = format!("{{\"ok\": false, \"error\": \"{error}\"}}\n");
-    out.write_all(line.as_bytes())?;
-    out.flush()
-}
-
-fn no_transfer() -> RangeOutcome {
-    RangeOutcome {
-        sent: 0,
-        complete: false,
-        elapsed: Duration::ZERO,
-    }
 }

@@ -15,7 +15,7 @@ use crate::fsroot::{
 };
 use crate::media::subs::{self, SubsCtx, SubsError, SubsReply};
 use crate::serve::command::{Command, WireError};
-use crate::serve::range::{RangeCtx, RangeOutcome, serve_file};
+use crate::serve::range::{RangeCtx, RangeOutcome, RangePlan, serve_file};
 use crate::types::{Kind, Verdict, is_subtitle_name, is_video_name};
 
 pub mod command;
@@ -151,7 +151,7 @@ fn handle_range(
         return Ok(());
     }
     let mut access = AccessLog::new(app, kind, path, range.0);
-    let (range, header) = match plan_range(range, prepared.opened.size) {
+    let plan = match RangePlan::new(range, prepared.opened.size) {
         Ok(plan) => plan,
         Err(error) => {
             judge(error.verdict());
@@ -169,19 +169,17 @@ fn handle_range(
     let written = Cell::new(0_u64);
     let refused = Cell::new(false);
     let send_failed = Cell::new(false);
-    let _ = app.limiter.consume(header.len(), &app.stop);
+    let _ = app.limiter.consume(plan.header().len(), &app.stop);
     if inactive(app) {
         access.result = AccessResult::Stopped;
         return Ok(());
     }
     let is_blocked = || app.usage.is_blocked();
-    let on_bytes = |_| {};
     let ctx = RangeCtx {
         limiter: &app.limiter,
         throughput: &app.throughput,
         stop: &app.stop,
         is_blocked: &is_blocked,
-        on_bytes: &on_bytes,
     };
     let mut writer = RangeWriter {
         app,
@@ -190,13 +188,7 @@ fn handle_range(
         refused: &refused,
         send_failed: &send_failed,
     };
-    let result = serve_file(
-        &prepared.opened.file,
-        prepared.opened.size,
-        range,
-        &mut writer,
-        &ctx,
-    );
+    let result = serve_file(&prepared.opened.file, plan, &mut writer, &ctx);
     access.bytes = written.get();
     finish_range(&mut access, refused.get(), send_failed.get(), result)
 }
@@ -231,28 +223,6 @@ fn finish_range(
             Err(error)
         }
     }
-}
-
-fn plan_range(range: (u64, u64), size: u64) -> Result<((u64, u64), String), WireError> {
-    let (start, end) = range;
-    if end < start {
-        return Err(WireError::InvalidRange);
-    }
-    if size == 0 {
-        return Err(WireError::EmptyFile);
-    }
-    if start >= size {
-        return Err(WireError::RangeOutOfBounds);
-    }
-    let end = end.min(size - 1);
-    let Some(length) = end
-        .checked_sub(start)
-        .and_then(|value| value.checked_add(1))
-    else {
-        return Err(WireError::InvalidRange);
-    };
-    let header = format!("{{\"ok\": true, \"length\": {length}, \"total\": {size}}}\n");
-    Ok(((start, end), header))
 }
 
 struct RangeWriter<'a, 'b, 'c> {
@@ -770,9 +740,9 @@ mod tests {
             throughput: &app.throughput,
             stop: &Stop::new(),
             is_blocked: &|| false,
-            on_bytes: &|_| {},
         };
-        let result = serve_file(&File::open(&film).unwrap(), 6, (0, 5), &mut writer, &ctx);
+        let plan = RangePlan::new((0, 5), 6).unwrap();
+        let result = serve_file(&File::open(&film).unwrap(), plan, &mut writer, &ctx);
         assert!(result.is_err());
         let mut access = AccessLog::new(&app, Kind::Movies, "film.mkv", 0);
         finish_range(&mut access, refused.get(), send_failed.get(), result).unwrap();
@@ -804,9 +774,9 @@ mod tests {
             throughput: &app.throughput,
             stop: &app.stop,
             is_blocked: &|| false,
-            on_bytes: &|_| {},
         };
-        let result = serve_file(&write_only, 6, (0, 5), &mut writer, &ctx);
+        let plan = RangePlan::new((0, 5), 6).unwrap();
+        let result = serve_file(&write_only, plan, &mut writer, &ctx);
         let mut access = AccessLog::new(&app, Kind::Movies, "film.mkv", 0);
         finish_range(&mut access, refused.get(), send_failed.get(), result).unwrap_err();
         assert_eq!(access.result.as_str(), "read_error");

@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use kino_donor::serve::command::{Command, WireError, parse};
 use kino_donor::serve::permits::Permits;
-use kino_donor::serve::range::{RangeCtx, RangeOutcome, serve_file};
+use kino_donor::serve::range::{RangeCtx, RangeOutcome, RangePlan, serve_file};
 use kino_donor::serve::ratelimit::{RateLimiter, Throughput};
 use kino_donor::shutdown::Stop;
 use kino_donor::types::Kind;
@@ -33,17 +33,20 @@ fn serve_bytes(data: &[u8], range: (u64, u64)) -> (Vec<u8>, RangeOutcome) {
     let throughput = Throughput::new();
     let stop = Stop::new();
     let is_blocked = || false;
-    let on_bytes = |_| {};
     let ctx = RangeCtx {
         limiter: &limiter,
         throughput: &throughput,
         stop: &stop,
         is_blocked: &is_blocked,
-        on_bytes: &on_bytes,
     };
     let mut output = Vec::new();
-    let outcome = serve_file(&file, data.len() as u64, range, &mut output, &ctx).unwrap();
+    let plan = RangePlan::new(range, data.len() as u64).unwrap();
+    let outcome = serve_file(&file, plan, &mut output, &ctx).unwrap();
     (output, outcome)
+}
+
+fn whole(size: usize) -> RangePlan {
+    RangePlan::new((0, size as u64 - 1), size as u64).unwrap()
 }
 
 fn split_header(output: &[u8]) -> (Value, &[u8]) {
@@ -81,6 +84,25 @@ impl Write for FailSecondChunkWriter {
             )),
             _ => Ok(buf.len()),
         }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct WatchedWriter<F> {
+    sent: Vec<u8>,
+    on_chunk: F,
+}
+
+impl<F: FnMut()> Write for WatchedWriter<F> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if !self.sent.is_empty() {
+            (self.on_chunk)();
+        }
+        self.sent.extend_from_slice(buf);
+        Ok(buf.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -229,19 +251,25 @@ fn serve_range_boundaries_and_clamping() {
 }
 
 #[test]
-fn serve_range_error_replies() {
-    let (output, outcome) = serve_bytes(b"", (0, 0));
-    assert_eq!(output, b"{\"ok\": false, \"error\": \"empty_file\"}\n");
-    assert!(!outcome.complete);
-    let (output, outcome) = serve_bytes(b"abc", (3, 3));
+fn serve_range_errors() {
+    for (range, size, error) in [
+        ((0, 0), 0, WireError::EmptyFile),
+        ((3, 3), 3, WireError::RangeOutOfBounds),
+        ((u64::MAX, u64::MAX), u64::MAX, WireError::RangeOutOfBounds),
+        ((2, 1), 3, WireError::InvalidRange),
+    ] {
+        assert_eq!(
+            RangePlan::new(range, size),
+            Err(error),
+            "{range:?} of {size}"
+        );
+    }
+    let largest = RangePlan::new((0, u64::MAX), u64::MAX).unwrap();
+    let size = u64::MAX;
     assert_eq!(
-        output,
-        b"{\"ok\": false, \"error\": \"range_out_of_bounds\"}\n"
+        largest.header(),
+        format!("{{\"ok\": true, \"length\": {size}, \"total\": {size}}}\n")
     );
-    assert!(!outcome.complete);
-    let (output, outcome) = serve_bytes(b"abc", (2, 1));
-    assert_eq!(output, b"{\"ok\": false, \"error\": \"invalid_range\"}\n");
-    assert!(!outcome.complete);
 }
 
 #[test]
@@ -260,23 +288,14 @@ fn serve_range_shrinking_file_has_no_padding() {
     let throughput = Throughput::new();
     let stop = Stop::new();
     let is_blocked = || false;
-    let on_bytes = |_| {};
     let ctx = RangeCtx {
         limiter: &limiter,
         throughput: &throughput,
         stop: &stop,
         is_blocked: &is_blocked,
-        on_bytes: &on_bytes,
     };
     let mut output = Vec::new();
-    let outcome = serve_file(
-        &file,
-        original.len() as u64,
-        (0, original.len() as u64 - 1),
-        &mut output,
-        &ctx,
-    )
-    .unwrap();
+    let outcome = serve_file(&file, whole(original.len()), &mut output, &ctx).unwrap();
     let (header, payload) = split_header(&output);
     assert_eq!(
         header.get("length").and_then(Value::as_u64),
@@ -298,16 +317,14 @@ fn serve_range_checks_blocked_before_first_chunk() {
     let stop = Stop::new();
     let blocked = AtomicBool::new(true);
     let is_blocked = || blocked.load(Ordering::SeqCst);
-    let on_bytes = |_| {};
     let ctx = RangeCtx {
         limiter: &limiter,
         throughput: &throughput,
         stop: &stop,
         is_blocked: &is_blocked,
-        on_bytes: &on_bytes,
     };
     let mut output = Vec::new();
-    let outcome = serve_file(&file, 3, (0, 2), &mut output, &ctx).unwrap();
+    let outcome = serve_file(&file, whole(3), &mut output, &ctx).unwrap();
     let (_, payload) = split_header(&output);
     assert!(payload.is_empty());
     assert_eq!(outcome.sent, 0);
@@ -315,7 +332,7 @@ fn serve_range_checks_blocked_before_first_chunk() {
 }
 
 #[test]
-fn serve_range_blocked_from_on_bytes_sends_one_chunk() {
+fn serve_range_blocked_during_a_chunk_sends_one_chunk() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("movie.mkv");
     let data = vec![0x5a; 3 * 256 * 1024];
@@ -326,36 +343,25 @@ fn serve_range_blocked_from_on_bytes_sends_one_chunk() {
     let stop = Stop::new();
     let blocked = AtomicBool::new(false);
     let is_blocked = || blocked.load(Ordering::SeqCst);
-    let counted = AtomicU64::new(0);
-    let on_bytes = |bytes| {
-        counted.fetch_add(bytes, Ordering::SeqCst);
-        blocked.store(true, Ordering::SeqCst);
-    };
     let ctx = RangeCtx {
         limiter: &limiter,
         throughput: &throughput,
         stop: &stop,
         is_blocked: &is_blocked,
-        on_bytes: &on_bytes,
     };
-    let mut output = Vec::new();
-    let outcome = serve_file(
-        &file,
-        data.len() as u64,
-        (0, data.len() as u64 - 1),
-        &mut output,
-        &ctx,
-    )
-    .unwrap();
-    let (_, payload) = split_header(&output);
+    let mut output = WatchedWriter {
+        sent: Vec::new(),
+        on_chunk: || blocked.store(true, Ordering::SeqCst),
+    };
+    let outcome = serve_file(&file, whole(data.len()), &mut output, &ctx).unwrap();
+    let (_, payload) = split_header(&output.sent);
     assert_eq!(payload.len(), 256 * 1024);
     assert_eq!(outcome.sent, 256 * 1024);
-    assert_eq!(counted.load(Ordering::SeqCst), 256 * 1024);
     assert!(!outcome.complete);
 }
 
 #[test]
-fn serve_range_stop_from_on_bytes_sends_one_chunk() {
+fn serve_range_stopped_during_a_chunk_sends_one_chunk() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("movie.mkv");
     let data = vec![0x5a; 3 * 256 * 1024];
@@ -365,37 +371,26 @@ fn serve_range_stop_from_on_bytes_sends_one_chunk() {
     let throughput = Throughput::new();
     let stop = Stop::new();
     let is_blocked = || false;
-    let counted = AtomicU64::new(0);
-    let on_bytes = |bytes| {
-        counted.fetch_add(bytes, Ordering::SeqCst);
-        stop.request();
-    };
     let ctx = RangeCtx {
         limiter: &limiter,
         throughput: &throughput,
         stop: &stop,
         is_blocked: &is_blocked,
-        on_bytes: &on_bytes,
     };
-    let mut output = Vec::new();
-    let outcome = serve_file(
-        &file,
-        data.len() as u64,
-        (0, data.len() as u64 - 1),
-        &mut output,
-        &ctx,
-    )
-    .unwrap();
-    let (_, payload) = split_header(&output);
+    let mut output = WatchedWriter {
+        sent: Vec::new(),
+        on_chunk: || stop.request(),
+    };
+    let outcome = serve_file(&file, whole(data.len()), &mut output, &ctx).unwrap();
+    let (_, payload) = split_header(&output.sent);
     assert_eq!(payload.len(), 256 * 1024);
     assert_eq!(outcome.sent, 256 * 1024);
-    assert_eq!(counted.load(Ordering::SeqCst), 256 * 1024);
     assert!(stop.is_set());
     assert!(!outcome.complete);
 }
 
 #[test]
-fn serve_range_write_failure_counts_two_chunks() {
+fn serve_range_ends_at_a_write_failure() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("movie.mkv");
     let data = vec![0x5a; 3 * 256 * 1024];
@@ -405,28 +400,16 @@ fn serve_range_write_failure_counts_two_chunks() {
     let throughput = Throughput::new();
     let stop = Stop::new();
     let is_blocked = || false;
-    let counted = AtomicU64::new(0);
-    let on_bytes = |bytes| {
-        counted.fetch_add(bytes, Ordering::SeqCst);
-    };
     let ctx = RangeCtx {
         limiter: &limiter,
         throughput: &throughput,
         stop: &stop,
         is_blocked: &is_blocked,
-        on_bytes: &on_bytes,
     };
     let mut output = FailSecondChunkWriter { writes: 0 };
-    let result = serve_file(
-        &file,
-        data.len() as u64,
-        (0, data.len() as u64 - 1),
-        &mut output,
-        &ctx,
-    );
+    let result = serve_file(&file, whole(data.len()), &mut output, &ctx);
     let error = result.unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
-    assert_eq!(counted.load(Ordering::SeqCst), 2 * 256 * 1024);
     assert_eq!(output.writes, 4);
 }
 
@@ -441,23 +424,14 @@ fn serve_range_records_observed_throughput() {
     let throughput = Throughput::new();
     let stop = Stop::new();
     let is_blocked = || false;
-    let on_bytes = |_| {};
     let ctx = RangeCtx {
         limiter: &limiter,
         throughput: &throughput,
         stop: &stop,
         is_blocked: &is_blocked,
-        on_bytes: &on_bytes,
     };
     let mut output = SlowWriter(Vec::new());
-    let outcome = serve_file(
-        &file,
-        data.len() as u64,
-        (0, data.len() as u64 - 1),
-        &mut output,
-        &ctx,
-    )
-    .unwrap();
+    let outcome = serve_file(&file, whole(data.len()), &mut output, &ctx).unwrap();
     assert!(outcome.complete);
     assert_eq!(outcome.sent, data.len() as u64);
     assert!(throughput.observed_mbps().is_some());
