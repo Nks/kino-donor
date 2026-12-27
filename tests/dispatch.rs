@@ -7,18 +7,24 @@
     clippy::unimplemented
 )]
 
+mod common;
+
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
+use std::io::{self, ErrorKind, Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::Command;
-use std::sync::{Mutex, Once};
-use std::time::Duration;
+use std::sync::{Mutex, MutexGuard, Once, mpsc};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use kino_donor::app::App;
 use kino_donor::catalog::index::{Entry, Index};
 use kino_donor::config::Config;
+use kino_donor::hub::tunnel::{TlsSetup, Tunnel, connect_with_timeouts};
 use kino_donor::serve::handle_line;
 use kino_donor::types::{Kind, Verdict};
 use serde_json::Value;
@@ -789,6 +795,194 @@ fn dispatch_access_log_quotes_paths_with_spaces() {
     assert_eq!(records.len(), 1);
     assert!(records[0].contains("path=\"x bytes=0 result=busy.mkv\""));
     assert!(records[0].contains("result=busy"));
+}
+
+const LONG_FILM_BYTES: u64 = 64 * 1024 * 1024;
+
+type HubStream = rustls::StreamOwned<rustls::ServerConnection, TcpStream>;
+
+struct FailingWriter<F>(F);
+
+impl<F: FnMut() -> io::Error> Write for FailingWriter<F> {
+    fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+        Err((self.0)())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Err((self.0)())
+    }
+}
+
+fn capture_access() -> MutexGuard<'static, ()> {
+    let guard = ACCESS_LOG_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    install_capture_logger();
+    take_access_records();
+    guard
+}
+
+fn failed_access(app: &App, out: &mut dyn Write, command: &[u8]) -> (ErrorKind, String) {
+    let error = handle_line(app, out, command, &|_| {}).unwrap_err();
+    let records = take_access_records();
+    assert_eq!(records.len(), 1, "{records:?}");
+    let (_, result) = records[0].rsplit_once(" result=").unwrap();
+    (error.kind(), result.to_owned())
+}
+
+fn long_film_app(temp: &TempDir) -> App {
+    let app = single_file_app(temp, "movie.mkv", b"abcdef".to_vec(), true, None);
+    fs::File::options()
+        .write(true)
+        .open(temp.path().join("movies/movie.mkv"))
+        .unwrap()
+        .set_len(LONG_FILM_BYTES)
+        .unwrap();
+    app
+}
+
+fn open_tunnel(
+    write_timeout: Duration,
+    hub: impl FnOnce(HubStream) + Send + 'static,
+) -> (Tunnel, JoinHandle<()>) {
+    let cert = common::make_cert();
+    let server = common::server_config(&cert);
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let config = common::make_config(&cert, listener.local_addr().unwrap().port());
+    let hub = std::thread::spawn(move || {
+        let (socket, _) = listener.accept().unwrap();
+        socket2::SockRef::from(&socket)
+            .set_recv_buffer_size(4096)
+            .unwrap();
+        let connection = rustls::ServerConnection::new(server).unwrap();
+        let mut stream = HubStream::new(connection, socket);
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            stream.read_exact(&mut byte).unwrap();
+            head.extend(byte);
+        }
+        stream
+            .write_all(b"HTTP/1.1 101 Switching Protocols\r\n\r\n")
+            .unwrap();
+        stream.flush().unwrap();
+        hub(stream);
+    });
+    let tunnel = connect_with_timeouts(
+        &config,
+        &TlsSetup::new(&config).unwrap(),
+        Instant::now() + Duration::from_secs(10),
+        write_timeout,
+    )
+    .unwrap();
+    (tunnel, hub)
+}
+
+#[test]
+fn dispatch_access_log_says_that_the_hub_closed_a_running_range() {
+    let _guard = capture_access();
+    let temp = tempfile::tempdir().unwrap();
+    let app = long_film_app(&temp);
+    let (mut tunnel, hub) = open_tunnel(Duration::from_secs(30), |mut stream| {
+        stream.read_exact(&mut vec![0; 300_000]).unwrap();
+    });
+    let command = range_command("movie.mkv", 0, LONG_FILM_BYTES - 1);
+    let (kind, result) = failed_access(&app, &mut tunnel, &command);
+    hub.join().unwrap();
+    assert_eq!(result, "closed_by_hub", "{kind:?}");
+}
+
+#[test]
+fn dispatch_access_log_does_not_take_a_hanging_hub_for_a_closed_one() {
+    let _guard = capture_access();
+    let temp = tempfile::tempdir().unwrap();
+    let app = long_film_app(&temp);
+    let (release, wait) = mpsc::channel::<()>();
+    let (mut tunnel, hub) = open_tunnel(Duration::from_millis(200), move |_stream| {
+        let _ = wait.recv();
+    });
+    let command = range_command("movie.mkv", 0, LONG_FILM_BYTES - 1);
+    let (kind, result) = failed_access(&app, &mut tunnel, &command);
+    drop(release);
+    hub.join().unwrap();
+    assert_eq!(result, "send_error", "{kind:?}");
+}
+
+#[test]
+fn dispatch_access_log_keeps_stopped_when_the_agent_closes_the_tunnel() {
+    let _guard = capture_access();
+    let temp = tempfile::tempdir().unwrap();
+    let app = long_film_app(&temp);
+    let (release, wait) = mpsc::channel::<()>();
+    let (mut tunnel, hub) = open_tunnel(Duration::from_secs(30), move |_stream| {
+        let _ = wait.recv();
+    });
+    let closer = tunnel.closer();
+    let command = range_command("movie.mkv", 0, LONG_FILM_BYTES - 1);
+    let (kind, result) = std::thread::scope(|scope| {
+        let transfer = scope.spawn(|| failed_access(&app, &mut tunnel, &command));
+        let mut sent = 0;
+        while sent == 0 || sent != app.usage.snapshot().day_bytes {
+            sent = app.usage.snapshot().day_bytes;
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        app.stop.request();
+        closer.close();
+        transfer.join().unwrap()
+    });
+    drop(release);
+    hub.join().unwrap();
+    assert_eq!(result, "stopped", "{kind:?}");
+}
+
+#[test]
+fn dispatch_access_log_names_the_cause_of_a_failed_send() {
+    let _guard = capture_access();
+    let temp = tempfile::tempdir().unwrap();
+    let app = single_file_app(&temp, "movie.mkv", b"abcdef".to_vec(), true, None);
+    for command in [range_command("movie.mkv", 0, 5), subs_command("movie.mkv")] {
+        for (kind, expected) in [
+            (ErrorKind::BrokenPipe, "closed_by_hub"),
+            (ErrorKind::ConnectionReset, "closed_by_hub"),
+            (ErrorKind::ConnectionAborted, "closed_by_hub"),
+            (ErrorKind::UnexpectedEof, "closed_by_hub"),
+            (ErrorKind::NotConnected, "closed_by_hub"),
+            (ErrorKind::WriteZero, "closed_by_hub"),
+            (ErrorKind::WouldBlock, "send_error"),
+            (ErrorKind::TimedOut, "send_error"),
+            (ErrorKind::Other, "send_error"),
+        ] {
+            let mut out = FailingWriter(|| kind.into());
+            assert_eq!(
+                failed_access(&app, &mut out, &command),
+                (kind, expected.to_owned())
+            );
+        }
+    }
+}
+
+#[test]
+fn dispatch_access_log_keeps_stopped_for_a_send_that_fails_at_a_stop_or_pause() {
+    let _guard = capture_access();
+    let stop = |app: &App| app.stop.request();
+    let pause = |app: &App| {
+        fs::write(app.cfg.state_dir.join("paused"), b"").unwrap();
+        app.usage.tick();
+    };
+    for end in [&stop as &dyn Fn(&App), &pause] {
+        for command in [range_command("movie.mkv", 0, 5), subs_command("movie.mkv")] {
+            let temp = tempfile::tempdir().unwrap();
+            let app = single_file_app(&temp, "movie.mkv", b"abcdef".to_vec(), true, None);
+            let mut out = FailingWriter(|| {
+                end(&app);
+                ErrorKind::BrokenPipe.into()
+            });
+            assert_eq!(
+                failed_access(&app, &mut out, &command),
+                (ErrorKind::BrokenPipe, "stopped".to_owned())
+            );
+        }
+    }
 }
 
 #[test]

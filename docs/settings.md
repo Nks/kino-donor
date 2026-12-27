@@ -132,6 +132,8 @@ All waits have a random part, so that not all donors come back at the same momen
 | `PROBE_CACHE` | none | Old setting. Its folder is used when `STATE_DIR` is not set. |
 | `ALLOWLIST_CACHE` | none | Old setting, ignored. |
 
+In the access log, `closed_by_hub` is normal: players close the connection when they jump. `read_error` means that the disk could not read the film.
+
 ## States in stats
 
 | State | Meaning |

@@ -162,6 +162,7 @@ fn handle_range(
     }
     let written = Cell::new(0_u64);
     let refused = Cell::new(false);
+    let send_failed = Cell::new(false);
     let _ = app.limiter.consume(header.len(), &app.stop);
     if inactive(app) {
         access.result = AccessResult::Stopped;
@@ -181,6 +182,7 @@ fn handle_range(
         out,
         written: &written,
         refused: &refused,
+        send_failed: &send_failed,
     };
     let result = serve_file(
         &prepared.opened.file,
@@ -190,12 +192,13 @@ fn handle_range(
         &ctx,
     );
     access.bytes = written.get();
-    finish_range(&mut access, refused.get(), result)
+    finish_range(&mut access, refused.get(), send_failed.get(), result)
 }
 
 fn finish_range(
     access: &mut AccessLog<'_>,
     refused: bool,
+    send_failed: bool,
     result: io::Result<RangeOutcome>,
 ) -> io::Result<()> {
     if refused {
@@ -214,7 +217,11 @@ fn finish_range(
             Ok(())
         }
         Err(error) => {
-            access.result = AccessResult::IoError;
+            access.result = if send_failed {
+                AccessResult::of_failed_send(access.app, &error)
+            } else {
+                AccessResult::ReadError
+            };
             Err(error)
         }
     }
@@ -247,6 +254,7 @@ struct RangeWriter<'a, 'b, 'c> {
     out: &'b mut dyn Write,
     written: &'c Cell<u64>,
     refused: &'c Cell<bool>,
+    send_failed: &'c Cell<bool>,
 }
 
 impl Write for RangeWriter<'_, '_, '_> {
@@ -263,11 +271,13 @@ impl Write for RangeWriter<'_, '_, '_> {
         let count = u64::try_from(buf.len()).map_err(io::Error::other)?;
         self.app.usage.add(count);
         self.written.set(self.written.get().saturating_add(count));
-        self.out.write_all(buf)
+        self.out
+            .write_all(buf)
+            .inspect_err(|_| self.send_failed.set(true))
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.out.flush()
+        self.out.flush().inspect_err(|_| self.send_failed.set(true))
     }
 }
 
@@ -471,7 +481,7 @@ fn finish_counted(
     match result {
         Ok(()) => Ok(()),
         Err(error) => {
-            access.result = AccessResult::IoError;
+            access.result = AccessResult::of_failed_send(access.app, &error);
             Err(error)
         }
     }
@@ -482,18 +492,37 @@ enum AccessResult {
     Ok,
     Stopped,
     Incomplete,
-    IoError,
+    ClosedByHub,
+    ReadError,
+    SendError,
     Refused(WireError),
     Subtitles(&'static str),
 }
 
 impl AccessResult {
+    fn of_failed_send(app: &App, error: &io::Error) -> Self {
+        if inactive(app) {
+            return Self::Stopped;
+        }
+        match error.kind() {
+            io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::NotConnected
+            | io::ErrorKind::WriteZero => Self::ClosedByHub,
+            _ => Self::SendError,
+        }
+    }
+
     const fn as_str(self) -> &'static str {
         match self {
             Self::Ok => "ok",
             Self::Stopped => "stopped",
             Self::Incomplete => "incomplete",
-            Self::IoError => "io_error",
+            Self::ClosedByHub => "closed_by_hub",
+            Self::ReadError => "read_error",
+            Self::SendError => "send_error",
             Self::Refused(error) => error.as_str(),
             Self::Subtitles(error) => error,
         }
@@ -779,11 +808,13 @@ mod tests {
         let mut out = Vec::new();
         let written = Cell::new(0_u64);
         let refused = Cell::new(false);
+        let send_failed = Cell::new(false);
         let mut writer = RangeWriter {
             app: &app,
             out: &mut out,
             written: &written,
             refused: &refused,
+            send_failed: &send_failed,
         };
         let ctx = RangeCtx {
             limiter: &app.limiter,
@@ -795,10 +826,42 @@ mod tests {
         let result = serve_file(&File::open(&film).unwrap(), 6, (0, 5), &mut writer, &ctx);
         assert!(result.is_err());
         let mut access = AccessLog::new(&app, Kind::Movies, "film.mkv", 0);
-        finish_range(&mut access, refused.get(), result).unwrap();
+        finish_range(&mut access, refused.get(), send_failed.get(), result).unwrap();
         assert_eq!(access.result, AccessResult::Stopped);
         assert_eq!(written.get(), 0);
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn a_film_that_cannot_be_read_is_logged_as_a_read_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let app = app(temp.path());
+        let film = temp.path().join("film.mkv");
+        std::fs::write(&film, b"abcdef").unwrap();
+        let write_only = File::options().write(true).open(&film).unwrap();
+        let mut out = Vec::new();
+        let written = Cell::new(0_u64);
+        let refused = Cell::new(false);
+        let send_failed = Cell::new(false);
+        let mut writer = RangeWriter {
+            app: &app,
+            out: &mut out,
+            written: &written,
+            refused: &refused,
+            send_failed: &send_failed,
+        };
+        let ctx = RangeCtx {
+            limiter: &app.limiter,
+            throughput: &app.throughput,
+            stop: &app.stop,
+            is_blocked: &|| false,
+            on_bytes: &|_| {},
+        };
+        let result = serve_file(&write_only, 6, (0, 5), &mut writer, &ctx);
+        let mut access = AccessLog::new(&app, Kind::Movies, "film.mkv", 0);
+        finish_range(&mut access, refused.get(), send_failed.get(), result).unwrap_err();
+        assert_eq!(access.result.as_str(), "read_error");
+        assert!(out.ends_with(b"\n"));
     }
 
     #[test]
