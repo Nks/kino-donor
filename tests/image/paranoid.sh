@@ -111,11 +111,16 @@ check docker-socket 1 '^FAIL .*a socket of Docker' 'volumes: ["tv:/run/docker.so
 check no-landlock 1 '^FAIL .*Landlock' 'environment: {LANDLOCK: "off"}'
 check database 0 '^WARNING .*password hashes' '{environment: {PLEX_DB: /plex/a.db}, volumes: ["tv:/plex:ro"]}'
 
-stopped=$(timeout 45 docker --context "$context" wait "$agent" || true)
-if [ "$stopped" = 1 ]; then
+stopped=
+for _ in $(seq 45); do
+  stopped=$(docker --context "$context" inspect --format '{{.State.Status}} {{.State.ExitCode}}' "$agent")
+  [ "${stopped%% *}" = exited ] && break
+  sleep 1
+done
+if [ "$stopped" = 'exited 1' ]; then
   printf 'PASS agent stops when it gets a second network\n'
 else
-  printf 'FAIL agent with a second network: exit %s\n' "${stopped:-none}"
+  printf 'FAIL agent with a second network: %s\n' "$stopped"
   docker --context "$context" logs "$agent" 2>&1 | tail -n 20
   failed=1
 fi
