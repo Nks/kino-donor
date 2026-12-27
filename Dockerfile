@@ -1,5 +1,7 @@
 FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS ffmpeg
 
+SHELL ["/bin/ash", "-o", "pipefail", "-c"]
+
 # ffmpeg.org publishes PGP signatures only; the 9.1 tarball was verified
 # against the FFmpeg release signing key
 # (FCF9 86EA 15E6 E293 A564 4F10 B432 2F04 D676 58D8) before pinning this hash.
@@ -64,6 +66,8 @@ RUN sh /tests/ffmpeg-corpus.sh
 # Build natively for each target platform. Alpine's host target is the
 # corresponding musl target and links the final binary statically.
 FROM rust:1.100.1-alpine@sha256:1906bb6dd3d6de828a5b0707f06fb35c1f1de4e79c3bceb0193df54e7caa6d32 AS rust
+
+SHELL ["/bin/ash", "-o", "pipefail", "-c"]
 
 ENV CARGO_TARGET_DIR=/target
 
