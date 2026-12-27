@@ -25,7 +25,6 @@ const REAP_WAIT: Duration = Duration::from_secs(3);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
     pub memory_mb: u64,
-    pub cpu_seconds: Option<u64>,
     pub file_size_bytes: u64,
     pub max_open_files: u32,
 }
@@ -34,7 +33,6 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             memory_mb: 512,
-            cpu_seconds: None,
             file_size_bytes: 6 * 1024 * 1024,
             max_open_files: 64,
         }
@@ -124,10 +122,6 @@ pub fn run(
     let deadline = Instant::now()
         .checked_add(spec.timeout)
         .unwrap_or_else(Instant::now);
-    let cpu_seconds = spec
-        .limits
-        .cpu_seconds
-        .unwrap_or_else(|| spec.timeout.as_secs().max(1));
     let mut mark = [0u8; 16];
     if rustix::rand::getrandom(&mut mark, GetRandomFlags::empty()) != Ok(mark.len()) {
         return Err(ChildError::Spawn);
@@ -142,7 +136,7 @@ pub fn run(
     cmd.arg("--memory-mb");
     cmd.arg(spec.limits.memory_mb.to_string());
     cmd.arg("--cpu-seconds");
-    cmd.arg(cpu_seconds.to_string());
+    cmd.arg(spec.timeout.as_secs().max(1).to_string());
     cmd.arg("--file-size-bytes");
     cmd.arg(spec.limits.file_size_bytes.to_string());
     cmd.arg("--nofile");
@@ -280,7 +274,6 @@ fn enter(args: &[OsString]) -> Result<Infallible, String> {
         mut memory_mb,
         mut file_size_bytes,
         mut max_open_files,
-        ..
     } = Limits::default();
     let mut cpu_seconds: u64 = 20;
     let mut parent_pid: Option<i32> = None;
