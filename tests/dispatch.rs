@@ -705,6 +705,99 @@ fn dispatch_a_system_error_is_refused_and_its_cause_is_logged() {
     assert!(warnings("../../outside.mkv").is_empty());
 }
 
+fn sidecar_texts(app: &App, film: &str) -> Vec<String> {
+    let mut output = Vec::new();
+    handle_line(app, &mut output, &subs_command(film), &|_| {}).unwrap();
+    let reply: Value = serde_json::from_slice(&output).unwrap();
+    let mut texts: Vec<String> = reply["tracks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|track| {
+            STANDARD
+                .decode(track["data_b64"].as_str().unwrap())
+                .unwrap()
+        })
+        .map(|data| String::from_utf8(data).unwrap())
+        .collect();
+    texts.sort();
+    texts
+}
+
+#[test]
+fn dispatch_a_hidden_subtitle_of_the_film_is_never_read() {
+    let temp = tempfile::tempdir().unwrap();
+    let app = single_file_app(&temp, "Film/film.mkv", b"abcdef".to_vec(), false, None);
+    let movies = temp.path().join("movies");
+    let link = std::os::unix::fs::symlink::<&str, std::path::PathBuf>;
+    fs::write(movies.join("Film/other.mkv"), b"other").unwrap();
+    for (path, text) in [
+        ("Film/film.en.srt", "beside"),
+        ("pool/linked.srt", "linked"),
+        ("Film/Subs/film.fr.srt", "folder"),
+        ("store/film.it.srt", "linked folder"),
+    ] {
+        fs::create_dir_all(movies.join(path).parent().unwrap()).unwrap();
+        fs::write(movies.join(path), text).unwrap();
+    }
+    link("../pool/linked.srt", movies.join("Film/film.ru.srt")).unwrap();
+    link("../store", movies.join("Film/Sub")).unwrap();
+    let all = ["beside", "folder", "linked", "linked folder"];
+    assert_eq!(sidecar_texts(&app, "Film/film.mkv"), all);
+    for (ignore, rule, hidden) in [
+        (".kinoignore", "film.en.srt", "beside"),
+        ("Film/.kinoignore", "/film.en.srt", "beside"),
+        (".kinoignore", "film.ru.srt", "linked"),
+        (".kinoignore", "/pool/linked.srt", "linked"),
+        (".kinoignore", "pool/", "linked"),
+        ("pool/.kinoignore", "", "linked"),
+        (".kinoignore", "film.fr.srt", "folder"),
+        (".kinoignore", "/Film/Subs/", "folder"),
+        ("Film/Subs/.kinoignore", "", "folder"),
+        ("Film/.kinoignore", "/Sub/film.it.srt", "linked folder"),
+        ("Film/.kinoignore", "/Sub/", "linked folder"),
+        (".kinoignore", "/store/film.it.srt", "linked folder"),
+        (".kinoignore", "store/", "linked folder"),
+        ("store/.kinoignore", "", "linked folder"),
+    ] {
+        fs::write(movies.join(ignore), rule).unwrap();
+        let left: Vec<_> = all.into_iter().filter(|text| *text != hidden).collect();
+        assert_eq!(
+            sidecar_texts(&app, "Film/film.mkv"),
+            left,
+            "{ignore}: {rule}"
+        );
+        fs::remove_file(movies.join(ignore)).unwrap();
+    }
+    drop(app);
+    for (rules, left) in [
+        ("film.en.srt,Subs", &["linked", "linked folder"][..]),
+        ("pool,store", &["beside", "folder"][..]),
+    ] {
+        let app = build_app(
+            &movies,
+            &temp.path().join("tv"),
+            temp.path(),
+            rules,
+            false,
+            None,
+        );
+        let mut index = Index::new();
+        index.insert(
+            Kind::Movies,
+            "Film/film.mkv",
+            Entry {
+                size: 6,
+                mtime_ns: 0,
+                offset: 0,
+                probe_failed: false,
+            },
+        );
+        app.index.store(index);
+        assert_eq!(sidecar_texts(&app, "Film/film.mkv"), left, "{rules}");
+    }
+}
+
 #[test]
 fn dispatch_failed_subtitle_send_counts_only_accepted_bytes() {
     let temp = tempfile::tempdir().unwrap();

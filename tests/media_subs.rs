@@ -848,13 +848,70 @@ fn directory_listing_has_no_entry_limit() {
     let reply = extract(&ctx, &root, "Film.mp4", MAX_SUB_TRACK_BYTES).unwrap();
     assert!(reply.ok, "{reply:?}");
     assert_eq!(irrelevant_calls.load(Ordering::Relaxed), 0);
-    assert_eq!(subtitle_calls.load(Ordering::Relaxed), 3_001);
+    assert_eq!(subtitle_calls.load(Ordering::Relaxed), 1);
     assert!(
         reply.tracks.iter().any(|track| {
             track.source == "external" && track.title == "ru" && track.lang == "ru"
         })
     );
     assert_temp_empty(scratch.path());
+}
+
+#[test]
+fn a_stop_ends_the_checks_of_a_long_folder() {
+    let library = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    std::fs::write(library.path().join("Film.mkv"), b"not media").unwrap();
+    for index in 0..300 {
+        std::fs::write(library.path().join(format!("Film.{index}.srt")), b"x").unwrap();
+    }
+    let root = MediaRoot::open(Kind::Movies, library.path()).unwrap();
+    let config = test_config(scratch.path());
+    let stop = Stop::new();
+    let failures = FailureMemory::new();
+    let checks = AtomicUsize::new(0);
+    let is_excluded = |rel: &str, _: bool| {
+        if rel.ends_with(".srt") {
+            checks.fetch_add(1, Ordering::Relaxed);
+            stop.request();
+        }
+        false
+    };
+    let ctx = SubsCtx {
+        config: &config,
+        is_stopped: &|| stop.is_set(),
+        failures: &failures,
+        is_excluded: &is_excluded,
+    };
+    let result = extract(&ctx, &root, "Film.mkv", MAX_SUB_TRACK_BYTES);
+    assert!(matches!(result, Err(SubsError::Stopped)), "{result:?}");
+    assert_eq!(checks.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn a_broken_subtitle_link_is_logged_only_for_its_own_film() {
+    keep_warnings();
+    let library = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    for film in ["own-film", "foreign-film"] {
+        std::fs::write(library.path().join(format!("{film}.mkv")), b"not media").unwrap();
+        for name in [format!("{film}.srt"), format!("{film}.a\\b.srt")] {
+            std::os::unix::fs::symlink("missing.srt", library.path().join(name)).unwrap();
+        }
+    }
+    let root = MediaRoot::open(Kind::Movies, library.path()).unwrap();
+    let config = test_config(scratch.path());
+    let failures = FailureMemory::new();
+    let ctx = SubsCtx {
+        config: &config,
+        is_stopped: &|| false,
+        failures: &failures,
+        is_excluded: &|_, _| false,
+    };
+    let reply = extract(&ctx, &root, "own-film.mkv", MAX_SUB_TRACK_BYTES).unwrap();
+    assert!(reply.tracks.is_empty(), "{reply:?}");
+    assert_eq!(warnings_with("refused sidecar own-film").len(), 2);
+    assert_eq!(warnings_with("foreign-film"), Vec::<String>::new());
 }
 
 #[test]
