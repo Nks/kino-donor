@@ -19,12 +19,18 @@ use common::{
 };
 use kino_donor::config::Config;
 use kino_donor::hub::pool::{
-    BoolCallback, IdleCommand, PoolHandle, PoolPhase, PoolState, Supervisor, SupervisorCtx,
-    TunnelHandler, classify_idle_read,
+    BoolCallback, ConnectAttempt, IdleCommand, PoolHandle, PoolPhase, PoolState, Supervisor,
+    SupervisorCtx, TunnelHandler, classify_idle_read,
 };
 use kino_donor::hub::tunnel::{RefusedCommand, TlsSetup};
 use kino_donor::shutdown::Stop;
 use kino_donor::types::Verdict;
+
+const NOT_THE_PROBE: u64 = u64::MAX;
+
+fn try_start_connect(state: &mut PoolState, now: Instant) -> Option<ConnectAttempt> {
+    (state.wanted(now) > 0).then(|| state.start_connect(now))
+}
 
 #[test]
 fn pool_state_counts_a_batch_as_one_failure_and_probes_once() {
@@ -55,7 +61,7 @@ fn pool_state_counts_a_batch_as_one_failure_and_probes_once() {
 
     let probe_time = started + Duration::from_millis(101);
     assert_eq!(state.wanted(probe_time), 1);
-    let probe = state.try_start_connect(probe_time).unwrap();
+    let probe = try_start_connect(&mut state, probe_time).unwrap();
     assert!(probe.is_probe());
     assert!(state.connect_succeeded(probe_time, probe));
     assert_eq!(state.phase(probe_time), PoolPhase::Probing);
@@ -66,12 +72,54 @@ fn pool_state_counts_a_batch_as_one_failure_and_probes_once() {
         state.next_wake(probe_time),
         Some(probe_time + Duration::from_secs(5))
     );
-    state.command_received(probe_time);
+    state.command_received(probe_time, probe.id());
     assert_eq!(state.phase(probe_time), PoolPhase::Healthy);
     assert_eq!(state.failures(), 0);
     assert_eq!(state.idle(), 0);
     assert_eq!(state.active(), 1);
     assert_eq!(state.wanted(probe_time), 4);
+}
+
+#[test]
+fn pool_state_only_the_probe_itself_ends_a_recovery() {
+    let started = Instant::now();
+    let mut state = PoolState::new(
+        3,
+        Duration::from_millis(100),
+        Duration::from_secs(1),
+        Duration::from_secs(5),
+    );
+    let [used, lost, failed] = [started; 3].map(|at| state.start_connect(at));
+    assert!(state.connect_succeeded(started, used));
+    assert!(state.connect_succeeded(started, lost));
+    let retry = started + state.connect_failed(started, failed, 1.0);
+    let probe = state.start_connect(retry);
+    assert!(state.connect_succeeded(retry, probe));
+    assert!(!state.command_received(retry, used.id()));
+    assert!(!state.idle_lost(retry, lost.id(), OLD, 1.0));
+    assert_eq!(state.phase(retry), PoolPhase::Probing);
+    assert_eq!(state.wanted(retry), 0);
+    assert!(state.command_received(retry, probe.id()));
+    assert_eq!(state.phase(retry), PoolPhase::Healthy);
+}
+
+#[test]
+fn pool_state_probe_that_ends_early_proves_nothing_and_is_replaced() {
+    let started = Instant::now();
+    let mut state = PoolState::new(
+        3,
+        Duration::from_millis(100),
+        Duration::from_secs(1),
+        Duration::from_secs(5),
+    );
+    let failed = state.start_connect(started);
+    let retry = started + state.connect_failed(started, failed, 1.0);
+    let probe = state.start_connect(retry);
+    assert!(state.connect_succeeded(retry, probe));
+    assert_eq!(state.wanted(retry), 0);
+    assert!(!state.idle_ended(retry, probe.id()));
+    assert_eq!(state.phase(retry), PoolPhase::Probing);
+    assert_eq!(state.wanted(retry), 1);
 }
 
 #[test]
@@ -85,7 +133,7 @@ fn pool_state_exponential_delay_is_capped_and_factor_is_applied() {
     );
     let mut now = started;
     for number in 1..=10u32 {
-        let attempt = state.try_start_connect(now).unwrap();
+        let attempt = try_start_connect(&mut state, now).unwrap();
         let delay = state.connect_failed(now, attempt, 1.0);
         let exponent = (number - 1).min(8);
         let expected = Duration::from_millis(100)
@@ -120,9 +168,9 @@ fn pool_state_short_lived_probes_keep_exponential_backoff() {
     );
     let mut now = started;
     for expected in [1, 2, 4, 8, 16, 32, 60, 60] {
-        let attempt = state.try_start_connect(now).unwrap();
+        let attempt = try_start_connect(&mut state, now).unwrap();
         assert!(state.connect_succeeded(now, attempt));
-        state.idle_ended(now);
+        state.idle_ended(now, attempt.id());
         let delay = state.short_idle_failed(now, 1.0);
         assert_eq!(delay, Duration::from_secs(expected));
         now += delay;
@@ -139,21 +187,20 @@ fn pool_state_auth_pause_requires_a_successful_probe() {
         Duration::from_secs(1),
         Duration::from_millis(500),
     );
-    state.auth_rejected_with_jitter(started, 401, 0.0);
+    state.auth_rejected_with_jitter(started, 0.0);
     assert_eq!(state.phase(started), PoolPhase::AuthPaused);
-    assert_eq!(state.last_auth_code(), Some(401));
     assert_eq!(state.wanted(started), 0);
     assert_eq!(
         state.next_wake(started),
         Some(started + Duration::from_millis(500))
     );
-    assert!(state.try_start_connect(started).is_none());
+    assert!(try_start_connect(&mut state, started).is_none());
 
     let resumed = started + Duration::from_millis(100);
     state.auth_ok(resumed);
     assert_eq!(state.phase(resumed), PoolPhase::Probing);
     assert_eq!(state.wanted(resumed), 1);
-    let probe = state.try_start_connect(resumed).unwrap();
+    let probe = try_start_connect(&mut state, resumed).unwrap();
     assert!(probe.is_probe());
     assert!(state.connect_succeeded(resumed, probe));
     assert_eq!(state.phase(resumed), PoolPhase::Probing);
@@ -164,7 +211,7 @@ fn pool_state_auth_pause_requires_a_successful_probe() {
         state.next_wake(resumed),
         Some(resumed + Duration::from_secs(5))
     );
-    state.idle_ended(resumed + Duration::from_secs(5));
+    state.idle_ended(resumed + Duration::from_secs(5), probe.id());
     assert_eq!(state.phase(resumed), PoolPhase::Healthy);
     assert_eq!(state.failures(), 0);
     assert_eq!(state.idle(), 0);
@@ -181,13 +228,13 @@ fn pool_state_refusal_from_before_auth_ok_does_not_pause_again() {
         Duration::from_secs(300),
     );
     let [first, late] = [now; 2].map(|at| state.start_connect(at));
-    assert!(state.connect_auth_rejected_with_jitter(now, first, 401, 0.0));
+    assert!(state.connect_auth_rejected_with_jitter(now, first, 0.0));
     state.auth_ok(now);
-    assert!(!state.connect_auth_rejected_with_jitter(now, late, 401, 0.0));
+    assert!(!state.connect_auth_rejected_with_jitter(now, late, 0.0));
     assert_eq!(state.phase(now), PoolPhase::Probing);
     assert_eq!(state.wanted(now), 1);
     let probe = state.start_connect(now);
-    assert!(state.connect_auth_rejected_with_jitter(now, probe, 401, 0.0));
+    assert!(state.connect_auth_rejected_with_jitter(now, probe, 0.0));
     assert_eq!(state.phase(now), PoolPhase::AuthPaused);
 }
 
@@ -203,7 +250,7 @@ fn pool_state_refusal_counts_after_a_failure_of_another_connect() {
     let [failed, refused] = [now; 2].map(|at| state.start_connect(at));
     let _ = state.connect_failed(now, failed, 1.0);
     state.auth_ok(now);
-    assert!(state.connect_auth_rejected_with_jitter(now, refused, 401, 0.0));
+    assert!(state.connect_auth_rejected_with_jitter(now, refused, 0.0));
     assert_eq!(state.phase(now), PoolPhase::AuthPaused);
 }
 
@@ -220,7 +267,7 @@ fn pool_state_idle_end_is_not_a_failure_and_full_pool_has_no_timer() {
     assert!(state.connect_succeeded(started, attempt));
     assert_eq!(state.wanted(started), 0);
     assert_eq!(state.next_wake(started), None);
-    state.idle_ended(started + Duration::from_secs(260));
+    state.idle_ended(started + Duration::from_secs(260), NOT_THE_PROBE);
     assert_eq!(state.failures(), 0);
     assert_eq!(state.wanted(started + Duration::from_secs(260)), 1);
     assert_eq!(
@@ -245,7 +292,7 @@ fn pool_state_loss_waits_once_then_refills_with_recovery_gaps() {
     let lost_at = started + Duration::from_secs(5);
     for index in 0..8 {
         let at = lost_at + Duration::from_millis(index * 100);
-        state.idle_lost(at, OLD, if index == 0 { 0.5 } else { 1.0 });
+        state.idle_lost(at, NOT_THE_PROBE, OLD, if index == 0 { 0.5 } else { 1.0 });
     }
     assert_eq!(state.idle(), 0);
     assert_eq!(state.failures(), 0);
@@ -253,7 +300,7 @@ fn pool_state_loss_waits_once_then_refills_with_recovery_gaps() {
     let wake = lost_at + Duration::from_millis(1500);
     assert_eq!(state.next_wake(lost_at), Some(wake));
     assert_eq!(state.wanted(wake), 1);
-    let replacement = state.try_start_connect(wake).unwrap();
+    let replacement = try_start_connect(&mut state, wake).unwrap();
     assert!(state.connect_succeeded(wake, replacement));
     assert_eq!(state.idle(), 1);
     assert_eq!(state.wanted(wake), 7);
@@ -272,7 +319,7 @@ fn full_pool(pool_size: usize, backoff_max: Duration, now: Instant) -> PoolState
         Duration::from_secs(300),
     );
     for _ in 0..pool_size {
-        let attempt = state.try_start_connect(now).unwrap();
+        let attempt = try_start_connect(&mut state, now).unwrap();
         assert!(state.connect_succeeded(now, attempt));
     }
     state
@@ -288,16 +335,16 @@ fn pool_state_loss_holds_back_only_the_lost_tunnels() {
     let started = Instant::now();
     let mut state = full_pool(8, Duration::from_secs(60), started);
     let lost_at = started + Duration::from_secs(5);
-    state.idle_lost(lost_at, OLD, 1.0);
-    state.idle_lost(lost_at, OLD, 1.0);
+    state.idle_lost(lost_at, NOT_THE_PROBE, OLD, 1.0);
+    state.idle_lost(lost_at, NOT_THE_PROBE, OLD, 1.0);
     assert_eq!(state.wanted(lost_at), 0);
     for _ in 0..3 {
-        state.command_received(lost_at);
+        state.command_received(lost_at, NOT_THE_PROBE);
     }
     assert_eq!(state.wanted(lost_at), 3);
     assert_eq!(state.connect_gap(0.0), USED_GAP);
     for _ in 0..3 {
-        let attempt = state.try_start_connect(lost_at).unwrap();
+        let attempt = try_start_connect(&mut state, lost_at).unwrap();
         assert!(state.connect_succeeded(lost_at, attempt));
     }
     assert_eq!(state.idle(), 6);
@@ -305,26 +352,26 @@ fn pool_state_loss_holds_back_only_the_lost_tunnels() {
     let due = lost_at + Duration::from_secs(3);
     assert_eq!(state.next_wake(lost_at), Some(due));
 
-    let replacement = state.try_start_connect(due).unwrap();
-    assert!(state.try_start_connect(due).is_none());
-    state.command_received(due);
+    let replacement = try_start_connect(&mut state, due).unwrap();
+    assert!(try_start_connect(&mut state, due).is_none());
+    state.command_received(due, NOT_THE_PROBE);
     assert_eq!(state.wanted(due), 1);
-    let used = state.try_start_connect(due).unwrap();
+    let used = try_start_connect(&mut state, due).unwrap();
     assert!(state.connect_succeeded(due, used));
     assert_eq!(state.wanted(due), 0);
 
     assert!(state.connect_succeeded(due, replacement));
     assert_eq!(state.wanted(due), 1);
     assert_eq!(state.connect_gap(0.0), SPREAD_GAP);
-    state.command_received(due);
+    state.command_received(due, NOT_THE_PROBE);
     assert_eq!(state.wanted(due), 2);
     assert_eq!(state.connect_gap(0.0), USED_GAP);
 }
 
 fn lose_and_recover(state: &mut PoolState, now: Instant, lived: Duration) -> (Duration, Instant) {
-    state.idle_lost(now, lived, 1.0);
+    state.idle_lost(now, NOT_THE_PROBE, lived, 1.0);
     let due = state.next_wake(now).unwrap();
-    let attempt = state.try_start_connect(due).unwrap();
+    let attempt = try_start_connect(state, due).unwrap();
     assert!(state.connect_succeeded(due, attempt));
     (due - now, due)
 }
@@ -370,12 +417,12 @@ fn pool_state_old_loss_inside_a_window_resets_the_next_wait() {
     for _ in 0..4 {
         (_, now) = lose_and_recover(&mut state, now, YOUNG);
     }
-    state.idle_lost(now, YOUNG, 1.0);
+    state.idle_lost(now, NOT_THE_PROBE, YOUNG, 1.0);
     let due = state.next_wake(now).unwrap();
     assert_eq!(due - now, Duration::from_secs(48));
-    state.idle_lost(now, OLD, 1.0);
+    state.idle_lost(now, NOT_THE_PROBE, OLD, 1.0);
     assert_eq!(state.next_wake(now), Some(due));
-    let attempt = state.try_start_connect(due).unwrap();
+    let attempt = try_start_connect(&mut state, due).unwrap();
     assert!(state.connect_succeeded(due, attempt));
     let (wait, _) = lose_and_recover(&mut state, due, YOUNG);
     assert_eq!(wait, Duration::from_secs(6));
@@ -396,13 +443,13 @@ fn longest_wait_when_cut(cut: Duration, apart: Duration, rounds: usize) -> Durat
             .map(|wake| wake.max(now) + state.connect_gap(0.5));
         if let Some(at) = connect_at.filter(|at| cut_at.is_none_or(|cut_at| *at < cut_at)) {
             now = at;
-            let attempt = state.try_start_connect(now).unwrap();
+            let attempt = try_start_connect(&mut state, now).unwrap();
             assert!(state.connect_succeeded(now, attempt));
             opened.push_back(now);
         } else {
             now = cut_at.unwrap().max(now);
             opened.pop_front();
-            state.idle_lost(now, cut, 1.0);
+            state.idle_lost(now, NOT_THE_PROBE, cut, 1.0);
             longest = longest.max(state.next_wake(now).unwrap() - now);
             losses += 1;
         }
@@ -442,14 +489,14 @@ fn pool_state_own_idle_timeouts_are_replaced_with_spread_gaps() {
     let mut state = full_pool(8, Duration::from_secs(60), started);
     let ended = started + Duration::from_secs(260);
     for _ in 0..8 {
-        state.idle_ended(ended);
+        state.idle_ended(ended, NOT_THE_PROBE);
     }
     assert_eq!(state.failures(), 0);
     for left in (1..=8).rev() {
         assert_eq!(state.wanted(ended), left);
         assert_eq!(state.next_wake(ended), Some(ended));
         assert_eq!(state.connect_gap(0.0), SPREAD_GAP);
-        let _ = state.try_start_connect(ended).unwrap();
+        let _ = try_start_connect(&mut state, ended).unwrap();
     }
     assert_eq!(state.wanted(ended), 0);
 }
@@ -459,13 +506,13 @@ fn pool_state_loss_after_recovered_failures_doubles_the_wait() {
     let started = Instant::now();
     let mut state = full_pool(1, Duration::from_secs(60), started);
     let lost_at = started + Duration::from_secs(300);
-    state.idle_lost(lost_at, OLD, 0.0);
-    let attempt = state.try_start_connect(lost_at).unwrap();
+    state.idle_lost(lost_at, NOT_THE_PROBE, OLD, 0.0);
+    let attempt = try_start_connect(&mut state, lost_at).unwrap();
     let retry = lost_at + state.connect_failed(lost_at, attempt, 1.0);
-    let probe = state.try_start_connect(retry).unwrap();
+    let probe = try_start_connect(&mut state, retry).unwrap();
     assert!(state.connect_succeeded(retry, probe));
     let ended = retry + Duration::from_secs(5);
-    assert!(state.idle_lost(ended, Duration::from_secs(5), 1.0));
+    assert!(state.idle_lost(ended, probe.id(), Duration::from_secs(5), 1.0));
     assert_eq!(state.next_wake(ended), Some(ended + Duration::from_secs(6)));
 }
 
@@ -475,13 +522,13 @@ fn pool_state_cancelled_loss_connect_keeps_the_loss_open() {
     let mut state = full_pool(8, Duration::from_secs(60), started);
     let lost_at = started + Duration::from_secs(5);
     for _ in 0..8 {
-        state.idle_lost(lost_at, OLD, 0.0);
+        state.idle_lost(lost_at, NOT_THE_PROBE, OLD, 0.0);
     }
-    let cancelled = state.try_start_connect(lost_at).unwrap();
+    let cancelled = try_start_connect(&mut state, lost_at).unwrap();
     state.connect_cancelled(lost_at, cancelled);
     let resumed = lost_at + Duration::from_secs(60);
     assert_eq!(state.wanted(resumed), 1);
-    let attempt = state.try_start_connect(resumed).unwrap();
+    let attempt = try_start_connect(&mut state, resumed).unwrap();
     assert_eq!(state.wanted(resumed), 0);
     assert!(state.connect_succeeded(resumed, attempt));
     assert_eq!(state.wanted(resumed), 7);
@@ -492,16 +539,16 @@ fn pool_state_cancelled_loss_connect_keeps_the_loss_open() {
 fn pool_state_recovery_of_a_full_pool_leaves_no_spread_behind() {
     let started = Instant::now();
     let mut state = full_pool(4, Duration::from_secs(60), started);
-    state.auth_rejected_with_jitter(started, 401, 0.0);
+    state.auth_rejected_with_jitter(started, 0.0);
     let resumed = started + Duration::from_secs(300);
-    let probe = state.try_start_connect(resumed).unwrap();
+    let probe = try_start_connect(&mut state, resumed).unwrap();
     assert!(state.connect_succeeded(resumed, probe));
-    state.command_received(resumed);
+    state.command_received(resumed, probe.id());
     assert_eq!(state.phase(resumed), PoolPhase::Healthy);
     assert_eq!(state.wanted(resumed), 0);
     let later = resumed + Duration::from_secs(3600);
     for used in 1..=3 {
-        state.command_received(later);
+        state.command_received(later, probe.id());
         assert_eq!(state.wanted(later), used);
         assert_eq!(state.connect_gap(0.0), USED_GAP);
     }
@@ -516,18 +563,18 @@ fn pool_state_refill_after_failures_is_spread() {
         Duration::from_secs(60),
         Duration::from_secs(300),
     );
-    let attempt = state.try_start_connect(started).unwrap();
+    let attempt = try_start_connect(&mut state, started).unwrap();
     let retry = started + state.connect_failed(started, attempt, 1.0);
-    let probe = state.try_start_connect(retry).unwrap();
+    let probe = try_start_connect(&mut state, retry).unwrap();
     assert!(state.connect_succeeded(retry, probe));
-    state.command_received(retry);
+    state.command_received(retry, probe.id());
     assert_eq!(state.wanted(retry), 8);
     assert_eq!(state.connect_gap(0.0), USED_GAP);
-    let _ = state.try_start_connect(retry).unwrap();
+    let _ = try_start_connect(&mut state, retry).unwrap();
     for left in (1..=7).rev() {
         assert_eq!(state.wanted(retry), left);
         assert_eq!(state.connect_gap(0.0), SPREAD_GAP);
-        let _ = state.try_start_connect(retry).unwrap();
+        let _ = try_start_connect(&mut state, retry).unwrap();
     }
     assert_eq!(state.wanted(retry), 0);
 }
@@ -576,7 +623,7 @@ fn pool_state_auth_pause_includes_random_jitter() {
         Duration::from_secs(1),
         Duration::from_millis(500),
     );
-    base.auth_rejected_with_jitter(started, 401, 0.0);
+    base.auth_rejected_with_jitter(started, 0.0);
     assert_eq!(base.auth_pause(), Duration::from_millis(500));
     assert_eq!(
         base.next_wake(started),
@@ -589,7 +636,7 @@ fn pool_state_auth_pause_includes_random_jitter() {
         Duration::from_secs(1),
         Duration::from_millis(500),
     );
-    jittered.auth_rejected_with_jitter(started, 403, 1.0);
+    jittered.auth_rejected_with_jitter(started, 1.0);
     assert_eq!(jittered.auth_pause(), Duration::from_millis(600));
     assert_eq!(
         jittered.next_wake(started),
@@ -795,13 +842,13 @@ fn healthy_state(size: usize, now: Instant) -> PoolState {
 }
 
 fn connect_all(state: &mut PoolState, now: Instant) {
-    while let Some(attempt) = state.try_start_connect(now) {
+    while let Some(attempt) = try_start_connect(state, now) {
         assert!(state.connect_succeeded(now, attempt));
     }
 }
 
 fn judge_command(state: &mut PoolState, now: Instant, lived: Duration, verdict: Verdict) {
-    state.command_received(now);
+    state.command_received(now, NOT_THE_PROBE);
     let held = state.hold_for_answer(now);
     state.command_judged(now, verdict, held, lived, 1.0);
     state.active_finished(now);
@@ -843,7 +890,7 @@ fn pool_state_requests_for_a_removed_film_leave_tunnels_for_others() {
     for (size, held) in [(1, 0), (2, 1), (3, 1), (8, 4)] {
         let mut state = healthy_state(size, now);
         for _ in 0..8 {
-            state.command_received(now);
+            state.command_received(now, NOT_THE_PROBE);
             let held = state.hold_for_answer(now);
             assert!(state.idle() + state.wanted(now) > 0, "pool of {size}");
             state.command_judged(now, Verdict::Unavailable, held, Duration::ZERO, 1.0);
@@ -886,7 +933,7 @@ fn pool_state_well_formed_commands_end_the_wait_after_malformed_ones() {
         connect_all(&mut state, now);
         judge_command(&mut state, now, Duration::ZERO, Verdict::Malformed);
         assert_eq!(state.wanted(now), 0);
-        state.command_received(now);
+        state.command_received(now, NOT_THE_PROBE);
         let held = state.hold_for_answer(now);
         assert!(held);
         assert_eq!(state.wanted(now), 0);
@@ -908,7 +955,7 @@ fn pool_state_replaces_used_tunnels_at_once_after_an_accepted_command() {
         judge_command(&mut state, now, Duration::ZERO, Verdict::Accepted);
         connect_all(&mut state, now);
         assert_eq!(state.idle(), 8);
-        state.command_received(now);
+        state.command_received(now, NOT_THE_PROBE);
         assert!(!state.hold_for_answer(now));
         assert_eq!(state.wanted(now), 1);
     }
