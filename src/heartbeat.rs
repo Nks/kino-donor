@@ -129,6 +129,7 @@ struct RefusedCatalog {
     in_a_row: u32,
     retry_after: Option<Instant>,
     hub_answers: bool,
+    token_refused: bool,
     pause: HubPause,
 }
 
@@ -226,6 +227,24 @@ impl CatalogSend {
         wait
     }
 
+    pub fn mark_token_refused(
+        &mut self,
+        sent_hash: &str,
+        now: Instant,
+        first_wait: Duration,
+        random: f64,
+    ) -> Option<Duration> {
+        let refused = self.refused.get_or_insert_default();
+        if refused.token_refused {
+            return Some(self.mark_failed(sent_hash, now, first_wait, random));
+        }
+        refused.hash = sent_hash.to_owned();
+        refused.token_refused = true;
+        refused.hub_answers = false;
+        refused.retry_after = None;
+        None
+    }
+
     fn refuse(
         &mut self,
         sent_hash: &str,
@@ -248,7 +267,7 @@ impl CatalogSend {
         let Some(refused) = &mut self.refused else {
             return false;
         };
-        refused.hub_answers = true;
+        let answers_again = !std::mem::replace(&mut refused.hub_answers, true);
         if paused {
             refused.see_pause();
             return false;
@@ -258,7 +277,7 @@ impl CatalogSend {
             refused.pause = HubPause::EndUsed;
             refused.retry_after = None;
         }
-        pause_ended
+        pause_ended || (answers_again && refused.retry_after.is_none())
     }
 }
 
@@ -500,6 +519,21 @@ fn send_with_retry(
             heartbeat.rtt_ms,
         )),
         (Err(error @ (HubError::NotOffered(_) | HubError::PublishChanged)), _) => Err(error),
+        (Err(error @ HubError::Auth(_)), Some(publish)) => {
+            let wait = catalog.mark_token_refused(
+                publish.sha256.as_str(),
+                Instant::now(),
+                retry,
+                (ctx.random)(),
+            );
+            if let Some(wait) = wait {
+                log::info!(
+                    "Hub refused the token again; sending the catalog in {}s at the earliest",
+                    wait.as_secs()
+                );
+            }
+            Err(error)
+        }
         (Err(error), Some(publish)) => {
             let wait = catalog.mark_failed(
                 publish.sha256.as_str(),
@@ -545,11 +579,11 @@ fn apply_reply(
             false
         }
         None => {
-            let unpaused = catalog.hub_answered(reply.paused);
-            if unpaused {
-                log::info!("Hub unpaused catalog ingest; will republish catalog on next heartbeat");
+            let ready = catalog.hub_answered(reply.paused);
+            if ready {
+                log::info!("Hub is ready for the catalog; sending it with the next heartbeat");
             }
-            unpaused
+            ready
         }
     }
 }

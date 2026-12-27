@@ -96,7 +96,7 @@ Never published: files smaller than 1 MiB, hidden files, samples, extras and tra
 | `CATALOG_REFRESH_INTERVAL_SEC` | `86400` | Time after which an unchanged list is sent again, at least 300. |
 | `PAUSED_CATALOG_RETRY_SEC` | `600` | First wait before the list is offered again when the hub does not take it, at least 60. It doubles after each failure in a row. |
 
-While the list waits, the status messages go on without it. Each wait is up to a fifth longer by chance. The longest wait is 2 hours, or longer only if you set more than 100 minutes. The list is sent earlier when the hub ends a pause, and when the list has changed after the first failure. If the hub does not take it then either, the wait goes on growing. After a restart, the agent offers the list at the end of its first scan and begins again with the first wait.
+While the list waits, the status messages go on without it. Each wait is up to a fifth longer by chance. The longest wait is 2 hours, or longer only if you set more than 100 minutes. The list is sent earlier when the hub ends a pause, when it accepts a token that it refused before, and when the list has changed after the first failure. If the hub does not take it then either, the wait goes on growing. After a restart, the agent offers the list at the end of its first scan and begins again with the first wait.
 
 If the log says `media process ... is still there after the kill`, a disk does not answer. No other film is read until it does, so check the disk.
 

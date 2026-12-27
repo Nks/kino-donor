@@ -935,6 +935,49 @@ fn heartbeat_run_offers_the_catalog_at_once_after_a_pause_of_any_length() {
 }
 
 #[test]
+fn heartbeat_run_offers_the_catalog_at_once_when_the_hub_accepts_the_token() {
+    let mut harness = Harness::new(settings());
+    harness.settings.paused_catalog_retry = Duration::from_secs(600);
+    harness.shared.finish_scan();
+    harness.publish = Box::new(|| Some(publish("list")));
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&sent);
+    let stop = harness.stop.clone();
+    harness.send = Box::new(move |_, publish| {
+        let mut sent = recorded.lock().unwrap();
+        sent.push(publish.is_some());
+        match sent.len() {
+            1..=3 => return Err(HubError::Auth(401)),
+            6 => stop.request(),
+            _ => {}
+        }
+        Ok(reply(false))
+    });
+    beats(harness.ctx());
+    assert_eq!(
+        *sent.lock().unwrap(),
+        [true, false, false, false, true, false]
+    );
+}
+
+#[test]
+fn heartbeat_run_token_refused_only_with_the_catalog_does_not_stop_the_growing_wait() {
+    let waits = waits_between_offers(
+        || Some(publish("list")),
+        |offered| {
+            if offered {
+                Err(HubError::Auth(401))
+            } else {
+                Ok(reply(false))
+            }
+        },
+    );
+    for (index, wait) in waits.iter().skip(1).enumerate() {
+        assert!(*wait >= FIRST_CATALOG_WAIT * (1 << index), "{waits:?}");
+    }
+}
+
+#[test]
 fn heartbeat_run_new_catalogs_do_not_shorten_the_growing_wait() {
     let scans = AtomicUsize::new(0);
     let waits = waits_between_offers(
