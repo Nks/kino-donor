@@ -213,10 +213,7 @@ pub fn extract(
     let mut left_out = 0usize;
     let reply = collect(ctx, root, rel, max_bytes, &mut left_out);
     if left_out > 0 {
-        log::warn!(
-            "{left_out} subtitle tracks left out for {}",
-            escape_log(rel)
-        );
+        log::warn!("{left_out} subtitle tracks left out for {rel}");
     }
     reply
 }
@@ -889,8 +886,7 @@ fn list_entries_at(
         }
         if entries.len() >= MAX_FOLDER_ENTRIES {
             log::warn!(
-                "more than {MAX_FOLDER_ENTRIES} videos and subtitles in {}: the rest is left out",
-                escape_log(logical_dir)
+                "more than {MAX_FOLDER_ENTRIES} videos and subtitles in {logical_dir}: the rest is left out"
             );
             break;
         }
@@ -1036,11 +1032,8 @@ pub fn sweep_leftovers(tmpdir: &Path) {
 
 fn warn_failure(tool: &str, rel: &str, error: &str, stderr: &str) {
     log::warn!(
-        "{} subtitle extraction failed for {}: {}; stderr: {}",
-        tool,
-        escape_log(rel),
-        escape_log(error),
-        escape_log(cap_stderr(stderr))
+        "{tool} subtitle extraction failed for {rel}: {error}; stderr: {}",
+        cap_stderr(stderr)
     );
 }
 
@@ -1056,7 +1049,7 @@ fn film_error(rel: &str, error: FsError) -> &'static str {
 }
 
 fn warn_refused(rel: &str, error: FsError) {
-    log::warn!("refused sidecar {}: {error}", escape_log(rel));
+    log::warn!("refused sidecar {rel}: {error}");
 }
 
 pub fn cap_stderr(text: &str) -> &str {
@@ -1065,18 +1058,6 @@ pub fn cap_stderr(text: &str) -> &str {
         start += 1;
     }
     text.get(start..).unwrap_or("")
-}
-
-fn escape_log(text: &str) -> String {
-    let mut escaped = String::new();
-    for character in text.chars() {
-        if character.is_control() {
-            escaped.extend(character.escape_default());
-        } else {
-            escaped.push(character);
-        }
-    }
-    escaped
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
