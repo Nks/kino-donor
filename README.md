@@ -88,7 +88,7 @@ A new rule works at once: the agent refuses every new request for a hidden file.
 
 ## Security
 
-- It opens no port. It only connects out, to the hub over HTTPS and to your DNS server.
+- It opens no port, unless you switch on [webhooks](docs/settings.md#webhooks). It only connects out, to the hub over HTTPS and to your DNS server.
 - Your library is mounted read-only. The agent writes only to `/state` and `/tmp`.
 - The hub can ask for three things: a sign of life, a part of a listed file, and subtitles. It cannot run programs, write files or look into folders.
 - The hub gets the list: path inside the library, size, film numbers such as IMDb, technical details, and text tags such as title and comment.

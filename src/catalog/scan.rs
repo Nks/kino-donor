@@ -32,6 +32,7 @@ const MIN_ACTION_WAIT: Duration = Duration::from_secs(1);
 pub const TRIGGER_DISTANCE: Duration = Duration::from_secs(300);
 const COPY_WATCH: Duration = Duration::from_secs(3_600);
 const MAX_RECENT: usize = 1_000;
+const LOOKS_PER_TRIGGER: u32 = 10;
 const YIELD_MAX_SEC: u64 = 30;
 const YIELD_POLL_MS: u64 = 100;
 const UNREADABLE_MTIME: i64 = i64::MIN;
@@ -139,6 +140,7 @@ pub struct Scanner {
     ctx: ScanCtx,
     state: Mutex<ScannerState>,
     databases: Mutex<DatabaseWatch>,
+    look_wanted: AtomicBool,
     write_failed: AtomicBool,
 }
 
@@ -380,6 +382,7 @@ enum ScanAction {
     MtimeCheck,
     DatabaseCheck,
     CopyCheck,
+    Look,
     RetryFailed,
 }
 
@@ -388,6 +391,8 @@ struct Schedule {
     full_pass: Instant,
     mtime_check: Instant,
     database_check: Option<Instant>,
+    look: Option<Instant>,
+    look_from: Instant,
     copy_check: Option<Instant>,
     numbers_wait: Option<Duration>,
     quiet_until: Instant,
@@ -449,7 +454,8 @@ fn action_rank(action: ScanAction) -> u8 {
         ScanAction::MtimeCheck => 1,
         ScanAction::DatabaseCheck => 2,
         ScanAction::CopyCheck => 3,
-        ScanAction::FullPass => 4,
+        ScanAction::Look => 4,
+        ScanAction::FullPass => 5,
     }
 }
 
@@ -491,6 +497,9 @@ fn next_action(schedule: &Schedule, now: Instant) -> (ScanAction, Instant) {
     if let Some(at) = schedule.copy_check {
         earliest = earlier_action(earliest, (ScanAction::CopyCheck, at));
     }
+    if let Some(at) = schedule.look {
+        earliest = earlier_action(earliest, (ScanAction::Look, at));
+    }
     match earliest {
         Some(action) => action,
         None => (ScanAction::FullPass, now),
@@ -520,7 +529,14 @@ impl Scanner {
             databases: Mutex::new(DatabaseWatch::new(&ctx.config)),
             ctx,
             state: Mutex::new(state),
+            look_wanted: AtomicBool::new(false),
             write_failed: AtomicBool::new(false),
+        }
+    }
+
+    pub fn look_soon(&self) {
+        if !self.look_wanted.swap(true, Ordering::SeqCst) {
+            self.ctx.stop.wake();
         }
     }
 
@@ -989,6 +1005,8 @@ impl Scanner {
             full_pass: finished,
             mtime_check: finished + self.ctx.config.mtime_check_interval,
             database_check: self.next_database_check(finished),
+            look: None,
+            look_from: finished,
             copy_check: None,
             numbers_wait: None,
             quiet_until: finished,
@@ -1007,11 +1025,16 @@ impl Scanner {
                 return;
             }
             let (action, wait) = action_wait(&schedule, Instant::now());
-            if self.ctx.stop.wait(wait) {
+            let wanted = || schedule.look.is_none() && self.look_wanted.load(Ordering::SeqCst);
+            if self.ctx.stop.wait_or(wait, wanted) {
                 return;
             }
             if self.ctx.stop.is_set() {
                 return;
+            }
+            if wanted() {
+                schedule.look = Some(schedule.look_from);
+                continue;
             }
             match action {
                 ScanAction::FullPass => {
@@ -1046,6 +1069,16 @@ impl Scanner {
                     schedule.copy_check = self.next_copy_check(finished);
                     if ended {
                         schedule.trigger("The copy of a film has ended", finished);
+                    }
+                }
+                ScanAction::Look => {
+                    self.look_wanted.store(false, Ordering::SeqCst);
+                    let changed = self.mtime_changed() || lock(&self.databases).changed();
+                    let finished = Instant::now();
+                    schedule.look = None;
+                    schedule.look_from = finished + self.ctx.trigger_distance / LOOKS_PER_TRIGGER;
+                    if changed {
+                        schedule.trigger("Change found after a webhook call", finished);
                     }
                 }
                 ScanAction::RetryFailed => {
@@ -2116,6 +2149,8 @@ mod schedule_tests {
             full_pass: now + Duration::from_secs(60),
             mtime_check: now + Duration::from_secs(30),
             database_check: None,
+            look: None,
+            look_from: now,
             copy_check: None,
             numbers_wait: None,
             quiet_until: now,

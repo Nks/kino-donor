@@ -1,4 +1,5 @@
 /target
 .env*
 donor_token.txt
+webhook_token.txt
 /media/

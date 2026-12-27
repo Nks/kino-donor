@@ -1718,6 +1718,67 @@ fn number_added_by_a_running_media_server_reaches_the_hub_soon() {
 }
 
 #[test]
+fn webhook_calls_bring_a_new_film_to_the_hub_and_never_hold_up_the_stop() {
+    const HOOK: &str = "webhook-token-0123456789";
+    let cert = make_cert();
+    let dirs = AgentDirs::new();
+    let hub = AgentHub::start(&cert);
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut agent = spawn_agent(
+        &dirs,
+        &hub,
+        &cert,
+        &[
+            ("WEBHOOK_PORT", port.to_string().as_str()),
+            ("WEBHOOK_TOKEN", HOOK),
+            ("LOG_LEVEL", "debug"),
+        ],
+    );
+    assert!(wait_until(|| hub.catalog_seen(), Duration::from_secs(25)));
+    let post = |token: &str| {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .write_all(format!("POST /webhook/{token} HTTP/1.1\r\n\r\n").as_bytes())
+            .unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        answer
+    };
+    std::fs::write(dirs.movies.join("added.mkv"), vec![b'x'; FILE_SIZE]).unwrap();
+    for _ in 0..20 {
+        assert!(post(HOOK).starts_with("HTTP/1.1 204 "));
+        assert!(post("wrong-token-0123456789ab").starts_with("HTTP/1.1 404 "));
+    }
+    let arrived = wait_until(
+        || {
+            hub.heartbeats()
+                .iter()
+                .any(|(_, body)| item_paths(body).is_some_and(|items| items.contains("added.mkv")))
+        },
+        Duration::from_secs(25),
+    );
+    let mut open = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    open.write_all(b"POST /web").unwrap();
+    thread::sleep(Duration::from_millis(200));
+    let stopping = Instant::now();
+    let (status, stdout, stderr) = stop_agent(&mut agent);
+    assert!(stopping.elapsed() < Duration::from_secs(4), "slow stop");
+    assert!(status.success(), "agent exit status was {status}: {stderr}");
+    assert!(arrived, "the film did not arrive: {stdout}");
+    let logged = stdout + &stderr;
+    for secret in [HOOK, "wrong-token", "/webhook/"] {
+        assert!(!logged.contains(secret), "{logged}");
+    }
+    assert_eq!(logged.matches("Webhook call accepted").count(), 1);
+    assert_eq!(logged.matches("Webhook call refused").count(), 1);
+    assert_eq!(logged.matches("Catalog scan finished").count(), 2);
+}
+
+#[test]
 fn missing_media_folder_below_the_file_system_root_is_named() {
     if landlock::skip_requested() {
         return;

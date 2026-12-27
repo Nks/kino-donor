@@ -177,6 +177,7 @@ struct Pass {
 struct Agent {
     passes: Arc<Mutex<Vec<Pass>>>,
     index: SharedIndex,
+    scanner: Arc<Scanner>,
     stop: Stop,
     thread: Option<JoinHandle<()>>,
 }
@@ -192,7 +193,7 @@ impl Agent {
         let faults = Arc::clone(&library.faults);
         let loaded = Arc::new(Mutex::new(None));
         let forget = Arc::clone(&loaded);
-        let scanner = Scanner::new(ScanCtx {
+        let scanner = Arc::new(Scanner::new(ScanCtx {
             roots: Roots::open(&config),
             index: index.clone(),
             state: StateDir::open(&config.state_dir).unwrap(),
@@ -230,12 +231,14 @@ impl Agent {
             on_published: Box::new(|| {}),
             end_pass: Box::new(|_| {}),
             trigger_distance,
-        });
+        }));
+        let running = Arc::clone(&scanner);
         let agent = Self {
             passes,
             index,
+            scanner,
             stop,
-            thread: Some(thread::spawn(move || scanner.run())),
+            thread: Some(thread::spawn(move || running.run())),
         };
         assert!(agent.reaches(1), "no first scan");
         agent
@@ -563,6 +566,59 @@ fn zero_leaves_the_database_alone() {
 }
 
 #[test]
+fn a_webhook_call_looks_at_folders_and_databases_at_once() {
+    let library = Library::new();
+    let server = library.server();
+    let agent = library.start(|config| config.media_db_check_interval = Duration::ZERO);
+    agent.scanner.look_soon();
+    assert!(agent.stays_at(1), "a call without a change started a scan");
+    library.write_film("two", 1_048_577);
+    agent.scanner.look_soon();
+    assert!(agent.reaches(2), "the new file was not noticed");
+    server.add_film("two");
+    agent.scanner.look_soon();
+    assert!(agent.reaches(3), "the new entry was not noticed");
+    assert!(agent.stays_at(3), "scans go on without a call");
+}
+
+#[test]
+fn many_webhook_calls_share_one_look_and_the_last_one_counts() {
+    let library = Library::new();
+    let agent = library.start_with(Duration::from_secs(50), |config| {
+        config.media_db_check_interval = Duration::ZERO;
+    });
+    agent.scanner.look_soon();
+    thread::sleep(Duration::from_millis(1_500));
+    library.write_film("two", 1_048_577);
+    let until = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < until {
+        agent.scanner.look_soon();
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(agent.passes(), 1, "the calls were not held back");
+    assert!(agent.reaches(2), "the last call was lost");
+}
+
+#[test]
+fn a_change_found_by_a_webhook_call_during_the_distance_is_scanned_at_its_end() {
+    let library = Library::new();
+    let distance = Duration::from_secs(6);
+    let agent = library.start_with(distance, |_| {});
+    library.write_film("two", 1_048_577);
+    agent.scanner.look_soon();
+    assert!(agent.reaches(2), "the first change did not start a scan");
+    let second = agent.passes.lock().unwrap()[1].started;
+    thread::sleep(Duration::from_millis(100));
+    library.write_film("three", 1_048_577);
+    agent.scanner.look_soon();
+    thread::sleep(Duration::from_secs(3));
+    assert_eq!(agent.passes(), 2, "the change did not wait");
+    assert!(agent.reaches(3), "the change was lost");
+    let third = agent.passes.lock().unwrap()[2].started;
+    assert!(third - second >= distance, "{:?}", third - second);
+}
+
+#[test]
 fn a_film_that_is_still_copied_is_looked_at_again_soon() {
     for first_size in [1_048_577, 10] {
         let library = Library::new();
@@ -648,6 +704,7 @@ fn a_film_that_is_written_for_hours_starts_one_scan_after_its_end() {
     let until = Instant::now() + Duration::from_secs(9);
     while Instant::now() < until {
         film.write_all(b"more").unwrap();
+        agent.scanner.look_soon();
         thread::sleep(Duration::from_millis(50));
     }
     assert_eq!(agent.passes(), 1, "a growing film started scans");

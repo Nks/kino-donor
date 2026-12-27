@@ -64,6 +64,7 @@ pub fn make_config(cert: &TestCert, port: u16) -> Config {
         }
         .into(),
         token: Secret::from("pool-test-token"),
+        webhook: None,
         allow_insecure_http: false,
         pledged_mbps: 300.0,
         rate_limit_enabled: true,

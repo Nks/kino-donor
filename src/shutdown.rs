@@ -37,7 +37,16 @@ impl Stop {
         *lock(&self.inner.set)
     }
 
+    pub fn wake(&self) {
+        drop(lock(&self.inner.set));
+        self.inner.changed.notify_all();
+    }
+
     pub fn wait(&self, timeout: Duration) -> bool {
+        self.wait_or(timeout, || false)
+    }
+
+    pub fn wait_or(&self, timeout: Duration, woken: impl Fn() -> bool) -> bool {
         let started = Instant::now();
         let mut set = lock(&self.inner.set);
         loop {
@@ -45,7 +54,7 @@ impl Stop {
                 return true;
             }
             let elapsed = started.elapsed();
-            if elapsed >= timeout {
+            if elapsed >= timeout || woken() {
                 return false;
             }
             let (next, result) = self

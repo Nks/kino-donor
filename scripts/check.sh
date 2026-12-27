@@ -75,6 +75,7 @@ container_created=1
     --exclude='target' --exclude='*/target' \
     --exclude='.env*' --exclude='*/.env*' \
     --exclude='donor_token*' --exclude='*/donor_token*' \
+    --exclude='webhook_token*' --exclude='*/webhook_token*' \
     --exclude='scripts/check-context.*' --exclude='scripts/kino-donor-*-context.*' \
     -cf - ./*) | docker --context "$context" exec -i "$container" tar -xmf - -C /src
 

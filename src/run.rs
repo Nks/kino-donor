@@ -30,6 +30,7 @@ use crate::media::{probe, sandbox, subs};
 use crate::serve;
 use crate::shutdown::install_signal_handlers;
 use crate::types::{Kind, ProbeOutcome};
+use crate::webhook;
 
 pub(crate) const ROOT_REFUSED: &str = "refusing to run as root; set ALLOW_ROOT=1";
 const POOL_STOP_TIMEOUT: Duration = Duration::from_secs(8);
@@ -56,6 +57,14 @@ pub fn run() -> ExitCode {
         Ok(tls) => tls,
         Err(_) => {
             eprintln!("startup: could not initialize hub TLS");
+            return ExitCode::from(1);
+        }
+    };
+    let webhook = match config.webhook.as_ref().map(|hook| webhook::open(hook.port)) {
+        None => None,
+        Some(Ok(listener)) => Some(listener),
+        Some(Err(error)) => {
+            eprintln!("startup: could not open the port of WEBHOOK_PORT: {error}");
             return ExitCode::from(1);
         }
     };
@@ -98,7 +107,8 @@ pub fn run() -> ExitCode {
     let scanned = scanned_callback(&shared_heartbeat, &wake_signal, &pool_slot);
     let ids_config = Arc::clone(&app.cfg);
     let media_ids = Arc::new(PassCache::new(move || MediaServerIds::load(&ids_config)));
-    let scanner = make_scanner(&app, &shared_heartbeat, &scanned, &media_ids);
+    let scanner = Arc::new(make_scanner(&app, &shared_heartbeat, &scanned, &media_ids));
+    let webhook_scanner = Arc::clone(&scanner);
     let _scanner_thread = match thread::Builder::new()
         .name("catalog-scanner".to_owned())
         .spawn(move || scanner.run())
@@ -111,6 +121,21 @@ pub fn run() -> ExitCode {
             return ExitCode::from(1);
         }
     };
+
+    if let Some(listener) = webhook {
+        let app = Arc::clone(&app);
+        let served = thread::Builder::new()
+            .name("webhook".to_owned())
+            .spawn(move || {
+                if let Some(hook) = &app.cfg.webhook {
+                    log::info!("Webhook calls are accepted on port {}", hook.port);
+                    webhook::serve(&listener, &hook.token, || webhook_scanner.look_soon());
+                }
+            });
+        if let Err(error) = served {
+            log::warn!("cannot start the webhook thread: {error}");
+        }
+    }
 
     let can_serve_app = Arc::clone(&app);
     let can_serve: BoolCallback = Arc::new(move || can_serve_app.index.is_ready());

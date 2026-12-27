@@ -405,6 +405,60 @@ fn render_and_debug_redact_the_token() {
 }
 
 #[test]
+fn webhook_port_needs_a_long_token_without_special_characters() {
+    let parse_hook = |port: &str, token: &str| {
+        parse_with_token(&[("WEBHOOK_PORT", port), ("WEBHOOK_TOKEN", token)])
+    };
+    let (config, _) = parse_hook("", "0123456789abcdef").unwrap();
+    assert!(config.webhook.is_none());
+    for port in ["1023", "0", "65536", "-1", "80 80", "http"] {
+        let error = parse_hook(port, "0123456789abcdef").unwrap_err();
+        assert_eq!(error.variable, "WEBHOOK_PORT", "{port}");
+    }
+    let long = "x".repeat(513);
+    for token in [
+        "",
+        "0123456789abcde",
+        "0123456789abcdef/",
+        "0123456789abcdef%",
+        "0123456789 abcdef",
+        "0123456789abcdefé",
+        &long,
+    ] {
+        let error = parse_hook("8099", token).unwrap_err();
+        assert_eq!(error.variable, "WEBHOOK_TOKEN", "{token}");
+        assert!(token.is_empty() || !error.to_string().contains(token));
+    }
+    for port in ["1024", " 65535 "] {
+        let (config, _) = parse_hook(port, " 0123.56~89_bc-ef ").unwrap();
+        let hook = config.webhook.as_ref().unwrap();
+        assert_eq!(hook.port.to_string(), port.trim());
+        assert_eq!(hook.token.expose(), "0123.56~89_bc-ef");
+        for shown in [config.render(), format!("{config:?}")] {
+            assert!(shown.contains(port.trim()));
+            assert!(!shown.contains("0123.56"), "{shown}");
+        }
+        assert!(config.render().contains("\nWEBHOOK_TOKEN=[redacted]\n"));
+    }
+}
+
+#[test]
+fn webhook_token_file_wins() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("webhook-token");
+    let entries = [
+        ("WEBHOOK_PORT", "8099"),
+        ("WEBHOOK_TOKEN", "direct-token-0123"),
+        ("WEBHOOK_TOKEN_FILE", path.to_str().unwrap()),
+    ];
+    let error = parse_with_token(&entries).unwrap_err();
+    assert_eq!(error.variable, "WEBHOOK_TOKEN_FILE");
+    std::fs::write(&path, "file-token-0123456\n").unwrap();
+    let (config, _) = parse_with_token(&entries).unwrap();
+    assert_eq!(config.webhook.unwrap().token.expose(), "file-token-0123456");
+}
+
+#[test]
 fn hub_validation_rejects_userinfo_query_and_fragment_without_echoing_input() {
     for hub in [
         "https://user:password@example.com",
@@ -447,6 +501,7 @@ fn blank_values_use_defaults() {
         "MOVIES_DIR",
         "TV_DIR",
         "EXCLUDE_DIRS",
+        "WEBHOOK_PORT",
         "PLEX_DB",
         "JELLYFIN_DB",
         "PROBE_CACHE",

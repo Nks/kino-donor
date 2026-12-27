@@ -11,7 +11,7 @@ use serde::Serialize;
 
 use crate::catalog::ignore::parse_env;
 use crate::catalog::scan::walk_explained;
-use crate::config::{Config, ConfigError, LandlockMode};
+use crate::config::{Config, LandlockMode};
 use crate::fsroot::MediaRoot;
 use crate::health::{self, Connection, Status};
 use crate::hub::tunnel::TlsSetup;
@@ -36,7 +36,7 @@ pub fn check_config() -> ExitCode {
     let loaded = match Config::from_env() {
         Err(error) if error.variable.starts_with("DONOR_TOKEN") => {
             blockers.push(error.to_string());
-            tokenless_config()
+            Config::from_lookup(&without_token)
         }
         loaded => loaded,
     };
@@ -372,16 +372,20 @@ fn traffic(bytes: u64, limit_gb: f64) -> String {
     }
 }
 
-fn tokenless_config() -> Result<(Config, Vec<String>), ConfigError> {
-    Config::from_lookup(&|name| match name {
+fn without_token(name: &str) -> Option<OsString> {
+    match name {
         "DONOR_TOKEN" => Some(OsString::from("unused")),
         "DONOR_TOKEN_FILE" => None,
         _ => std::env::var_os(name),
-    })
+    }
 }
 
 fn owner_config() -> Result<Config, ExitCode> {
-    match tokenless_config() {
+    let loaded = Config::from_lookup(&|name| match name {
+        "WEBHOOK_PORT" => None,
+        _ => without_token(name),
+    });
+    match loaded {
         Ok((config, _)) => Ok(config),
         Err(error) => {
             eprintln!("configuration error: {error}");

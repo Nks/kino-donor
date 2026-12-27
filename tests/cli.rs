@@ -212,6 +212,63 @@ fn check_config_shows_everything_but_the_token_and_leaves_nothing_behind() {
 }
 
 #[test]
+fn only_run_opens_the_webhook_port() {
+    let fixture = Fixture::new();
+    let taken = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+    let port = taken.local_addr().unwrap().port().to_string();
+    let extra = [
+        ("DONOR_TOKEN", "check-token"),
+        ("WEBHOOK_PORT", port.as_str()),
+        ("WEBHOOK_TOKEN", "webhook-token-0123"),
+    ];
+    let run = fixture.output(&["run"], &extra);
+    assert_eq!(run.status.code(), Some(1), "{run:?}");
+    assert!(text(&run.stderr).contains("WEBHOOK_PORT"), "{run:?}");
+    for command in ["check-config", "scan", "pause", "resume", "stats"] {
+        let output = fixture.output(&[command], &extra);
+        assert_eq!(output.status.code(), Some(0), "{command}: {output:?}");
+        let shown = text(&output.stdout) + &text(&output.stderr);
+        assert!(!shown.contains("webhook-token-0123"), "{command}");
+        if command == "check-config" {
+            assert!(shown.contains(&format!("WEBHOOK_PORT={port}\nWEBHOOK_TOKEN=[redacted]\n")));
+        }
+    }
+    let short = [("DONOR_TOKEN", "check-token"), ("WEBHOOK_PORT", "8099")];
+    let refused = fixture.output(&["run"], &short);
+    assert_eq!(refused.status.code(), Some(2), "{refused:?}");
+    assert!(text(&refused.stderr).contains("WEBHOOK_TOKEN"));
+}
+
+#[test]
+fn a_bad_webhook_password_stops_only_run_and_check_config() {
+    let fixture = Fixture::new();
+    let file = fixture.temp.path().join("webhook-token");
+    let extra = [
+        ("DONOR_TOKEN", "check-token"),
+        ("WEBHOOK_PORT", "8099"),
+        ("WEBHOOK_TOKEN_FILE", file.to_str().unwrap()),
+    ];
+    for contents in [None, Some(""), Some("short")] {
+        if let Some(contents) = contents {
+            fs::write(&file, contents).unwrap();
+        }
+        for (command, code) in [
+            ("pause", 0),
+            ("resume", 0),
+            ("stats", 0),
+            ("scan", 0),
+            ("check-config", 1),
+            ("run", 2),
+        ] {
+            let output = fixture.output(&[command], &extra);
+            assert_eq!(output.status.code(), Some(code), "{command}: {output:?}");
+            let named = text(&output.stderr).contains("WEBHOOK_TOKEN");
+            assert_eq!(named, code != 0, "{command}: {output:?}");
+        }
+    }
+}
+
+#[test]
 fn check_config_agrees_with_run_about_starting() {
     let missing = "/nonexistent/path";
     let limit = ("DAILY_LIMIT_GB", "1");

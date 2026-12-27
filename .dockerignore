@@ -14,4 +14,5 @@ tests/**
 !LICENSE
 **/.env*
 **/donor_token*
+**/webhook_token*
 /media

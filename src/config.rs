@@ -145,9 +145,16 @@ impl fmt::Display for ConfigError {
 impl std::error::Error for ConfigError {}
 
 #[derive(Debug)]
+pub struct Webhook {
+    pub port: u16,
+    pub token: Secret,
+}
+
+#[derive(Debug)]
 pub struct Config {
     pub hub: HubAddress,
     pub token: Secret,
+    pub webhook: Option<Webhook>,
     pub allow_insecure_http: bool,
     pub pledged_mbps: f64,
     pub rate_limit_enabled: bool,
@@ -207,6 +214,7 @@ impl Config {
             .unwrap_or_else(|| BUILT_IN_HUB_URL.to_owned());
         let hub = HubAddress::from(parse_hub_url(&hub_value, allow_insecure_http)?);
         let token = parser.token()?;
+        let webhook = parser.webhook()?;
         let pledged_mbps = parser.pledged_mbps()?;
         let rate_limit_enabled = parser.bool("RATE_LIMIT_ENABLED", true)?;
         let pool_size = parser.usize("POOL_SIZE", 8, 2, Some(24))?;
@@ -309,6 +317,7 @@ impl Config {
         let config = Config {
             hub,
             token,
+            webhook,
             allow_insecure_http,
             pledged_mbps,
             rate_limit_enabled,
@@ -450,6 +459,13 @@ impl Config {
             "ALLOWLIST_CACHE={}",
             render_optional_path(&self.allowlist_cache)
         ));
+        match &self.webhook {
+            Some(webhook) => {
+                lines.push(format!("WEBHOOK_PORT={}", webhook.port));
+                lines.push("WEBHOOK_TOKEN=[redacted]".to_owned());
+            }
+            None => lines.push("WEBHOOK_PORT=".to_owned()),
+        }
         lines.push(format!("LOG_LEVEL={}", self.log_level.as_str()));
         lines.push(format!("STATE_DIR={}", render_path(&self.state_dir)));
         lines.push(format!("TMPDIR={}", render_path(&self.tmpdir)));
@@ -713,29 +729,58 @@ impl<'a> Parser<'a> {
         Ok(value)
     }
 
-    fn token(&mut self) -> Result<Secret, ConfigError> {
-        let file = self.path("DONOR_TOKEN_FILE")?;
-        let token = match file {
+    fn secret(&mut self, name: &str, file_name: &str) -> Result<Zeroizing<String>, ConfigError> {
+        let file = self.path(file_name)?;
+        Ok(match file {
             Some(path) if !path.as_os_str().is_empty() => {
                 let contents = Zeroizing::new(
                     fs::read_to_string(&path)
-                        .map_err(|_| config_error("DONOR_TOKEN_FILE", "could not be read"))?,
+                        .map_err(|_| config_error(file_name, "could not be read"))?,
                 );
                 #[cfg(unix)]
                 if let Ok(metadata) = fs::metadata(&path) {
                     use std::os::unix::fs::PermissionsExt;
                     if metadata.permissions().mode() & 0o044 != 0 {
                         self.warnings
-                            .push("DONOR_TOKEN_FILE is readable by group or others".to_owned());
+                            .push(format!("{file_name} is readable by group or others"));
                     }
                 }
                 Zeroizing::new(contents.trim().to_owned())
             }
             _ => {
-                let direct = Zeroizing::new(self.string("DONOR_TOKEN")?.unwrap_or_default());
+                let direct = Zeroizing::new(self.string(name)?.unwrap_or_default());
                 Zeroizing::new(direct.trim().to_owned())
             }
+        })
+    }
+
+    fn webhook(&mut self) -> Result<Option<Webhook>, ConfigError> {
+        let Some(raw) = self.string("WEBHOOK_PORT")? else {
+            return Ok(None);
         };
+        let port = raw
+            .trim()
+            .parse()
+            .ok()
+            .filter(|port| *port >= 1024)
+            .ok_or_else(|| config_error("WEBHOOK_PORT", "must be a number from 1024 to 65535"))?;
+        let token = self.secret("WEBHOOK_TOKEN", "WEBHOOK_TOKEN_FILE")?;
+        let plain =
+            |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'~' | b'-');
+        if !(16..=512).contains(&token.len()) || !token.bytes().all(plain) {
+            return Err(config_error(
+                "WEBHOOK_TOKEN",
+                "WEBHOOK_PORT needs a token of 16 to 512 letters, digits, or . _ ~ -",
+            ));
+        }
+        Ok(Some(Webhook {
+            port,
+            token: Secret::from(token.as_str()),
+        }))
+    }
+
+    fn token(&mut self) -> Result<Secret, ConfigError> {
+        let token = self.secret("DONOR_TOKEN", "DONOR_TOKEN_FILE")?;
         if token.is_empty() {
             return Err(config_error("DONOR_TOKEN", "must be non-empty"));
         }

@@ -66,7 +66,7 @@ To use a database, mount its folder read-only and name the file:
 
 Mount the folder, not the single file: the server keeps its newest entries in a second file beside it. The database must lie on the same machine, not on a network share.
 
-**The Jellyfin database also contains password hashes and access tokens.** If you mount it, the agent can read them, but not change them.
+**The Jellyfin database also contains password hashes and access tokens.** If you mount it, the agent can read them, but not change them. [Webhooks](#webhooks) work without it.
 
 ### Rules in .kinoignore
 
@@ -104,6 +104,43 @@ Scans that start this way keep 5 minutes distance, so many new films share one s
 If the database cannot be read, the log says so once, the timed scans go on, and the films keep the numbers from the last list. A film that was replaced by one with another size does not keep them. If it was locked only during a scan, the agent scans again after 5 minutes. It waits twice as long after each further failure.
 
 A film that was written to in the hour before a scan may still be copied. The agent looks at it every 5 minutes, and scans again when it has stopped changing. So the right size is on the list 5 to 10 minutes after the copy has ended, also if the copy stood still for up to an hour. After a longer stop the next timed scan finds it. A recording starts no scans while it runs.
+
+### Webhooks
+
+Without a database, Plex or Jellyfin can call the agent when a film is added. This is off by default.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `WEBHOOK_PORT` | empty | Port for the calls, 1024 to 65535. Empty means that no port is opened. |
+| `WEBHOOK_TOKEN_FILE` | none | File with a password for the calls. It wins over `WEBHOOK_TOKEN`. |
+| `WEBHOOK_TOKEN` | none | The password itself: 16 to 512 letters, digits, or `.`, `_`, `~`, `-`. |
+
+Make a password with `openssl rand -hex 24 > webhook_token.txt`, give the file the same owner and rights as `donor_token.txt`, and add to `compose.yaml`:
+
+```yaml
+services:
+  kino-donor:
+    environment:
+      WEBHOOK_PORT: "8099"
+      WEBHOOK_TOKEN_FILE: /run/secrets/webhook_token
+    secrets:
+      - donor_token
+      - webhook_token
+secrets:
+  webhook_token:
+    file: ./webhook_token.txt
+```
+
+The address for the server is `http://kino-donor:8099/webhook/<password>`.
+
+- **Jellyfin:** install the plugin "Webhook", add a "Generic" destination with this address, and choose "Item Added".
+- **Plex:** add the address under Webhooks in your account settings. This needs Plex Pass. Plex does not call for every new film.
+
+The best way is to put the server and the agent into the same Docker network. No port is then published. If the server runs outside Docker, publish the port for this machine only, with `ports: ["127.0.0.1:8099:8099"]`, and use `127.0.0.1` in the address. If it runs on another machine, write the one address of yours that it can reach.
+
+**The calls are plain HTTP, so everybody on the way can read the password. Use them in your own network only, never over the internet.** With the password somebody can only make the agent look for new films. Without it, somebody in the same network can delay the calls, but not stop the timed checks.
+
+A call only means "look now". The agent throws away what is in it, and starts a scan only if it finds a change. It looks at most every 30 seconds, and a call in between is not lost.
 
 ## Subtitles
 
