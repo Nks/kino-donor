@@ -12,7 +12,9 @@
    - `Dockerfile`: FFmpeg and the musl source archive. The README names the FFmpeg version too.
    - `.github/workflows/release.yml`: BuildKit (three places) and the SBOM scanner (two places).
    - `.github/workflows/ci.yml`: cargo-deny.
-   - `tests/image/smoke.sh`: Alpine (three places), the same as in the `Dockerfile`.
+   - `tests/image/smoke.sh`: Alpine (three places), the same as in the `Dockerfile`, and Python.
+   - `tests/e2e/run.sh`: Python, the same as in `tests/image/smoke.sh`.
+   - `docs/paranoid.md`: gluetun (two places).
 2. Set the version in `Cargo.toml` and `Cargo.lock`, and add it to `CHANGELOG.md`.
 3. Merge, and wait until CI is green.
 4. Push the tag `vX.Y.Z`. Wait until its workflow has ended before you push another tag.

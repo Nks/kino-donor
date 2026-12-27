@@ -1003,12 +1003,12 @@ if [ "$MODE" = python ]; then
     fi
     TOOLS_BASE=$IMAGE
 else
-    TOOLS_BASE=${E2E_TOOLS_BASE:-python:3.12-alpine}
+    TOOLS_BASE=${E2E_TOOLS_BASE:-python:3.12-alpine@sha256:3ed2b2d6f92e4b4fce1ae0ea0e6759f05799626387ec288962e947565ab7d3dc}
 fi
 
 # shellcheck disable=SC2016 # Docker expands it.
 printf '%s\n' \
-    'ARG BASE_IMAGE=python:3.12-alpine' \
+    'ARG BASE_IMAGE' \
     'FROM ${BASE_IMAGE}' \
     'RUN apk add --no-cache ffmpeg openssl' \
     | docker_cmd build -f - -t "$TOOLS_IMAGE" --build-arg "BASE_IMAGE=$TOOLS_BASE" "$SCRIPT_DIR" \

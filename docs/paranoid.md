@@ -51,7 +51,7 @@ Then save this as `compose.vpn.yaml`, with the settings of your provider from th
 ```yaml
 services:
   gluetun:
-    image: qmcgaw/gluetun:v3.41.4
+    image: qmcgaw/gluetun:v3.41.4@sha256:b395fc6795b153dbbbee49e30a44b3684dc111e924d4ccdf0b48d9c42a40a3f6
     restart: unless-stopped
     cap_add: [NET_ADMIN]
     devices: [/dev/net/tun]
@@ -99,7 +99,7 @@ Then save this as `compose.vpn.yaml`, with the settings of your provider:
 ```yaml
 services:
   gluetun:
-    image: qmcgaw/gluetun:v3.41.4
+    image: qmcgaw/gluetun:v3.41.4@sha256:b395fc6795b153dbbbee49e30a44b3684dc111e924d4ccdf0b48d9c42a40a3f6
     restart: unless-stopped
     cap_add: [NET_ADMIN]
     devices: [/dev/net/tun]
