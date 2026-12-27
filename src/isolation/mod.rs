@@ -338,9 +338,10 @@ impl Isolation {
         }
     }
 
-    pub fn check(&mut self) -> Vec<Line> {
+    /// Without `may_call_hub`, no connection to the hub is opened, and the line about it is missing.
+    pub fn check(&mut self, may_call_hub: bool) -> Vec<Line> {
         self.no_tunnel = false;
-        self.look().unwrap_or_else(|error| {
+        self.look(may_call_hub).unwrap_or_else(|error| {
             vec![line(
                 Level::Fail,
                 format!("network: the kernel does not show the network: {error}"),
@@ -348,17 +349,22 @@ impl Isolation {
         })
     }
 
-    pub fn check_when_the_vpn_is_up(&mut self, stop: &Stop, wait: Duration) -> Vec<Line> {
+    pub fn check_when_the_vpn_is_up(
+        &mut self,
+        stop: &Stop,
+        wait: Duration,
+        may_call_hub: &dyn Fn() -> bool,
+    ) -> Vec<Line> {
         let started = Instant::now();
         loop {
-            let lines = self.check();
+            let lines = self.check(may_call_hub());
             if !self.no_tunnel || started.elapsed() >= wait || stop.wait(VPN_START_POLL) {
                 return lines;
             }
         }
     }
 
-    fn look(&mut self) -> io::Result<Vec<Line>> {
+    fn look(&mut self, may_call_hub: bool) -> io::Result<Vec<Line>> {
         let netlink = Netlink::open()?;
         let links = netlink.links()?;
         if links.iter().any(|link| link.kind == LinkKind::Host) {
@@ -371,7 +377,7 @@ impl Isolation {
         let addresses = netlink.addresses()?;
         let foreign = foreign(netlink.attached()?, &addresses, &links);
         let Some(relay) = self.relay.clone() else {
-            let mut lines = self.look_at_vpn(&netlink, &links, &exits, &addresses)?;
+            let mut lines = self.look_at_vpn(&netlink, &links, &exits, &addresses, may_call_hub)?;
             lines.extend(judge_foreign(&foreign, &links));
             return Ok(lines);
         };
@@ -399,6 +405,7 @@ impl Isolation {
         links: &[Link],
         exits: &[Route],
         addresses: &[Address],
+        may_call_hub: bool,
     ) -> io::Result<Vec<Line>> {
         let port = self.hub.port;
         let found = look_up(&self.hub.host, port);
@@ -434,6 +441,7 @@ impl Isolation {
         }
         let hub = [IpAddr::is_ipv4, IpAddr::is_ipv6]
             .iter()
+            .filter(|_| may_call_hub)
             .filter_map(|family| self.known.iter().find(|ip| family(ip)))
             .map(|ip| SocketAddr::new(*ip, port))
             .collect::<Vec<_>>();
@@ -454,12 +462,12 @@ impl Isolation {
         {
             thread::sleep(REPLY_POLL);
         }
-        Ok(vec![
-            tunnel,
-            judge_routes(exits, &homes, links),
-            judge_bypasses(&tried(&mut bypasses), &tried(&mut through)),
-            judge_docker_host(&tried(&mut hosts)),
-        ])
+        let mut lines = vec![tunnel, judge_routes(exits, &homes, links)];
+        if may_call_hub {
+            lines.push(judge_bypasses(&tried(&mut bypasses), &tried(&mut through)));
+        }
+        lines.push(judge_docker_host(&tried(&mut hosts)));
+        Ok(lines)
     }
 
     fn suspects(&self, own: &[Address], gateways: &[IpAddr]) -> Vec<IpAddr> {
@@ -1003,6 +1011,33 @@ mod tests {
         ] {
             assert!(line.text.contains("e\\u001b[31mX\\n"), "{line}");
             assert!(!line.text.contains(char::is_control), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_blocked_agent_checks_the_way_to_the_hub_without_a_connection_to_it() {
+        let hub = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        hub.set_nonblocking(true).unwrap();
+        let url = format!("https://{}", hub.local_addr().unwrap());
+        let (config, _) = Config::from_lookup(&|name| match name {
+            "DONOR_TOKEN" => Some("test-token".into()),
+            "HUB_URL" => Some(url.clone().into()),
+            _ => None,
+        })
+        .unwrap();
+        let netlink = Netlink::open().unwrap();
+        let mut links = netlink.links().unwrap();
+        for link in &mut links {
+            link.kind = LinkKind::Tunnel;
+        }
+        for (may_call_hub, calls) in [(false, 0), (true, 1)] {
+            let lines = Isolation::new(&config)
+                .look_at_vpn(&netlink, &links, &[], &[], may_call_hub)
+                .unwrap();
+            let about = |text: &str| lines.iter().any(|line| line.text.contains(text));
+            assert!(about("the way to the hub is the VPN"), "{lines:?}");
+            assert_eq!(about("answers only through the VPN"), may_call_hub);
+            assert_eq!(hub.incoming().map_while(Result::ok).count(), calls);
         }
     }
 

@@ -69,7 +69,7 @@ pub fn check_config() -> ExitCode {
     }
     if let Some(container) = container {
         let mut found = container.check(&config, limits.as_ref());
-        found.extend(Isolation::new(&config).check());
+        found.extend(Isolation::new(&config).check(true));
         for line in found {
             if line.level == Level::Fail {
                 blockers.push(line.text);
@@ -127,7 +127,7 @@ pub fn check_isolation() -> ExitCode {
     let container = Container::read();
     let limits = run::enforce(&config).ok();
     let mut found = container.check(&config, limits.as_ref());
-    found.extend(Isolation::new(&config).check());
+    found.extend(Isolation::new(&config).check(true));
     let written = print(&found.iter().map(Line::to_string).collect::<Vec<_>>());
     ExitCode::from(u8::from(failed(&found) || !written))
 }
