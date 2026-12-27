@@ -28,44 +28,32 @@ mod database {
     const SQLITE_LENGTH_LIMIT: i32 = 1024 * 1024;
     const SQLITE_READONLY_CANTINIT: i32 = 1544;
 
-    pub enum TextValue {
-        Null,
-        Value(String),
-        Skip,
+    /// `None` for a value of the wrong kind or length, `Some(None)` for NULL.
+    pub fn text<'r>(row: &'r Row<'_>, column: usize) -> Option<Option<&'r str>> {
+        let value = row.get_ref(column).ok()?.as_str_or_null().ok()?;
+        (value.map_or(0, str::len) <= MAX_VALUE_BYTES).then_some(value)
     }
 
-    pub enum IntegerValue {
-        Null,
-        Value(i64),
-        Skip,
+    /// `None` for a value of the wrong kind, `Some(None)` for NULL.
+    pub fn integer(row: &Row<'_>, column: usize) -> Option<Option<i64>> {
+        row.get_ref(column).ok()?.as_i64_or_null().ok()
     }
 
-    pub fn text(row: &Row<'_>, column: usize) -> TextValue {
-        match row.get_ref(column) {
-            Ok(ValueRef::Null) => TextValue::Null,
-            Ok(ValueRef::Text(bytes)) => {
-                if bytes.len() > MAX_VALUE_BYTES {
-                    return TextValue::Skip;
-                }
-                match std::str::from_utf8(bytes) {
-                    Ok(value) => TextValue::Value(value.to_owned()),
-                    Err(_) => TextValue::Skip,
-                }
-            }
-            _ => TextValue::Skip,
+    /// Runs the first query that fits the tables of this database. A row for which `keep` returns
+    /// `None` is left out.
+    pub fn for_each_row(
+        connection: &Connection,
+        variants: &[&str],
+        mut keep: impl FnMut(&Row<'_>) -> Option<()>,
+    ) -> Option<()> {
+        let mut statement = variants
+            .iter()
+            .find_map(|query| connection.prepare(query).ok())?;
+        let mut rows = statement.query([]).ok()?;
+        while let Some(row) = rows.next().ok()? {
+            keep(row);
         }
-    }
-
-    pub fn integer(row: &Row<'_>, column: usize) -> IntegerValue {
-        match row.get_ref(column) {
-            Ok(ValueRef::Null) => IntegerValue::Null,
-            Ok(ValueRef::Integer(value)) => IntegerValue::Value(value),
-            _ => IntegerValue::Skip,
-        }
-    }
-
-    pub fn positive_size(value: i64) -> Option<u64> {
-        u64::try_from(value).ok().filter(|size| *size > 0)
+        Some(())
     }
 
     pub struct Opened {
@@ -98,15 +86,10 @@ mod database {
         } = open_database(path, LOAD_TIMEOUT)?;
         let mut sum = 0_u64;
         for variants in queries {
-            let mut statement = variants
-                .iter()
-                .find_map(|query| connection.prepare(query).ok())?;
-            let columns = statement.column_count();
-            let mut rows = statement.query([]).ok()?;
-            while let Some(row) = rows.next().ok()? {
+            for_each_row(&connection, variants, |row| {
                 let mut hasher = DefaultHasher::new();
-                for column in 0..columns {
-                    match row.get_ref(column).ok()? {
+                for value in (0..).map_while(|column| row.get_ref(column).ok()) {
+                    match value {
                         ValueRef::Null => hasher.write_u8(0),
                         ValueRef::Integer(value) => value.hash(&mut hasher),
                         ValueRef::Real(value) => value.to_bits().hash(&mut hasher),
@@ -114,7 +97,8 @@ mod database {
                     }
                 }
                 sum = sum.wrapping_add(hasher.finish());
-            }
+                Some(())
+            })?;
         }
         Some(Fingerprint { sum, outdated })
     }

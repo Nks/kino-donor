@@ -103,6 +103,22 @@ fn plex_size_column_controls_pair_and_base_matches() {
 }
 
 #[test]
+fn plex_without_tags_is_loaded_and_watched() {
+    let temp = tempfile::tempdir().unwrap();
+    let database = temp.path().join("plex.db");
+    plex_database(&database, true, false);
+    let connection = Connection::open(&database).unwrap();
+    connection.execute_batch("DROP TABLE taggings;").unwrap();
+    let film = plex::load(&database).unwrap();
+    assert!(film.lookup("/media/season/episode/movie.mkv", 0).is_some());
+    let before = plex::fingerprint(&database).unwrap();
+    connection
+        .execute_batch("DELETE FROM media_parts;")
+        .unwrap();
+    assert_ne!(plex::fingerprint(&database).unwrap(), before);
+}
+
+#[test]
 fn plex_loads_only_films_shows_seasons_and_episodes() {
     let temp = tempfile::tempdir().unwrap();
     let database = temp.path().join("types.db");
@@ -178,7 +194,11 @@ fn jellyfin_values_that_are_no_film_numbers_are_left_out() {
     let connection = Connection::open(&database).unwrap();
     let film = "/media/season/episode/movie.mkv";
     for (provider, wrong, right) in [
-        ("Imdb", "https://www.imdb.com/title/tt0133093/?ref_=x", "tt0133093"),
+        (
+            "Imdb",
+            "https://www.imdb.com/title/tt0133093/?ref_=x",
+            "tt0133093",
+        ),
         ("Imdb", "tt123456789", "TT12345678"),
         ("Tmdb", "<script>603</script>", "603"),
         ("Tvdb", "12345678901", "1234567890"),
