@@ -43,19 +43,25 @@ impl Default for HeartbeatSettings {
     }
 }
 
-pub type SendHandler =
-    dyn Fn(&Heartbeat, Option<&Publish>) -> Result<HeartbeatReply, HubError> + Send + Sync;
-pub type RttHandler = dyn Fn() -> Result<f64, HubError> + Send + Sync;
-pub type PublishHandler = dyn Fn() -> Option<Publish> + Send + Sync;
-pub type BlockedHandler = dyn Fn() -> Vec<PauseReason> + Send + Sync;
-pub type TickHandler = dyn Fn() + Send + Sync;
-pub type StreamsHandler = dyn Fn() -> usize + Send + Sync;
-pub type CountsHandler = dyn Fn() -> (usize, usize) + Send + Sync;
-pub type ObservedHandler = dyn Fn() -> Option<f64> + Send + Sync;
-pub type RejectedHandler = dyn Fn(u16) + Send + Sync;
-pub type WakeHandler = dyn Fn(Duration) -> bool + Send + Sync;
-pub type StatusHandler = dyn Fn(&Status) + Send + Sync;
-pub type RandomHandler = dyn Fn() -> f64 + Send + Sync;
+pub trait Donor: Sync {
+    fn send(
+        &self,
+        heartbeat: &Heartbeat,
+        publish: Option<&Publish>,
+    ) -> Result<HeartbeatReply, HubError>;
+    fn rtt(&self) -> Result<f64, HubError>;
+    fn publish(&self) -> Option<Publish>;
+    fn usage_blocked(&self) -> Vec<PauseReason>;
+    fn usage_tick(&self);
+    fn active_streams(&self) -> usize;
+    fn counts(&self) -> (usize, usize);
+    fn observed_mbps(&self) -> Option<f64>;
+    fn auth_ok(&self);
+    fn auth_rejected(&self, code: u16);
+    fn wake(&self, timeout: Duration) -> bool;
+    fn write_status(&self, status: &Status);
+    fn random(&self) -> f64;
+}
 
 #[derive(Debug)]
 pub struct SharedHeartbeat {
@@ -98,20 +104,8 @@ impl SharedHeartbeat {
 
 #[derive(Clone, Copy)]
 pub struct HeartbeatCtx<'a> {
-    pub send: &'a SendHandler,
-    pub rtt: &'a RttHandler,
-    pub publish: &'a PublishHandler,
-    pub usage_blocked: &'a BlockedHandler,
-    pub usage_tick: &'a TickHandler,
-    pub active_streams: &'a StreamsHandler,
-    pub counts: &'a CountsHandler,
-    pub observed_mbps: &'a ObservedHandler,
-    pub auth_ok: &'a TickHandler,
-    pub auth_rejected: &'a RejectedHandler,
+    pub donor: &'a dyn Donor,
     pub stop: &'a Stop,
-    pub wake: &'a WakeHandler,
-    pub status_writer: &'a StatusHandler,
-    pub random: &'a RandomHandler,
     pub shared: &'a SharedHeartbeat,
     pub settings: HeartbeatSettings,
     pub started_at: u64,
@@ -294,7 +288,7 @@ struct HousekeepingState {
 impl HousekeepingState {
     fn new(ctx: &HeartbeatCtx<'_>, started: Instant) -> Self {
         Self {
-            blocked: (ctx.usage_blocked)(),
+            blocked: ctx.donor.usage_blocked(),
             last_heartbeat_ok: ctx.shared.last_heartbeat_ok(),
             active_since: ctx.started_at,
             started_at: ctx.started_at,
@@ -304,7 +298,7 @@ impl HousekeepingState {
     }
 
     fn write_status(&self, ctx: &HeartbeatCtx<'_>) {
-        let (movies, tv) = (ctx.counts)();
+        let (movies, tv) = ctx.donor.counts();
         let status = Status {
             written_at: unix_now(),
             started_at: self.started_at,
@@ -312,17 +306,17 @@ impl HousekeepingState {
             last_heartbeat_ok: self.last_heartbeat_ok,
             interval_sec: ctx.settings.heartbeat_interval.as_secs(),
             blocked: self.blocked.clone(),
-            active_streams: count_u64((ctx.active_streams)()),
+            active_streams: count_u64(ctx.donor.active_streams()),
             observed_mbps: observed_mbps(ctx).unwrap_or(0.0),
             movies: count_u64(movies),
             tv: count_u64(tv),
             version: env!("CARGO_PKG_VERSION").to_owned(),
         };
-        (ctx.status_writer)(&status);
+        ctx.donor.write_status(&status);
     }
 
     fn refresh(&mut self, ctx: &HeartbeatCtx<'_>) {
-        let blocked = (ctx.usage_blocked)();
+        let blocked = ctx.donor.usage_blocked();
         let last_heartbeat_ok = ctx.shared.last_heartbeat_ok();
         if blocked == self.blocked && last_heartbeat_ok == self.last_heartbeat_ok {
             return;
@@ -377,7 +371,7 @@ pub fn housekeeping(ctx: HeartbeatCtx<'_>) {
         state.refresh(&ctx);
         let now = Instant::now();
         if now >= state.next_usage_tick {
-            (ctx.usage_tick)();
+            ctx.donor.usage_tick();
             state.next_usage_tick = later(Instant::now(), period(ctx.settings.usage_tick_interval));
             state.refresh(&ctx);
         }
@@ -404,7 +398,7 @@ pub fn beats(ctx: HeartbeatCtx<'_>) {
     let mut state = BeatState::new(started);
     while !ctx.stop.is_set() {
         let now = Instant::now();
-        if !(ctx.usage_blocked)().is_empty() {
+        if !ctx.donor.usage_blocked().is_empty() {
             state.blocked = true;
         } else if state.blocked {
             state.blocked = false;
@@ -431,7 +425,7 @@ pub fn beats(ctx: HeartbeatCtx<'_>) {
                     .saturating_duration_since(now),
             )
         };
-        let woke = (ctx.wake)(positive(wait));
+        let woke = ctx.donor.wake(positive(wait));
         if woke && !ctx.stop.is_set() {
             state.next_heartbeat = Instant::now();
         }
@@ -439,7 +433,7 @@ pub fn beats(ctx: HeartbeatCtx<'_>) {
 }
 
 fn perform_beat(ctx: &HeartbeatCtx<'_>, state: &mut BeatState) {
-    match (ctx.rtt)() {
+    match ctx.donor.rtt() {
         Ok(value) => state.last_rtt_ms = value,
         Err(error) => log::debug!("Health RTT probe failed: {error}"),
     }
@@ -447,7 +441,7 @@ fn perform_beat(ctx: &HeartbeatCtx<'_>, state: &mut BeatState) {
         return;
     }
     let scanning = ctx.shared.scanning();
-    let current = if scanning { None } else { (ctx.publish)() };
+    let current = if scanning { None } else { ctx.donor.publish() };
     let observed = observed_mbps(ctx);
     let now = Instant::now();
     let sent = state.catalog.snapshot_for_heartbeat(
@@ -464,7 +458,7 @@ fn perform_beat(ctx: &HeartbeatCtx<'_>, state: &mut BeatState) {
     if ctx.stop.is_set() {
         return;
     }
-    if !(ctx.usage_blocked)().is_empty() {
+    if !ctx.donor.usage_blocked().is_empty() {
         state.blocked = true;
         return;
     }
@@ -488,11 +482,11 @@ fn perform_beat(ctx: &HeartbeatCtx<'_>, state: &mut BeatState) {
         }
         Err(error) => {
             if let HubError::Auth(code) = error {
-                (ctx.auth_rejected)(code);
+                ctx.donor.auth_rejected(code);
             }
             log::warn!("Heartbeat failed: {error}");
             let interval = period(ctx.settings.heartbeat_interval);
-            state.next_heartbeat = later(finished, spread(interval, (ctx.random)()));
+            state.next_heartbeat = later(finished, spread(interval, ctx.donor.random()));
         }
     }
 }
@@ -505,10 +499,10 @@ fn send_with_retry(
     retry: Duration,
 ) -> Result<bool, HubError> {
     let mut publish = publish;
-    let mut result = (ctx.send)(heartbeat, publish.as_ref());
+    let mut result = ctx.donor.send(heartbeat, publish.as_ref());
     if publish.is_some() && matches!(result, Err(HubError::PublishChanged)) {
-        publish = (ctx.publish)();
-        result = (ctx.send)(heartbeat, publish.as_ref());
+        publish = ctx.donor.publish();
+        result = ctx.donor.send(heartbeat, publish.as_ref());
     }
     match (result, publish) {
         (Ok(reply), publish) => Ok(apply_reply(
@@ -525,7 +519,7 @@ fn send_with_retry(
                 publish.sha256.as_str(),
                 Instant::now(),
                 retry,
-                (ctx.random)(),
+                ctx.donor.random(),
             );
             if let Some(wait) = wait {
                 log::info!(
@@ -540,7 +534,7 @@ fn send_with_retry(
                 publish.sha256.as_str(),
                 Instant::now(),
                 retry,
-                (ctx.random)(),
+                ctx.donor.random(),
             );
             log::warn!(
                 "Hub did not take the catalog; sending it again in {}s at the earliest",
@@ -560,12 +554,13 @@ fn apply_reply(
     retry: Duration,
     rtt_ms: f64,
 ) -> bool {
-    (ctx.auth_ok)();
+    ctx.donor.auth_ok();
     let now = Instant::now();
     match publish {
         Some(publish) => {
             if reply.paused {
-                let wait = catalog.mark_paused(publish.sha256.as_str(), now, retry, (ctx.random)());
+                let wait =
+                    catalog.mark_paused(publish.sha256.as_str(), now, retry, ctx.donor.random());
                 log::info!(
                     "Hub paused catalog ingest; deferring catalog resend for {}s",
                     wait.as_secs()
@@ -590,7 +585,7 @@ fn apply_reply(
 }
 
 fn observed_mbps(ctx: &HeartbeatCtx<'_>) -> Option<f64> {
-    let observed = (ctx.observed_mbps)()?;
+    let observed = ctx.donor.observed_mbps()?;
     if ctx.settings.rate_limit_enabled && ctx.settings.pledged_mbps > 0.0 {
         let capped = observed.min(ctx.settings.pledged_mbps);
         Some(round_mbps(capped))

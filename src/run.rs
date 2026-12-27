@@ -13,16 +13,14 @@ use std::time::Duration;
 use crate::app::App;
 use crate::catalog::ids::{self, merge};
 use crate::catalog::scan::{FilmNumbers, ScanCtx, Scanner, TRIGGER_DISTANCE};
-use crate::catalog::state::StateDir;
+use crate::catalog::state::Publish;
 use crate::config::{Config, is_file_system_root, parse_bool, tmpdir_from_env};
 use crate::fsroot::{MediaRoot, Roots};
-use crate::health;
+use crate::health::{self, Status};
 use crate::heartbeat::{
-    self, BlockedHandler, CountsHandler, HeartbeatCtx, HeartbeatSettings, ObservedHandler,
-    PublishHandler, RejectedHandler, RttHandler, SendHandler, SharedHeartbeat, StatusHandler,
-    StreamsHandler, TickHandler, WakeHandler,
+    self, Donor, HeartbeatCtx, HeartbeatSettings, SharedHeartbeat, random_fraction,
 };
-use crate::hub::http::HubClient;
+use crate::hub::http::{Heartbeat, HeartbeatReply, HubClient, HubError};
 use crate::hub::pool::{BoolCallback, PoolHandle, Supervisor, SupervisorCtx, TunnelHandler};
 use crate::hub::tunnel::{TlsSetup, TunnelCloser};
 use crate::isolation::{self, Container, Isolation, Level, Line};
@@ -34,11 +32,14 @@ use crate::shutdown::install_signal_handlers;
 use crate::sync::{lock, wait_while};
 use crate::time::unix_now;
 use crate::types::{Kind, ProbeOutcome};
+use crate::usage::PauseReason;
 use crate::webhook;
 
 pub(crate) const ROOT_REFUSED: &str = "refusing to run as root; set ALLOW_ROOT=1";
 const POOL_STOP_TIMEOUT: Duration = Duration::from_secs(8);
 const TRANSFER_STOP_GRACE: Duration = Duration::from_secs(1);
+
+type ScannedCallback = dyn Fn() + Send + Sync;
 
 pub fn run() -> ExitCode {
     if refuses_root() {
@@ -88,8 +89,7 @@ pub fn run() -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let client =
-        Arc::new(HubClient::new(app.cfg.as_ref(), &tls).interrupted_by(upload_interrupted(&app)));
+    let client = HubClient::new(app.cfg.as_ref(), &tls).interrupted_by(upload_interrupted(&app));
     let started_at = unix_now();
     let _status_file = StatusFile {
         dir: &app.cfg.tmpdir,
@@ -169,24 +169,18 @@ pub fn run() -> ExitCode {
     *lock(&pool_slot) = Some(pool.clone());
     pool.notify();
 
-    let heartbeat_shared = HeartbeatShared {
+    let donor = Arc::new(RunningDonor {
         app: Arc::clone(&app),
         client,
-        state: app.state.clone(),
         pool: pool.clone(),
-        index: app.index.clone(),
-        throughput: app.throughput.clone(),
-        shared: Arc::clone(&shared_heartbeat),
-        wake: Arc::clone(&wake_signal),
-        tmpdir: app.cfg.tmpdir.clone(),
-        settings: heartbeat_settings(app.cfg.as_ref()),
+        shared: shared_heartbeat,
+        wake: wake_signal,
         started_at,
-    };
-    let beat_shared = heartbeat_shared.clone();
-    let beat_handlers = HeartbeatHandlers::new(&beat_shared);
+    });
+    let beating = Arc::clone(&donor);
     let _beats_thread = match thread::Builder::new()
         .name("heartbeat-beats".to_owned())
-        .spawn(move || heartbeat::beats(beat_handlers.ctx(&beat_shared)))
+        .spawn(move || heartbeat::beats(beating.heartbeat_ctx()))
     {
         Ok(handle) => handle,
         Err(error) => {
@@ -196,8 +190,7 @@ pub fn run() -> ExitCode {
         }
     };
 
-    let housekeeping_handlers = HeartbeatHandlers::new(&heartbeat_shared);
-    heartbeat::housekeeping(housekeeping_handlers.ctx(&heartbeat_shared));
+    heartbeat::housekeeping(donor.heartbeat_ctx());
     if finish_shutdown(app.as_ref(), &pool, &active_tunnels) {
         log::info!("Donor agent stopped cleanly");
     }
@@ -355,7 +348,7 @@ fn scanned_callback(
     shared_heartbeat: &Arc<SharedHeartbeat>,
     wake_signal: &Arc<WakeSignal>,
     pool_slot: &Arc<Mutex<Option<PoolHandle>>>,
-) -> Arc<TickHandler> {
+) -> Arc<ScannedCallback> {
     let shared = Arc::clone(shared_heartbeat);
     let wake = Arc::clone(wake_signal);
     let pool_slot = Arc::clone(pool_slot);
@@ -372,7 +365,7 @@ fn scanned_callback(
 fn make_scanner(
     app: &Arc<App>,
     shared_heartbeat: &Arc<SharedHeartbeat>,
-    scanned: &Arc<TickHandler>,
+    scanned: &Arc<ScannedCallback>,
     media_ids: &Arc<PassCache<MediaServerIds>>,
 ) -> Scanner {
     let config = Arc::clone(&app.cfg);
@@ -491,112 +484,87 @@ fn heartbeat_settings(config: &Config) -> HeartbeatSettings {
     }
 }
 
-#[derive(Clone)]
-struct HeartbeatShared {
+struct RunningDonor {
     app: Arc<App>,
-    client: Arc<HubClient>,
-    state: StateDir,
+    client: HubClient,
     pool: PoolHandle,
-    index: crate::catalog::index::SharedIndex,
-    throughput: crate::serve::ratelimit::Throughput,
     shared: Arc<SharedHeartbeat>,
     wake: Arc<WakeSignal>,
-    tmpdir: PathBuf,
-    settings: HeartbeatSettings,
     started_at: u64,
 }
 
-struct HeartbeatHandlers {
-    send: Arc<SendHandler>,
-    rtt: Arc<RttHandler>,
-    publish: Arc<PublishHandler>,
-    usage_blocked: Arc<BlockedHandler>,
-    usage_tick: Arc<TickHandler>,
-    active_streams: Arc<StreamsHandler>,
-    counts: Arc<CountsHandler>,
-    observed_mbps: Arc<ObservedHandler>,
-    auth_ok: Arc<TickHandler>,
-    auth_rejected: Arc<RejectedHandler>,
-    wake: Arc<WakeHandler>,
-    status_writer: Arc<StatusHandler>,
+impl RunningDonor {
+    fn heartbeat_ctx(&self) -> HeartbeatCtx<'_> {
+        HeartbeatCtx {
+            donor: self,
+            stop: &self.app.stop,
+            shared: &self.shared,
+            settings: heartbeat_settings(&self.app.cfg),
+            started_at: self.started_at,
+        }
+    }
 }
 
-impl HeartbeatHandlers {
-    fn new(shared: &HeartbeatShared) -> Self {
-        let client = Arc::clone(&shared.client);
-        let send: Arc<SendHandler> =
-            Arc::new(move |heartbeat, publish| client.heartbeat(heartbeat, publish));
-        let client = Arc::clone(&shared.client);
-        let rtt: Arc<RttHandler> = Arc::new(move || client.rtt_ms());
-        let state = shared.state.clone();
-        let publish: Arc<PublishHandler> = Arc::new(move || state.publish());
-        let app = Arc::clone(&shared.app);
-        let usage_blocked: Arc<BlockedHandler> = Arc::new(move || {
-            app.usage.tick();
-            app.usage.reasons()
-        });
-        let app = Arc::clone(&shared.app);
-        let usage_tick: Arc<TickHandler> = Arc::new(move || {
-            app.usage.tick();
-            sandbox::has_stuck_children();
-        });
-        let pool = shared.pool.clone();
-        let active_streams: Arc<StreamsHandler> = Arc::new(move || pool.active());
-        let index = shared.index.clone();
-        let counts: Arc<CountsHandler> = Arc::new(move || {
-            let index = index.load();
-            (index.count(Kind::Movies), index.count(Kind::Tv))
-        });
-        let throughput = shared.throughput.clone();
-        let observed_mbps: Arc<ObservedHandler> = Arc::new(move || throughput.observed_mbps());
-        let pool = shared.pool.clone();
-        let auth_ok: Arc<TickHandler> = Arc::new(move || pool.auth_ok());
-        let pool = shared.pool.clone();
-        let auth_rejected: Arc<RejectedHandler> = Arc::new(move |code| pool.auth_rejected(code));
-        let wake = Arc::clone(&shared.wake);
-        let wake_handler: Arc<WakeHandler> = Arc::new(move |duration| wake.wait(duration));
-        let tmpdir = shared.tmpdir.clone();
-        let status_writer: Arc<StatusHandler> = Arc::new(move |status| {
-            if let Err(error) = health::write(&tmpdir, status) {
-                log::warn!("could not write health status: {error}");
-            }
-        });
-        Self {
-            send,
-            rtt,
-            publish,
-            usage_blocked,
-            usage_tick,
-            active_streams,
-            counts,
-            observed_mbps,
-            auth_ok,
-            auth_rejected,
-            wake: wake_handler,
-            status_writer,
+impl Donor for RunningDonor {
+    fn send(
+        &self,
+        heartbeat: &Heartbeat,
+        publish: Option<&Publish>,
+    ) -> Result<HeartbeatReply, HubError> {
+        self.client.heartbeat(heartbeat, publish)
+    }
+
+    fn rtt(&self) -> Result<f64, HubError> {
+        self.client.rtt_ms()
+    }
+
+    fn publish(&self) -> Option<Publish> {
+        self.app.state.publish()
+    }
+
+    fn usage_blocked(&self) -> Vec<PauseReason> {
+        self.app.usage.tick();
+        self.app.usage.reasons()
+    }
+
+    fn usage_tick(&self) {
+        self.app.usage.tick();
+        sandbox::has_stuck_children();
+    }
+
+    fn active_streams(&self) -> usize {
+        self.pool.active()
+    }
+
+    fn counts(&self) -> (usize, usize) {
+        let index = self.app.index.load();
+        (index.count(Kind::Movies), index.count(Kind::Tv))
+    }
+
+    fn observed_mbps(&self) -> Option<f64> {
+        self.app.throughput.observed_mbps()
+    }
+
+    fn auth_ok(&self) {
+        self.pool.auth_ok();
+    }
+
+    fn auth_rejected(&self, code: u16) {
+        self.pool.auth_rejected(code);
+    }
+
+    fn wake(&self, timeout: Duration) -> bool {
+        self.wake.wait(timeout)
+    }
+
+    fn write_status(&self, status: &Status) {
+        if let Err(error) = health::write(&self.app.cfg.tmpdir, status) {
+            log::warn!("could not write health status: {error}");
         }
     }
 
-    fn ctx<'a>(&'a self, shared: &'a HeartbeatShared) -> HeartbeatCtx<'a> {
-        HeartbeatCtx {
-            send: self.send.as_ref(),
-            rtt: self.rtt.as_ref(),
-            publish: self.publish.as_ref(),
-            usage_blocked: self.usage_blocked.as_ref(),
-            usage_tick: self.usage_tick.as_ref(),
-            active_streams: self.active_streams.as_ref(),
-            counts: self.counts.as_ref(),
-            observed_mbps: self.observed_mbps.as_ref(),
-            auth_ok: self.auth_ok.as_ref(),
-            auth_rejected: self.auth_rejected.as_ref(),
-            stop: &shared.app.as_ref().stop,
-            wake: self.wake.as_ref(),
-            status_writer: self.status_writer.as_ref(),
-            random: &heartbeat::random_fraction,
-            shared: shared.shared.as_ref(),
-            settings: shared.settings,
-            started_at: shared.started_at,
-        }
+    fn random(&self) -> f64 {
+        random_fraction()
     }
 }
 
@@ -1052,7 +1020,7 @@ mod tests {
             }
             loaded
         }));
-        let scanned: Arc<TickHandler> = Arc::new(|| {});
+        let scanned: Arc<ScannedCallback> = Arc::new(|| {});
         let heartbeat = Arc::new(SharedHeartbeat::new());
         let scanner = make_scanner(&app, &heartbeat, &scanned, &media_ids);
         let list = path("state").join(crate::catalog::state::PUBLISH_FILE);

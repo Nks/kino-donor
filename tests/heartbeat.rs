@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use kino_donor::catalog::state::Publish;
 use kino_donor::health::Status;
 use kino_donor::heartbeat::{
-    CatalogSend, HeartbeatCtx, HeartbeatSettings, SharedHeartbeat, beats, housekeeping,
+    CatalogSend, Donor, HeartbeatCtx, HeartbeatSettings, SharedHeartbeat, beats, housekeeping,
     random_fraction,
 };
 use kino_donor::hub::http::{Heartbeat, HeartbeatReply, HubError};
@@ -29,8 +29,6 @@ type RttClosure = dyn Fn() -> Result<f64, HubError> + Send + Sync;
 type PublishClosure = dyn Fn() -> Option<Publish> + Send + Sync;
 type BlockedClosure = dyn Fn() -> Vec<PauseReason> + Send + Sync;
 type TickClosure = dyn Fn() + Send + Sync;
-type StreamsClosure = dyn Fn() -> usize + Send + Sync;
-type CountsClosure = dyn Fn() -> (usize, usize) + Send + Sync;
 type ObservedClosure = dyn Fn() -> Option<f64> + Send + Sync;
 type RejectedClosure = dyn Fn(u16) + Send + Sync;
 type WakeClosure = dyn Fn(Duration) -> bool + Send + Sync;
@@ -43,8 +41,6 @@ struct Harness {
     publish: Box<PublishClosure>,
     usage_blocked: Box<BlockedClosure>,
     usage_tick: Box<TickClosure>,
-    active_streams: Box<StreamsClosure>,
-    counts: Box<CountsClosure>,
     observed_mbps: Box<ObservedClosure>,
     auth_ok: Box<TickClosure>,
     auth_rejected: Box<RejectedClosure>,
@@ -65,8 +61,6 @@ impl Harness {
             publish: Box::new(|| None),
             usage_blocked: Box::new(Vec::new),
             usage_tick: Box::new(|| {}),
-            active_streams: Box::new(|| 0),
-            counts: Box::new(|| (0, 0)),
             observed_mbps: Box::new(|| None),
             auth_ok: Box::new(|| {}),
             auth_rejected: Box::new(|_| {}),
@@ -85,24 +79,70 @@ impl Harness {
 
     fn ctx(&self) -> HeartbeatCtx<'_> {
         HeartbeatCtx {
-            send: self.send.as_ref(),
-            rtt: self.rtt.as_ref(),
-            publish: self.publish.as_ref(),
-            usage_blocked: self.usage_blocked.as_ref(),
-            usage_tick: self.usage_tick.as_ref(),
-            active_streams: self.active_streams.as_ref(),
-            counts: self.counts.as_ref(),
-            observed_mbps: self.observed_mbps.as_ref(),
-            auth_ok: self.auth_ok.as_ref(),
-            auth_rejected: self.auth_rejected.as_ref(),
+            donor: self,
             stop: &self.stop,
-            wake: self.wake.as_ref(),
-            status_writer: self.status_writer.as_ref(),
-            random: self.random.as_ref(),
             shared: &self.shared,
             settings: self.settings,
             started_at: self.started_at,
         }
+    }
+}
+
+impl Donor for Harness {
+    fn send(
+        &self,
+        heartbeat: &Heartbeat,
+        publish: Option<&Publish>,
+    ) -> Result<HeartbeatReply, HubError> {
+        (self.send)(heartbeat, publish)
+    }
+
+    fn rtt(&self) -> Result<f64, HubError> {
+        (self.rtt)()
+    }
+
+    fn publish(&self) -> Option<Publish> {
+        (self.publish)()
+    }
+
+    fn usage_blocked(&self) -> Vec<PauseReason> {
+        (self.usage_blocked)()
+    }
+
+    fn usage_tick(&self) {
+        (self.usage_tick)();
+    }
+
+    fn active_streams(&self) -> usize {
+        0
+    }
+
+    fn counts(&self) -> (usize, usize) {
+        (0, 0)
+    }
+
+    fn observed_mbps(&self) -> Option<f64> {
+        (self.observed_mbps)()
+    }
+
+    fn auth_ok(&self) {
+        (self.auth_ok)();
+    }
+
+    fn auth_rejected(&self, code: u16) {
+        (self.auth_rejected)(code);
+    }
+
+    fn wake(&self, timeout: Duration) -> bool {
+        (self.wake)(timeout)
+    }
+
+    fn write_status(&self, status: &Status) {
+        (self.status_writer)(status);
+    }
+
+    fn random(&self) -> f64 {
+        (self.random)()
     }
 }
 
