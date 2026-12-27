@@ -1,12 +1,11 @@
 use std::cell::Cell;
 use std::collections::HashMap;
-use std::collections::hash_map::RandomState;
-use std::hash::{BuildHasher, Hasher};
 use std::io;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use crate::config::Config;
+use crate::heartbeat::random_fraction;
 use crate::hub::tunnel::{ConnectError, RefusedCommand, TlsSetup, Tunnel, TunnelCloser, connect};
 use crate::shutdown::Stop;
 use crate::types::Verdict;
@@ -691,7 +690,7 @@ fn is_recent(at: Option<Instant>, now: Instant) -> bool {
     at.is_some_and(|at| now.saturating_duration_since(at) < LOSS_QUIET_TIME)
 }
 
-fn random_fraction(random: f64) -> f64 {
+fn clamp_fraction(random: f64) -> f64 {
     if random.is_finite() {
         random.clamp(0.0, 1.0)
     } else {
@@ -700,11 +699,11 @@ fn random_fraction(random: f64) -> f64 {
 }
 
 fn random_duration(min: Duration, max: Duration, random: f64) -> Duration {
-    min.saturating_add((max - min).mul_f64(random_fraction(random)))
+    min.saturating_add((max - min).mul_f64(clamp_fraction(random)))
 }
 
 fn auth_pause_duration(base: Duration, random: f64) -> Duration {
-    base.mul_f64(1.0 + random_fraction(random) * 0.2)
+    base.mul_f64(1.0 + clamp_fraction(random) * 0.2)
 }
 
 pub type BoolCallback = Arc<dyn Fn() -> bool + Send + Sync>;
@@ -814,7 +813,7 @@ impl PoolHandle {
             let mut inner = lock(&self.shared.inner);
             let new_pause = inner
                 .pool
-                .auth_rejected_with_jitter(Instant::now(), random_unit());
+                .auth_rejected_with_jitter(Instant::now(), random_fraction());
             inner.recovery_log_pending = true;
             let pause = inner.pool.auth_pause();
             self.shared.notify_change(&mut inner);
@@ -1151,7 +1150,7 @@ fn wait_connect_gap(runtime: &Runtime, shared: &Shared, first: bool) -> bool {
     if inner.pool.wanted(started) == 0 {
         return false;
     }
-    let gap = inner.pool.connect_gap(random_unit());
+    let gap = inner.pool.connect_gap(random_fraction());
     if !inner.pool.is_paced() {
         drop(inner);
         if !first {
@@ -1313,7 +1312,7 @@ fn worker_main(worker: WorkerCtx) {
                 let new_pause = inner.pool.connect_auth_rejected_with_jitter(
                     Instant::now(),
                     attempt,
-                    random_unit(),
+                    random_fraction(),
                 );
                 inner.recovery_log_pending = true;
                 let pause = inner.pool.auth_pause();
@@ -1404,7 +1403,7 @@ fn worker_main(worker: WorkerCtx) {
                 let mut inner = lock(&shared.inner);
                 inner
                     .pool
-                    .command_judged(Instant::now(), verdict, held, lived, random_unit());
+                    .command_judged(Instant::now(), verdict, held, lived, random_fraction());
                 shared.notify_change(&mut inner);
                 inner.pool.take_loss_warning()
             };
@@ -1418,7 +1417,7 @@ fn worker_main(worker: WorkerCtx) {
         let proven = if lost {
             inner
                 .pool
-                .idle_lost(now, attempt.id(), lived, random_unit())
+                .idle_lost(now, attempt.id(), lived, random_fraction())
         } else {
             inner.pool.idle_ended(now, attempt.id())
         };
@@ -1451,13 +1450,8 @@ fn worker_main(worker: WorkerCtx) {
     }
 }
 
-fn random_unit() -> f64 {
-    let value = RandomState::new().build_hasher().finish();
-    (value >> 11) as f64 / 9_007_199_254_740_992.0
-}
-
 fn random_factor() -> f64 {
-    0.5 + random_unit() * 0.5
+    0.5 + random_fraction() * 0.5
 }
 
 fn close_idle(shared: &Shared) {
