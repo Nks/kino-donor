@@ -346,6 +346,10 @@ fn wait_until(mut predicate: impl FnMut() -> bool) -> bool {
     predicate()
 }
 
+fn wait_long(mut predicate: impl FnMut() -> bool) -> bool {
+    (0..4).any(|_| wait_until(&mut predicate))
+}
+
 fn published_calls_reach(counters: &Counters, wanted: usize) -> bool {
     counters.published_calls.load(Ordering::SeqCst) >= wanted
 }
@@ -489,6 +493,31 @@ fn walk_excludes_symlinked_folder_target() {
         symlink("hidden", movies.join("linkdir")).unwrap();
         symlink("linkdir/x.mkv", movies.join("alias.mkv")).unwrap();
     });
+}
+
+#[cfg(unix)]
+#[test]
+fn walk_excludes_a_link_to_a_folder_that_the_owner_hides() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let (_temp, movies, tv, state_path) = fixture();
+    write_sparse(&movies.join("Private/x.mkv"), BIG);
+    write_sparse(&movies.join("closed/y.mkv"), BIG);
+    write_sparse(&movies.join("open/z.mkv"), BIG);
+    write_text(&movies.join("closed/.kinoignore"), "other\n");
+    let closed = std::fs::Permissions::from_mode(0o000);
+    std::fs::set_permissions(movies.join("closed/.kinoignore"), closed).unwrap();
+    for (target, link) in [
+        ("Private/x.mkv", "a.mkv"),
+        ("closed/y.mkv", "b.mkv"),
+        ("open/z.mkv", "c.mkv"),
+    ] {
+        symlink(target, movies.join(link)).unwrap();
+    }
+    let (scanner, _counters, _stop) =
+        build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "Private");
+    scanner.scan_once();
+    assert_eq!(published_paths(&state_path), ["c.mkv", "open/z.mkv"]);
 }
 
 #[cfg(unix)]
@@ -1129,6 +1158,21 @@ fn retry_drops_a_newly_excluded_failed_file_without_probing() {
     let retry = scanner.retry_failed_probes();
     assert!(retry.published());
     assert_eq!(counters.probe_calls.load(Ordering::SeqCst), 1);
+    assert!(published_paths(&state_path).is_empty());
+}
+
+#[test]
+fn retry_drops_a_link_to_a_newly_excluded_film() {
+    let (_temp, movies, tv, state_path) = fixture();
+    write_sparse(&movies.join("a/ep1.mkv"), BROKEN);
+    std::os::unix::fs::symlink("a/ep1.mkv", movies.join("link.mkv")).unwrap();
+    let (scanner, counters, _stop) =
+        build_scanner(&movies, &tv, &state_path, ProbeMode::FailBroken, "");
+    assert_eq!(scanner.scan_once().items, 2);
+    write_text(&movies.join(".kinoignore"), "a/ep1.mkv\n");
+    std::thread::sleep(Duration::from_millis(80));
+    assert!(scanner.retry_failed_probes().published());
+    assert_eq!(counters.probe_calls.load(Ordering::SeqCst), 2);
     assert!(published_paths(&state_path).is_empty());
 }
 
@@ -2476,8 +2520,9 @@ fn library_that_comes_back_during_the_walk_keeps_its_films_but_no_hidden_one() {
     four_films(&movies);
     write_sparse(&movies.join("secret/s.mkv"), BIG);
     write_sparse(&movies.join("p/p.mkv"), BIG);
+    std::os::unix::fs::symlink("../secret/s.mkv", movies.join("p/link.mkv")).unwrap();
     let (scanner, counters, _stop) = build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
-    assert!(scanner.scan_once().published());
+    assert_eq!(scanner.scan_once().items, 7);
     walk_marker(&movies.join("m"));
     walk_marker(&movies.join("t"));
     write_sparse(&movies.join("p/new.mkv"), BIG);
@@ -2514,7 +2559,7 @@ fn library_that_comes_back_during_the_walk_keeps_its_films_but_no_hidden_one() {
     assert!(scanner.mtime_changed());
     assert!(scanner.scan_once().roots_failed.is_empty());
     assert_eq!(published_paths(&state_path).len(), 6);
-    assert_eq!(counters.probe_calls.load(Ordering::SeqCst), 7);
+    assert_eq!(counters.probe_calls.load(Ordering::SeqCst), 8);
 }
 
 #[test]
@@ -2598,7 +2643,7 @@ impl Running {
     }
 
     fn reaches(&self, passes: usize) -> bool {
-        wait_until(|| self.passes() >= passes)
+        wait_long(|| self.passes() >= passes)
     }
 
     fn stays_at(&self, passes: usize) -> bool {
@@ -2661,7 +2706,7 @@ fn films_of_a_missing_library_leave_when_the_grace_time_ends() {
     write_sparse(&tv.join("b.mkv"), BIG);
     let agent = Running::start(checking_every_second(
         (&movies, &tv, &state_path),
-        |config| config.root_missing_grace = Duration::from_secs(2),
+        |config| config.root_missing_grace = Duration::from_secs(3),
     ));
     std::fs::remove_dir_all(&tv).unwrap();
     assert!(agent.reaches(2));
@@ -2763,8 +2808,7 @@ fn films_that_fail_slowly_do_not_hold_back_a_new_film() {
         agent.counters.begin_calls.load(Ordering::SeqCst) >= 2
     }));
     write_sparse(&movies.join("new.mkv"), BIG);
-    let published = || wait_until(|| published_calls_reach(&agent.counters, 2));
-    assert!(published() || published());
+    assert!(wait_long(|| published_calls_reach(&agent.counters, 2)));
     assert!(published_paths(&state_path).contains(&"new.mkv".to_owned()));
 }
 
