@@ -1447,6 +1447,38 @@ fn an_ffmpeg_that_ends_like_a_failed_set_up_is_still_remembered() {
 }
 
 #[test]
+fn a_film_that_gave_no_track_rests_for_ten_times_its_cost() {
+    let library = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    make_mp4(&library.path().join("movie.mp4"));
+    let root = MediaRoot::open(Kind::Movies, library.path()).unwrap();
+    let mut config = test_config(scratch.path());
+    config.landlock = LandlockMode::Off;
+    config.sub_fail_retry = Duration::ZERO;
+    config.ffmpeg_path = scratch.path().join("idle-ffmpeg");
+    let runs = scratch.path().join("runs");
+    std::fs::write(&runs, "").unwrap();
+    write_program(
+        &config.ffmpeg_path,
+        &format!(
+            "#!/bin/sh\necho run >> '{}'\nexec sleep 1\n",
+            runs.display()
+        ),
+    );
+    let ctx = SubsCtx {
+        config: &config,
+        is_stopped: &|| false,
+        failures: &FailureMemory::new(),
+        is_excluded: &|_, _| false,
+    };
+    for _ in 0..2 {
+        let reply = extract(&ctx, &root, "movie.mp4", MAX_SUB_TRACK_BYTES).unwrap();
+        assert!(reply.ok && reply.tracks.is_empty(), "{reply:?}");
+    }
+    assert_eq!(std::fs::read_to_string(&runs).unwrap(), "run\n");
+}
+
+#[test]
 fn a_film_that_gave_no_track_rests_like_a_failed_one() {
     let library = tempfile::tempdir().unwrap();
     let scratch = tempfile::tempdir().unwrap();
@@ -1455,7 +1487,8 @@ fn a_film_that_gave_no_track_rests_like_a_failed_one() {
     let root = MediaRoot::open(Kind::Movies, library.path()).unwrap();
     let mut config = test_config(scratch.path());
     config.landlock = LandlockMode::Off;
-    config.sub_fail_retry = Duration::ZERO;
+    // Longer than the other tests can keep the second request waiting for the slot
+    config.sub_fail_retry = Duration::from_secs(1800);
     config.sub_timeout_max = Duration::from_secs(5);
     config.ffmpeg_path = library.path().join("idle-ffmpeg");
     let runs = library.path().join("runs");
