@@ -141,11 +141,17 @@ impl StateDir {
     }
 
     pub fn load_dirs(&self) -> HashMap<String, i64> {
-        read_dirs(self).unwrap_or_default()
+        read_dirs(self).unwrap_or_else(|error| {
+            log::warn!("cannot read the saved folders: {error}");
+            HashMap::new()
+        })
     }
 
     pub fn load_journal(&self) -> JournalMap {
-        read_journal(self).unwrap_or_default()
+        read_journal(self).unwrap_or_else(|error| {
+            log::warn!("cannot read the saved probe results: {error}");
+            HashMap::new()
+        })
     }
 
     pub fn load_index(&self) -> Option<Index> {
@@ -159,7 +165,10 @@ impl StateDir {
                 shared.rebuild_after = None;
                 return None;
             }
-            Err(_) => return None,
+            Err(error) => {
+                log::warn!("cannot read the saved film list: {error}");
+                return None;
+            }
         };
         shared.set_catalog(open_read(self, CATALOG_FILE).ok(), generation);
         if let Some(publish) = self.valid_publish(&catalog, index.len()) {

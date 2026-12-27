@@ -186,6 +186,7 @@ struct WalkState<'a> {
 struct Pass {
     journal_map: JournalMap,
     journal: Option<Journal>,
+    journal_warned: bool,
     set_aside: JournalMap,
     set_aside_grew: bool,
     failed: FailedMap,
@@ -203,6 +204,13 @@ impl Pass {
             .extend(self.journal_map.extract_if(|(journaled, _, _, _), probe| {
                 *journaled == kind && matches!(probe, ProbeOutcome::Ok(_))
             }));
+    }
+
+    fn journal_failed(&mut self, error: &std::io::Error) {
+        if !self.journal_warned {
+            warn!("cannot save probe results: {error}");
+            self.journal_warned = true;
+        }
     }
 
     fn take_failed(&mut self, first_wait: Duration) -> FailedMap {
@@ -1032,7 +1040,9 @@ impl Scanner {
         if (pass.journal.is_some() || !pass.journal_map.is_empty() || pass.set_aside_grew)
             && let Some(journal) = self.open_journal(&mut pass)
         {
-            let _ = journal.clear();
+            if let Err(error) = journal.clear() {
+                warn!("cannot remove the saved probe results: {error}");
+            }
             self.journal_set_aside(&pass.set_aside);
         }
         if pass.summary.published {
@@ -1096,9 +1106,9 @@ impl Scanner {
         if fresh
             && !is_unchanged(old, &record)
             && let Some(journal) = self.open_journal(pass)
-            && journal.append(&record).is_err()
+            && let Err(error) = journal.append(&record)
         {
-            warn!("failed to journal probe result");
+            pass.journal_failed(&error);
         }
         Checked::Record(record)
     }
@@ -1128,7 +1138,7 @@ impl Scanner {
             let flush_every = self.ctx.config.probe_cache_flush_every;
             match self.ctx.state.journal(flush_every) {
                 Ok(journal) => pass.journal = Some(journal),
-                Err(_) => pass.summary.scan_errors += 1,
+                Err(error) => pass.journal_failed(&error),
             }
         }
         pass.journal.as_ref()

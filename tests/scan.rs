@@ -2881,3 +2881,38 @@ fn last_line_of_a_scan_counts_the_films_that_could_not_be_read() {
         assert!(!line.contains(".mkv"), "{line}");
     }
 }
+
+#[test]
+fn saved_files_that_cannot_be_used_are_named_with_the_reason() {
+    let (_temp, movies, tv, state_path) = fixture();
+    for name in ["a.mkv", "b.mkv", "c.mkv"] {
+        write_sparse(&movies.join(name), BIG);
+    }
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let noted = Arc::clone(&lines);
+    let hook = move |line: &str| {
+        if line.starts_with("WARN") {
+            noted.lock().unwrap().push(line.to_owned());
+        }
+    };
+    let files = ["catalog.v1.jsonl", "dirs.v1.jsonl", "journal.v1.jsonl"];
+    drop(build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, ""));
+    for file in files {
+        std::fs::create_dir(state_path.join(file)).unwrap();
+    }
+    with_log(hook, || {
+        let (scanner, _counters, _stop) =
+            build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
+        scanner.scan_once();
+    });
+    let lines = lines.lock().unwrap();
+    let count = |text: &str| lines.iter().filter(|line| line.contains(text)).count();
+    for text in [
+        "cannot read the saved film list: ",
+        "cannot read the saved folders: ",
+        "cannot read the saved probe results: ",
+        "cannot save probe results: ",
+    ] {
+        assert_eq!(count(text), 1, "{text}: {lines:?}");
+    }
+}
