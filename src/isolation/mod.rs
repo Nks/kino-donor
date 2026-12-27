@@ -90,7 +90,7 @@ impl fmt::Display for Line {
 fn line(level: Level, text: impl Into<String>) -> Line {
     Line {
         level,
-        text: text.into(),
+        text: escape_text(&text.into()),
     }
 }
 
@@ -179,7 +179,7 @@ fn judge_files(
             std::iter::once(path)
                 .chain(below)
                 .filter(|path| !read_only(path))
-                .map(|path| shown(path)),
+                .map(|path| path.display().to_string()),
         );
     }
     writable.dedup();
@@ -196,7 +196,7 @@ fn judge_files(
             Level::Warning,
             format!(
                 "files: {} can contain password hashes and access tokens. Do without the database if you can",
-                shown(path)
+                path.display()
             ),
         )
     }));
@@ -296,10 +296,6 @@ fn unescape(field: &str) -> PathBuf {
         };
     }
     std::ffi::OsString::from_vec(bytes).into()
-}
-
-fn shown(path: &Path) -> String {
-    escape_text(&path.to_string_lossy())
 }
 
 pub struct Isolation {
@@ -966,6 +962,24 @@ mod tests {
                 assert_eq!(line.level, Level::Warning);
                 assert!(line.text.contains(about), "{line}");
             }
+        }
+    }
+
+    #[test]
+    fn a_name_of_an_interface_cannot_change_the_terminal() {
+        let links = [link(7, "e\u{1b}[31mX\n", LinkKind::Other)];
+        let away = route(7, "192.168.1.0", 24);
+        let hub = [ip("192.0.2.1")];
+        let bypass = [(hub[0], Some(links[0].name.clone()), Reply::Connected)];
+        for line in [
+            judge_routes(std::slice::from_ref(&away), &[], &links),
+            judge_exits(std::slice::from_ref(&away), &links),
+            judge_foreign(&[away], &links).unwrap(),
+            judge_ways(&hub, &[&links[0]]),
+            judge_bypasses(&bypass, &[]),
+        ] {
+            assert!(line.text.contains("e\\u001b[31mX\\n"), "{line}");
+            assert!(!line.text.contains(char::is_control), "{line}");
         }
     }
 
