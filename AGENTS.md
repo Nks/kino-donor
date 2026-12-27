@@ -13,7 +13,7 @@
 - **Bounded:** data from the hub, a child process, a database, a webhook or a small file such as `.nfo` is read with a size limit. Waiting for a network peer or a child process has a time limit.
 - **Library files** are opened only through `MediaRoot` in `src/fsroot.rs`. It keeps links and `..` inside the library.
 - **Hidden stays hidden:** `.kinoignore` and `EXCLUDE_DIRS` are checked again for every request, not only during a scan.
-- **Child processes** start only through `media::sandbox::run`. It takes away their network and the token, and limits their memory.
+- **Child processes** start only through `media::sandbox::run`. It takes away their network, does not hand them the token, and limits their memory. Only Landlock keeps them from opening the token file and other files, and a kernel can be without it.
 - **Secrets** live in the type `Secret`. The donor token goes to the hub and nowhere else: not into a log, an error text, `check-config` or a child process.
 - **Printed text** from outside goes through `escape_text`. The logger does this itself; `println!` does not.
 - **The hub** may restart at any time with all donors connected. Every retry waits longer each time, with a random part.

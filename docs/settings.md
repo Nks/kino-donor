@@ -172,7 +172,7 @@ All waits have a random part, so that not all donors come back at the same momen
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `PARANOID_MODE` | `false` | Checks at the start and every 30 seconds that the agent is cut off from your network, and stops it if not. It needs one of the setups in [paranoid mode](paranoid.md). |
-| `LANDLOCK` | `auto` | `auto` uses what the kernel offers. `require` does not start without limits for files and TCP. `off` switches it off. |
+| `LANDLOCK` | `auto` | `auto` uses what the kernel offers. `require` does not start without limits for files and TCP. `off` switches it off. Without Landlock, a fault in `ffmpeg` or `ffprobe` could read every file that the agent can read, also the token and hidden films. |
 | `ALLOW_ROOT` | `false` | Allows the agent to run as root. |
 | `CHILD_MEMORY_LIMIT_MB` | `512`; Compose: `320` | Memory limit for `ffmpeg` and `ffprobe`, at least 64. |
 
