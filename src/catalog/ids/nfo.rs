@@ -5,6 +5,7 @@ use std::sync::{LazyLock, Mutex, MutexGuard};
 
 use regex_lite::Regex;
 
+use crate::catalog::decode_utf8_ignore;
 use crate::fsroot::{MediaRoot, OpenFile, normalize_rel};
 use crate::types::{Kind, ProviderIds};
 
@@ -357,34 +358,6 @@ fn tv_candidates(video: &Path) -> Vec<PathBuf> {
         current = parent.to_path_buf();
     }
     candidates
-}
-
-fn decode_utf8_ignore(bytes: &[u8]) -> String {
-    let mut remaining = bytes;
-    let mut output = String::new();
-    while !remaining.is_empty() {
-        match std::str::from_utf8(remaining) {
-            Ok(valid) => {
-                output.push_str(valid);
-                break;
-            }
-            Err(error) => {
-                let valid_up_to = error.valid_up_to();
-                if let Some(valid) = remaining
-                    .get(..valid_up_to)
-                    .and_then(|slice| std::str::from_utf8(slice).ok())
-                {
-                    output.push_str(valid);
-                }
-                let skip = error
-                    .error_len()
-                    .unwrap_or_else(|| remaining.len().saturating_sub(valid_up_to));
-                let next = valid_up_to.saturating_add(skip);
-                remaining = remaining.get(next..).unwrap_or_default();
-            }
-        }
-    }
-    output
 }
 
 fn all_imdb_regex() -> Option<&'static Regex> {

@@ -1,9 +1,7 @@
+use super::is_python_whitespace;
+
 const SMALL_FILE_SIZE: u64 = 100 * 1024 * 1024;
 const SAMPLE: &str = "sample";
-
-fn is_python_whitespace(value: char) -> bool {
-    value.is_whitespace() || matches!(value, '\u{001c}'..='\u{001f}')
-}
 
 fn is_sample_separator(value: char) -> bool {
     matches!(value, '.' | '_' | '-') || is_python_whitespace(value)
