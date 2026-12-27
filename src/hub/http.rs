@@ -68,11 +68,6 @@ impl HubClient {
         self
     }
 
-    pub fn from_config(cfg: &Config) -> Result<Self, io::Error> {
-        let tls = TlsSetup::new(cfg)?;
-        Ok(Self::new(cfg, &tls))
-    }
-
     pub fn rtt_ms(&self) -> Result<f64, HubError> {
         let started = Instant::now();
         let url = format!("{}/bridge/health", self.hub.base);

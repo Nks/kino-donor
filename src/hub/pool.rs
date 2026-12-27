@@ -44,10 +44,6 @@ impl ConnectAttempt {
         self.id
     }
 
-    pub fn started(&self) -> Instant {
-        self.started
-    }
-
     pub fn is_probe(&self) -> bool {
         self.probe
     }

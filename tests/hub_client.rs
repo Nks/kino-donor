@@ -923,7 +923,7 @@ fn assert_refused_without_ca_file(
         },
     );
     let cfg = make_config("127.0.0.1", port, None);
-    let error = request(&HubClient::from_config(&cfg).unwrap());
+    let error = request(&HubClient::new(&cfg, &tls_for(&cfg)));
     let (HubError::Transport(message) | HubError::NotOffered(message)) = error else {
         panic!("not a transport error: {error:?}");
     };

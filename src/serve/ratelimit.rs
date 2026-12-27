@@ -60,10 +60,6 @@ impl RateLimiter {
         self.inner.enabled && self.inner.rate_bps > 0.0
     }
 
-    pub fn rate_bps(&self) -> f64 {
-        self.inner.rate_bps
-    }
-
     pub fn chunk_size(&self) -> usize {
         if !self.enabled() {
             return MAX_CHUNK;
