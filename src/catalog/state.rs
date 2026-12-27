@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use cap_std::fs::{Dir, OpenOptions, OpenOptionsExt};
-use rustix::fs::OFlags;
+use rustix::fs::{Mode, OFlags};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -306,8 +306,10 @@ impl StateDir {
     }
 
     fn sync_dir(&self) -> io::Result<()> {
-        let owned = self.dir.as_fd().try_clone_to_owned()?;
-        File::from(owned).sync_all()
+        // cap-std opens a folder with O_PATH, and fsync refuses such a handle.
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        let folder = rustix::fs::openat(self.dir.as_ref(), ".", flags, Mode::empty())?;
+        Ok(rustix::fs::fsync(folder)?)
     }
 }
 
@@ -1032,4 +1034,26 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    #[test]
+    fn folder_is_synced_also_through_a_handle_that_only_names_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut state = StateDir::open(temp.path()).unwrap();
+        let path_only = rustix::fs::openat(
+            rustix::fs::CWD,
+            temp.path(),
+            OFlags::PATH | OFlags::DIRECTORY,
+            Mode::empty(),
+        )
+        .unwrap();
+        state.dir = Arc::new(Dir::from_std_file(File::from(path_only)));
+        state.sync_dir().unwrap();
+    }
 }
