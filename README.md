@@ -37,11 +37,13 @@ You need Linux (amd64 or arm64), Docker with Compose, and a donor token.
    sudo chown 1000:1000 donor_token.txt
    ```
 
-3. Check the settings. The answer must say `readable` for both folders and end with `run would start`.
+3. Check the settings. If there is no released image yet, [build it](#build-it-yourself) first. The answer must say `readable` for both folders and end with `run would start`.
 
    ```sh
    docker compose run --rm kino-donor check-config
    ```
+
+   The container runs as user 1000. If that user cannot read your library, change `user:` in `compose.yaml` and the owner of `donor_token.txt`. `ls -ln` shows the owner of a folder as numbers.
 
 4. See what would be published. Nothing is sent yet.
 
@@ -54,10 +56,6 @@ You need Linux (amd64 or arm64), Docker with Compose, and a donor token.
    ```sh
    docker compose up -d
    ```
-
-The container runs as user 1000. If that user cannot read your library, change `user:` in `compose.yaml` and the owner of `donor_token.txt`. `ls -ln` shows the owner of a folder as numbers.
-
-If there is no released image yet, [build it yourself](#build-it-yourself).
 
 ### Coming from the Python container
 
@@ -74,6 +72,7 @@ docker compose exec kino-donor /kino-donor pause    # go offline, also after a r
 docker compose exec kino-donor /kino-donor resume   # go online again
 docker compose exec kino-donor /kino-donor stats    # state, traffic, speed, number of files
 docker compose exec kino-donor /kino-donor scan     # what is published, what is not, and why
+docker compose pull && docker compose up -d         # update the agent
 ```
 
 The speed, the traffic per day and month, the hours and all other settings, and how to change them, are in [docs/settings.md](docs/settings.md).
@@ -118,8 +117,8 @@ First look at the log: `docker compose logs kino-donor`.
 
 - **No films, or too few.** Mount the disk, then run `docker compose restart kino-donor`. If that does not help, run `scan`: the user may not be able to read the files.
 - **No list at the hub yet.** The first scan is slow, because it reads the details of every film. The log says `Published catalog` when the list is sent.
-- **The container restarts all the time.** The log names the wrong setting, or says that the state cannot be opened. Then `/state` must be writable for `user:`.
-- **401 or 403.** The hub refuses the token. Correct `donor_token.txt`, then run `docker compose up -d --force-recreate`.
+- **The container restarts all the time.** The log names the wrong setting, or says that the state cannot be opened or read. After a change of `user:`, remove the state of the old user with `docker compose down --volumes`. This also resets the traffic counters and a pause.
+- **401 or 403.** The hub refuses the token. Correct it with `sudo nano donor_token.txt`, then run `docker compose up -d --force-recreate`.
 - **`not_connected` in `stats`.** The hub cannot be reached. The agent keeps trying by itself.
 - **`offline` in `stats`.** You paused it, or a setting stopped it. The [reason](docs/settings.md#states-in-stats) stands beside it.
 

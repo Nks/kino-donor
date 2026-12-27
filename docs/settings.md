@@ -21,7 +21,7 @@ This is the complete list. You need only the token and your two folders; the res
 | `HUB_RELAY` | none | Name or address of a relay, such as `relay` or `relay:443`. The agent then connects only to the relay and stays with the hub in `HUB_URL`. The port is the port of the hub if you leave it out. |
 | `ALLOW_INSECURE_HTTP` | `false` | Allows an `http://` hub, for tests. The token is then sent without encryption. |
 
-The command `relay` is the other end of `HUB_RELAY`, see [paranoid mode](paranoid.md). It passes connections on to the hub in `HUB_URL` and to nothing else. It needs no token and no films, and it cannot read what it passes on, because the encryption goes from the agent to the hub. It takes 64 connections at the same time, enough for one agent. When one side has closed a connection and the other side is silent for 5 minutes, the relay ends it.
+The command `relay` is the other end of `HUB_RELAY`, see [paranoid mode](paranoid.md). It passes connections on to the hub in `HUB_URL` and to nothing else. It needs no token and no films, and it cannot read what it passes on, because the encryption goes from the agent to the hub. It takes 64 connections at the same time. That is enough for one agent with `MAX_ACTIVE_TRANSFERS` up to 50 and the default `POOL_SIZE` and `MAX_SUB_EXTRACTIONS`. When one side has closed a connection and the other side is silent for 5 minutes, the relay ends it.
 
 ## Limits
 
@@ -30,7 +30,7 @@ The command `relay` is the other end of `HUB_RELAY`, see [paranoid mode](paranoi
 | `PLEDGED_MBPS` | `300` | Speed that you promise to the hub, and the speed limit. `0` means no limit. Write `1000`, not `1,000`. |
 | `RATE_LIMIT_MBPS`, `MAX_MBPS` | none | Old names, used when `PLEDGED_MBPS` is not set. `compose.yaml` always sets it. |
 | `RATE_LIMIT_ENABLED` | `true` | `false` removes the speed limit. |
-| `MAX_ACTIVE_TRANSFERS` | `8` | Video streams at the same time, at least 1. |
+| `MAX_ACTIVE_TRANSFERS` | `8` | Video streams at the same time, at least 1. Each stream counts as a process for `pids_limit` in `compose.yaml`: raise it too for many more than 50. |
 | `MAX_SUB_EXTRACTIONS` | `2` | Subtitle requests at the same time, at least 1. |
 | `TRANSFER_SEMAPHORE_TIMEOUT_SEC` | `2` | How long a request waits for a free place before the answer "busy". At least 0.1. |
 | `DAILY_LIMIT_GB` | `0` | Traffic per day in GB (10^9 bytes). `0` means no limit. |
@@ -223,7 +223,7 @@ In the access log, `closed_by_hub` is normal: players close the connection when 
 | Command | Codes |
 | --- | --- |
 | `run` (the default) | 0: stopped normally. 1: cannot start, or `PARANOID_MODE` stopped it. 2: wrong setting. |
-| `check-config` | 0: the agent would start. 1: it would not. |
+| `check-config` | 0: the agent would start. 1: it would not. It also warns about old files in `STATE_DIR` that the user of the agent cannot use. |
 | `check-isolation` | 0: no `FAIL`. 1: at least one. 2: wrong setting. |
 | `scan` | 0: everything could be read. 1: something could not. 2: wrong setting. |
 | `pause`, `resume`, `stats` | 0: done. 1: failed. 2: wrong setting. |

@@ -12,12 +12,21 @@
    - `Dockerfile`: FFmpeg and the musl source archive. The README names the FFmpeg version too.
    - `.github/workflows/release.yml`: BuildKit (three places) and the SBOM scanner (two places).
    - `.github/workflows/ci.yml`: cargo-deny.
-   - `tests/image/smoke.sh`: Alpine (three places), the same as in the `Dockerfile`.
+   - `tests/image/smoke.sh`: Alpine (three places), the same as in the `Dockerfile`, and Python.
+   - `tests/e2e/run.sh`: Python, the same as in `tests/image/smoke.sh`.
+   - `docs/paranoid.md`: gluetun (two places).
 2. Set the version in `Cargo.toml` and `Cargo.lock`, and add it to `CHANGELOG.md`.
 3. Merge, and wait until CI is green.
-4. Push the tag `vX.Y.Z`. Wait until its workflow has ended before you push another tag.
+4. On the commit of the tag, run what CI does not run. `AGENTS.md` shows how to build the image:
 
-The workflow builds, signs and publishes the image and writes the release notes. If it fails, use "Re-run failed jobs". Never use "Re-run all jobs" on a finished release: it puts another image behind the same version.
+   ```sh
+   sh tests/e2e/run.sh kino-donor:local
+   E2E_RELAY=1 sh tests/e2e/run.sh kino-donor:local
+   ```
+
+5. Push the tag `vX.Y.Z`. Wait until its workflow has ended before you push another tag.
+
+The workflow builds, tests, signs and publishes the image and writes the release notes. It refuses a tag whose commit is not in the default branch, and a version that is already released. If it fails, use "Re-run failed jobs", not "Re-run all jobs": that builds other images, which cannot replace the ones that are already published.
 
 ## After the first release
 

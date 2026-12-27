@@ -33,6 +33,24 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
+      - name: Refuse a second release and a commit outside the default branch
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          released="$(gh api --paginate "repos/$GH_REPO/releases" --jq '.[].tag_name')"
+          if grep -qxF -- "$TAG" <<< "$released"; then
+            printf '%s is already released\n' "$TAG" >&2
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor HEAD "refs/remotes/origin/$DEFAULT_BRANCH"; then
+            printf 'The commit of %s is not in the branch %s\n' "$TAG" "$DEFAULT_BRANCH" >&2
+            exit 1
+          fi
       - name: Validate release tag and Cargo version
         id: version
         env:
@@ -107,6 +125,11 @@ jobs:
           set -euo pipefail
           docker buildx imagetools inspect "$IMAGE_NAME@$DIGEST" --format '{{ json .SBOM }}' |
             jq -e 'any(.. | objects; .name == "rustls")' > /dev/null
+      - name: Smoke-test the published image
+        env:
+          IMAGE_NAME: ${{ needs.prepare.outputs.image }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: bash tests/image/smoke.sh "$IMAGE_NAME@$DIGEST"
 
   build_arm64:
     name: Image for arm64
@@ -154,6 +177,11 @@ jobs:
           set -euo pipefail
           docker buildx imagetools inspect "$IMAGE_NAME@$DIGEST" --format '{{ json .SBOM }}' |
             jq -e 'any(.. | objects; .name == "rustls")' > /dev/null
+      - name: Smoke-test the published image
+        env:
+          IMAGE_NAME: ${{ needs.prepare.outputs.image }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: bash tests/image/smoke.sh "$IMAGE_NAME@$DIGEST"
 
   merge_release:
     name: Signed release
@@ -204,6 +232,18 @@ jobs:
               exit 1
             fi
           done
+          # "Re-run all jobs" after a failure here brings other images for a version that is already public.
+          problem="$RUNNER_TEMP/inspect.txt"
+          if public="$(docker buildx imagetools inspect --raw "$IMAGE_NAME:$VERSION" 2> "$problem")"; then
+            built="$(docker buildx imagetools create --dry-run "$IMAGE_NAME@$AMD64_DIGEST" "$IMAGE_NAME@$ARM64_DIGEST")"
+            if [[ "$(jq -cS .manifests <<< "$public")" != "$(jq -cS .manifests <<< "$built")" ]]; then
+              printf '%s:%s is already published with other images\n' "$IMAGE_NAME" "$VERSION" >&2
+              exit 1
+            fi
+          elif ! grep -qF ': not found' "$problem"; then
+            cat "$problem" >&2
+            exit 1
+          fi
           metadata="$RUNNER_TEMP/imagetools.json"
           docker buildx imagetools create \
             --tag "$IMAGE_NAME:$VERSION" \
