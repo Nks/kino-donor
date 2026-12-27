@@ -4,8 +4,11 @@ multi-ecosystem-groups:
     schedule:
       interval: weekly
 updates:
+  # Cooldown: a bad release is often withdrawn within days. Security updates do not wait.
   - package-ecosystem: cargo
     directory: "/"
+    cooldown:
+      default-days: 7
     schedule:
       interval: weekly
     groups:
@@ -14,6 +17,8 @@ updates:
           - "*"
   - package-ecosystem: github-actions
     directory: "/"
+    cooldown:
+      default-days: 7
     schedule:
       interval: weekly
     groups:
@@ -21,17 +26,19 @@ updates:
         patterns:
           - "*"
   # One pull request: the Dockerfile refuses an image whose Rust is not the one in rust-toolchain.toml.
-  - package-ecosystem: docker
+  # No cooldown of our own here: GitHub has no security updates for these three, so a fix would wait longer,
+  # and a cooldown can split the pull request.
+  - package-ecosystem: docker # zizmor: ignore[dependabot-cooldown] see above
     directory: "/"
     patterns:
       - "*"
     multi-ecosystem-group: images-and-toolchain
-  - package-ecosystem: docker
+  - package-ecosystem: docker # zizmor: ignore[dependabot-cooldown] see above
     directory: "/scripts"
     patterns:
       - "*"
     multi-ecosystem-group: images-and-toolchain
-  - package-ecosystem: rust-toolchain
+  - package-ecosystem: rust-toolchain # zizmor: ignore[dependabot-cooldown] see above
     directory: "/"
     patterns:
       - "*"
