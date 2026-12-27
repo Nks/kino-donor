@@ -88,7 +88,10 @@ impl Shared {
 impl StateDir {
     pub fn open(path: &Path) -> io::Result<Self> {
         std::fs::create_dir_all(path)?;
-        let dir = Dir::open_ambient_dir(path, cap_std::ambient_authority())?;
+        // sync_dir needs a readable descriptor. cap-std may open directories with O_PATH.
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        let fd = rustix::fs::open(path, flags, rustix::fs::Mode::empty())?;
+        let dir = Dir::from_std_file(fd.into());
         let state = Self {
             path: path.to_path_buf(),
             dir: Arc::new(dir),
@@ -306,8 +309,8 @@ impl StateDir {
     }
 
     fn sync_dir(&self) -> io::Result<()> {
-        let owned = self.dir.as_fd().try_clone_to_owned()?;
-        File::from(owned).sync_all()
+        rustix::fs::fsync(&*self.dir)?;
+        Ok(())
     }
 }
 
