@@ -2,7 +2,7 @@
 
 `kino-donor` shares the bandwidth of your film library with the hub at kino.vas3k.cloud. It sends the hub a list of your films and series. When the hub asks for a part of a film, it sends that part. This is an unofficial client, written in Rust. It replaces the Python donor agent.
 
-- **Small.** The agent needs about 7 MB of memory when idle and 11 MB with 8 streams. Reading film details and subtitles needs more for a short time.
+- **Small.** The agent needs about 7 MB of memory when idle and 13 MB with 8 streams. Reading film details and subtitles needs more for a short time.
 - **Locked down.** It only reads your library. It runs as a normal user in a read-only container.
 - **No surprises.** The command `scan` shows every file name before you publish it.
 
