@@ -19,7 +19,7 @@ use std::time::{Duration, Instant, SystemTime};
 use kino_donor::catalog::ids::merge::ProviderIndex;
 use kino_donor::catalog::ids::{jellyfin, plex};
 use kino_donor::catalog::index::SharedIndex;
-use kino_donor::catalog::scan::{FilmNumbers, ScanCtx, Scanner};
+use kino_donor::catalog::scan::{FilmNumbers, RETRY_PASS, ScanCtx, Scanner};
 use kino_donor::catalog::state::{PUBLISH_FILE, StateDir};
 use kino_donor::config::Config;
 use kino_donor::fsroot::Roots;
@@ -231,6 +231,7 @@ impl Agent {
             on_published: Box::new(|| {}),
             end_pass: Box::new(|_| {}),
             trigger_distance,
+            retry_pass: RETRY_PASS,
         }));
         let running = Arc::clone(&scanner);
         let agent = Self {

@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use kino_donor::catalog::index::SharedIndex;
-use kino_donor::catalog::scan::{FilmNumbers, ScanCtx, Scanner, TRIGGER_DISTANCE};
+use kino_donor::catalog::scan::{FilmNumbers, RETRY_PASS, ScanCtx, Scanner, TRIGGER_DISTANCE};
 use kino_donor::catalog::state::{PUBLISH_FILE, StateDir};
 use kino_donor::config::Config;
 use kino_donor::fsroot::Roots;
@@ -480,6 +480,7 @@ fn scanner(
         on_published: Box::new(|| {}),
         end_pass: Box::new(|_| {}),
         trigger_distance: TRIGGER_DISTANCE,
+        retry_pass: RETRY_PASS,
     })
 }
 

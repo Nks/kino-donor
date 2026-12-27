@@ -11,7 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::app::App;
 use crate::catalog::ids::{self, merge};
-use crate::catalog::scan::{FilmNumbers, ScanCtx, Scanner, TRIGGER_DISTANCE};
+use crate::catalog::scan::{FilmNumbers, RETRY_PASS, ScanCtx, Scanner, TRIGGER_DISTANCE};
 use crate::catalog::state::StateDir;
 use crate::config::{Config, is_file_system_root, parse_bool, tmpdir_from_env};
 use crate::fsroot::{MediaRoot, Roots};
@@ -381,6 +381,7 @@ fn make_scanner(
             }
         }),
         trigger_distance: TRIGGER_DISTANCE,
+        retry_pass: RETRY_PASS,
     })
 }
 

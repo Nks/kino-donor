@@ -19,6 +19,7 @@ First release. It replaces the Python donor agent 2.2 and works with the same hu
 - Plex and Jellyfin databases are read only if you set `PLEX_DB` or `JELLYFIN_DB`. New films, removed films and new film numbers in them then start a scan within about a minute.
 - Plex and Jellyfin can call the agent when a film is added, if you set `WEBHOOK_PORT`. It is off by default.
 - A film that was still being copied during a scan gets its right size a few minutes after the copy, not a day later.
+- A film whose details cannot be read is tried again less and less often, and many such films do not hold back new films.
 - Files that the agent cannot open, and links with an absolute target, are not published.
 - When a media folder disappears or its disk fails, also in the middle of a scan, its films stay on the list for 6 hours, not for ever.
 - The cache of the Python agent is not imported. The first scan reads the details of every film again.

@@ -93,10 +93,12 @@ Never published: files smaller than 1 MiB, hidden files, samples, extras and tra
 | `MEDIA_DB_CHECK_INTERVAL_SEC` | `60` | Time between looks into `PLEX_DB` and `JELLYFIN_DB` for changed films, at least 10. `0` switches it off. |
 | `SCAN_YIELD_TO_STREAMS` | `true` | Slows the scan down while streams run. |
 | `PROBE_TIMEOUT_SEC` | `20` | Time limit to read the details of one film, at least 1. |
-| `PROBE_FAIL_RETRY_SEC` | `600` | Wait before such a film is tried again, at least 30. |
+| `PROBE_FAIL_RETRY_SEC` | `600` | First wait before such a film is tried again, at least 30. It doubles after each failure, up to one day, and begins again after a restart. |
 | `PROBE_CACHE_FLUSH_EVERY` | `25` | Number of films between two saves during a scan, at least 1. |
 | `CATALOG_REFRESH_INTERVAL_SEC` | `86400` | Time after which an unchanged list is sent again, at least 300. |
 | `PAUSED_CATALOG_RETRY_SEC` | `600` | Wait before the list is offered again when the hub does not take it, at least 60. |
+
+Films that failed are tried for one minute at a time, so that they do not hold back new films.
 
 If the log says `media process ... is still there after the kill`, a disk does not answer. No other film is read until it does, so check the disk.
 

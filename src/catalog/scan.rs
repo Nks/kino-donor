@@ -30,6 +30,8 @@ const WRITE_RETRY_BASE_SEC: u64 = 60;
 const WRITE_RETRY_MAX_SEC: u64 = 120;
 const MIN_ACTION_WAIT: Duration = Duration::from_secs(1);
 pub const TRIGGER_DISTANCE: Duration = Duration::from_secs(300);
+pub const RETRY_PASS: Duration = Duration::from_secs(60);
+const PROBE_RETRY_MAX: Duration = Duration::from_secs(86_400);
 const COPY_WATCH: Duration = Duration::from_secs(3_600);
 const MAX_RECENT: usize = 1_000;
 const LOOKS_PER_TRIGGER: u32 = 10;
@@ -117,9 +119,22 @@ pub struct ScanCtx {
     pub on_published: Box<dyn Fn() + Send + Sync>,
     pub end_pass: Box<dyn Fn(bool) + Send + Sync>,
     pub trigger_distance: Duration,
+    pub retry_pass: Duration,
 }
 
-type FailedMap = HashMap<(Kind, String), Instant>;
+type FailedMap = HashMap<(Kind, String), FailedFilm>;
+
+#[derive(Debug, Clone, Copy)]
+struct FailedFilm {
+    at: Instant,
+    wait: Duration,
+}
+
+impl FailedFilm {
+    fn due(&self) -> Instant {
+        self.at + self.wait
+    }
+}
 
 #[derive(Debug)]
 struct RecentFilm {
@@ -174,7 +189,7 @@ struct Pass {
     set_aside: JournalMap,
     set_aside_grew: bool,
     failed: FailedMap,
-    failed_now: Vec<(Kind, String)>,
+    failed_now: Vec<((Kind, String), Duration)>,
     failed_before: Vec<(Kind, String)>,
     last_failed_before: Option<Instant>,
     unopened: Vec<(Kind, String, Entry)>,
@@ -190,14 +205,23 @@ impl Pass {
             }));
     }
 
-    fn take_failed(&mut self) -> FailedMap {
+    fn take_failed(&mut self, first_wait: Duration) -> FailedMap {
         let now = Instant::now();
-        let before = self.last_failed_before.unwrap_or(now);
+        let before = FailedFilm {
+            at: self.last_failed_before.unwrap_or(now),
+            wait: first_wait,
+        };
         let mut failed = std::mem::take(&mut self.failed);
         failed.extend(self.failed_before.drain(..).map(|key| (key, before)));
-        failed.extend(self.failed_now.drain(..).map(|key| (key, now)));
+        let failed_now = self.failed_now.drain(..);
+        failed.extend(failed_now.map(|(key, wait)| (key, FailedFilm { at: now, wait })));
         failed
     }
+}
+
+enum Retried {
+    LeaveOut,
+    Put(Record),
 }
 
 enum Checked {
@@ -851,32 +875,45 @@ impl Scanner {
                 pass.set_aside_journaled(kind);
             }
         }
-        for (kind, rel, entry) in catalog_order(&previous_index) {
+        let films = catalog_order(&previous_index);
+        let mut due = Vec::new();
+        for (kind, rel, entry) in &films {
+            if !entry.probe_failed {
+                pass.summary.reused += 1;
+                continue;
+            }
+            let key = (*kind, (*rel).to_owned());
+            let known = lock(&self.state).failed.get(&key).copied();
+            let film = known.unwrap_or(FailedFilm {
+                at: started,
+                wait: Duration::ZERO,
+            });
+            if film.due() > started {
+                pass.summary.reused += 1;
+                pass.failed.insert(key, film);
+            } else {
+                due.push((film, key, *entry));
+            }
+        }
+        due.sort_by_key(|(film, _, _)| film.due());
+        let mut retried = HashMap::new();
+        for (film, key, entry) in due {
             if self.ctx.stop.is_set() {
                 pass.summary.aborted = true;
                 return pass.summary;
             }
-            if !entry.probe_failed {
+            if pass.summary.found > 0 && started.elapsed() >= self.ctx.retry_pass {
                 pass.summary.reused += 1;
-                plan.keep(entry.offset);
-                continue;
-            }
-            let key = (kind, rel.to_owned());
-            let known = lock(&self.state).failed.get(&key).copied();
-            if let Some(at) = known
-                && at + self.ctx.config.probe_fail_retry > started
-            {
-                pass.summary.reused += 1;
-                pass.failed.insert(key, at);
-                plan.keep(entry.offset);
+                pass.failed.insert(key, film);
                 continue;
             }
             pass.summary.found += 1;
-            let root = self.ctx.roots.get(kind);
+            let (kind, rel) = &key;
+            let wait = film.wait.max(self.ctx.config.probe_fail_retry);
+            let root = self.ctx.roots.get(*kind);
             let Some(root) = root.filter(|root| root.dir().read_dir(".").is_ok()) else {
                 pass.summary.preserved += 1;
-                pass.failed_now.push(key);
-                plan.keep(entry.offset);
+                pass.failed_now.push((key, wait));
                 continue;
             };
             if path_excluded(&root, &mut new_walk_state(&env_rules), rel, entry.size) {
@@ -884,26 +921,33 @@ impl Scanner {
                     && !parent.is_empty()
                     && root.dir().read_dir(parent).is_err()
                 {
-                    locked_dirs.push(encode_dir_key(kind, parent));
-                    pass.unopened.push((kind, rel.to_owned(), entry));
+                    locked_dirs.push(encode_dir_key(*kind, parent));
+                    pass.unopened.push((*kind, rel.clone(), entry));
                 }
+                retried.insert(entry.offset, Retried::LeaveOut);
                 continue;
             }
             let old = self.previous_record(entry);
-            match self.check_file(&mut pass, &root, kind, rel.to_owned(), old.as_ref()) {
+            match self.check_file(&mut pass, &root, *kind, rel.clone(), old.as_ref()) {
                 Checked::Aborted => {
                     pass.summary.aborted = true;
                     return pass.summary;
                 }
                 Checked::Unopened(_) => {
                     pass.summary.preserved += 1;
-                    pass.failed_now.push(key);
-                    plan.keep(entry.offset);
+                    pass.failed_now.push((key, wait));
                 }
-                Checked::Record(record) if is_unchanged(old.as_ref(), &record) => {
-                    plan.keep(entry.offset);
+                Checked::Record(record) if is_unchanged(old.as_ref(), &record) => {}
+                Checked::Record(record) => {
+                    retried.insert(entry.offset, Retried::Put(record));
                 }
-                Checked::Record(record) => plan.put(&record),
+            }
+        }
+        for (_, _, entry) in films {
+            match retried.remove(&entry.offset) {
+                None => plan.keep(entry.offset),
+                Some(Retried::LeaveOut) => {}
+                Some(Retried::Put(record)) => plan.put(&record),
             }
         }
         if self.mtime_changed() || !pass.unopened.is_empty() {
@@ -952,7 +996,7 @@ impl Scanner {
         }
         {
             let mut guard = lock(&self.state);
-            guard.failed = pass.take_failed();
+            guard.failed = pass.take_failed(self.ctx.config.probe_fail_retry);
             update(&mut guard);
         }
         if (pass.journal.is_some() || !pass.journal_map.is_empty() || pass.set_aside_grew)
@@ -1009,7 +1053,15 @@ impl Scanner {
         };
         if matches!(&record.probe, ProbeOutcome::Failed { .. }) {
             pass.summary.probe_failures += 1;
-            pass.failed_now.push((record.kind, record.path.clone()));
+            let film = (record.kind, record.path.clone());
+            let first = self.ctx.config.probe_fail_retry;
+            let same_file = |old: &Record| (old.size, old.mtime_ns) == (size, mtime_ns);
+            let wait = if fresh && old.is_some_and(same_file) {
+                longer_wait(self.last_wait(&film), first)
+            } else {
+                first
+            };
+            pass.failed_now.push((film, wait));
         }
         if fresh
             && !is_unchanged(old, &record)
@@ -1253,7 +1305,13 @@ impl Scanner {
     }
 
     fn after_pass(&self, schedule: &mut Schedule, action: ScanAction, finished: Instant) {
-        schedule.failed_probes = self.failed_due_instant();
+        schedule.failed_probes = self.failed_due_instant().map(|due| {
+            if action == ScanAction::RetryFailed && due <= finished {
+                finished + self.ctx.retry_pass
+            } else {
+                due
+            }
+        });
         if self.write_failed.load(Ordering::Acquire) {
             let maximum = Duration::from_secs(WRITE_RETRY_MAX_SEC);
             schedule.write_failed(
@@ -1453,7 +1511,9 @@ impl Scanner {
             for (rel, entry) in kept {
                 pass.summary.preserved += 1;
                 if entry.probe_failed {
-                    pass.failed_now.push((kind, rel.clone()));
+                    let film = (kind, rel.clone());
+                    let wait = self.last_wait(&film);
+                    pass.failed_now.push((film, wait));
                 }
                 plan.keep(entry.offset);
             }
@@ -1515,10 +1575,14 @@ impl Scanner {
         }
     }
 
+    fn last_wait(&self, film: &(Kind, String)) -> Duration {
+        let last = lock(&self.state).failed.get(film).map(|film| film.wait);
+        last.unwrap_or(self.ctx.config.probe_fail_retry)
+    }
+
     fn failed_due_instant(&self) -> Option<Instant> {
-        let retry = self.ctx.config.probe_fail_retry;
         let guard = lock(&self.state);
-        guard.failed.values().map(|at| *at + retry).min()
+        guard.failed.values().map(FailedFilm::due).min()
     }
 }
 
@@ -2221,6 +2285,10 @@ fn path_excluded(root: &MediaRoot, state: &mut WalkState<'_>, rel: &str, size: u
             .is_some_and(|resolved| resolved != rel && excluded(&resolved))
 }
 
+fn longer_wait(last: Duration, first: Duration) -> Duration {
+    last.saturating_mul(2).min(PROBE_RETRY_MAX).max(first)
+}
+
 fn saved_attempt(at_unix: u64, retry: Duration) -> Instant {
     let since = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2394,6 +2462,17 @@ mod schedule_tests {
         schedule.full_pass = hours(2);
         schedule.library_missing(now, Some(hours(6)));
         assert_eq!(schedule.full_pass, hours(2));
+    }
+
+    #[test]
+    fn wait_for_a_broken_film_doubles_up_to_a_day() {
+        let minutes = |count: u64| Duration::from_secs(count * 60);
+        let waits = std::iter::successors(Some(minutes(10)), |last| {
+            Some(longer_wait(*last, minutes(10)))
+        });
+        let expected = [10, 20, 40, 80, 160, 320, 640, 1_280, 1_440, 1_440];
+        assert!(waits.take(10).eq(expected.map(minutes)));
+        assert_eq!(longer_wait(minutes(2_000), minutes(2_000)), minutes(2_000));
     }
 
     #[test]

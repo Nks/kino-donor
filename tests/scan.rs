@@ -19,7 +19,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use kino_donor::catalog::ignore::{KinoIgnore, is_excluded, parse_env, parse_kinoignore};
 use kino_donor::catalog::index::{Index, SharedIndex};
 use kino_donor::catalog::scan::{
-    FilmNumbers, ProviderIdsFn, ScanCtx, Scanner, TRIGGER_DISTANCE, walk, walk_explained,
+    FilmNumbers, ProviderIdsFn, RETRY_PASS, ScanCtx, Scanner, TRIGGER_DISTANCE, walk,
+    walk_explained,
 };
 use kino_donor::catalog::state::{
     CATALOG_FILE, DIRS_FILE, JOURNAL_FILE, PUBLISH_FILE, PUBLISH_META_FILE, Record, StateDir,
@@ -287,6 +288,7 @@ fn scan_ctx(config: Arc<Config>, mode: ProbeMode) -> (ScanCtx, Counters, Stop) {
             on_published,
             end_pass,
             trigger_distance: TRIGGER_DISTANCE,
+            retry_pass: RETRY_PASS,
         },
         counters,
         stop,
@@ -2690,4 +2692,102 @@ fn folders_that_go_on_failing_start_no_full_scan() {
     assert!(agent.reaches(2));
     assert!(agent.stays_at(2), "{} passes", agent.passes());
     assert_eq!(published_paths(&state_path), films);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn retry_pass_ends_after_a_while_and_the_next_one_goes_on() {
+    use std::os::fd::AsRawFd;
+
+    let (_temp, movies, tv, state_path) = fixture();
+    let films = ["a.mkv", "b.mkv", "c.mkv", "d.mkv"];
+    for film in films {
+        write_sparse(&movies.join(film), BIG);
+    }
+    let config = make_config(&movies, &tv, &state_path, "");
+    let (mut ctx, counters, _stop) = scan_ctx(config, ProbeMode::Ok);
+    ctx.retry_pass = Duration::from_millis(500);
+    let tried = Arc::new(Mutex::new(Vec::new()));
+    let noted = Arc::clone(&tried);
+    ctx.probe = Box::new(move |file| {
+        let link = format!("/proc/self/fd/{}", file.as_raw_fd());
+        let path = std::fs::read_link(link).unwrap();
+        noted
+            .lock()
+            .unwrap()
+            .push(path.file_name().unwrap().to_str().unwrap().to_owned());
+        std::thread::sleep(Duration::from_millis(400));
+        ProbeOutcome::Failed {
+            at_unix: now_unix(),
+        }
+    });
+    let scanner = Scanner::new(ctx);
+    assert_eq!(scanner.scan_once().probe_failures, 4);
+    std::thread::sleep(Duration::from_millis(80));
+    tried.lock().unwrap().clear();
+    let first = scanner.retry_failed_probes();
+    assert!(first.completed && !first.published);
+    assert_eq!((first.found, first.items), (2, 4));
+    assert_eq!(scanner.retry_failed_probes().found, 2);
+    assert_eq!(*tried.lock().unwrap(), films);
+    assert_eq!(counters.published_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(published_paths(&state_path), films);
+}
+
+#[test]
+fn films_that_fail_slowly_do_not_hold_back_a_new_film() {
+    let (_temp, movies, tv, state_path) = fixture();
+    for number in 0..60 {
+        write_sparse(&movies.join(format!("bad{number:02}.mkv")), BROKEN);
+    }
+    let (mut ctx, counters, stop) = checking_every_second((&movies, &tv, &state_path), |config| {
+        config.probe_fail_retry = Duration::from_millis(100);
+    });
+    ctx.retry_pass = Duration::from_secs(2);
+    let first_scan = Arc::new(AtomicBool::new(true));
+    let scanning = Arc::clone(&first_scan);
+    ctx.probe = Box::new(move |file| {
+        if file.metadata().unwrap().len() != BROKEN {
+            return ProbeOutcome::Ok(ProbeMeta::default());
+        }
+        if !scanning.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        ProbeOutcome::Failed {
+            at_unix: now_unix(),
+        }
+    });
+    let agent = Running::start((ctx, counters, stop));
+    first_scan.store(false, Ordering::SeqCst);
+    assert!(wait_until(|| {
+        agent.counters.begin_calls.load(Ordering::SeqCst) >= 2
+    }));
+    write_sparse(&movies.join("new.mkv"), BIG);
+    let published = || wait_until(|| published_calls_reach(&agent.counters, 2));
+    assert!(published() || published());
+    assert!(published_paths(&state_path).contains(&"new.mkv".to_owned()));
+}
+
+#[test]
+fn film_that_fails_again_waits_twice_as_long() {
+    let (_temp, movies, tv, state_path) = fixture();
+    write_sparse(&movies.join("a.mkv"), BROKEN);
+    let mut config = make_config(&movies, &tv, &state_path, "");
+    Arc::get_mut(&mut config).unwrap().probe_fail_retry = Duration::from_secs(1);
+    let (scanner, _counters, _stop) =
+        build_scanner_with_config(Arc::clone(&config), ProbeMode::FailBroken);
+    assert_eq!(scanner.scan_once().probe_failures, 1);
+    std::thread::sleep(Duration::from_millis(1_100));
+    assert_eq!(scanner.retry_failed_probes().probe_failures, 1);
+    std::thread::sleep(Duration::from_millis(1_100));
+    assert_eq!(scanner.retry_failed_probes().found, 0);
+    assert!(scanner.scan_once().completed);
+    assert_eq!(scanner.retry_failed_probes().found, 0);
+    std::thread::sleep(Duration::from_millis(1_000));
+    assert_eq!(scanner.retry_failed_probes().probe_failures, 1);
+    drop(scanner);
+    std::thread::sleep(Duration::from_millis(1_100));
+    let (restarted, _counters, _stop) = build_scanner_with_config(config, ProbeMode::FailBroken);
+    assert_eq!(restarted.scan_once().reused, 1);
+    assert_eq!(restarted.retry_failed_probes().probe_failures, 1);
 }
