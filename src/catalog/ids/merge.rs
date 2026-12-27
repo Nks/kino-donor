@@ -97,14 +97,6 @@ impl ProviderIndex {
             .iter()
             .filter_map(|(key, entry)| entry.as_ref().map(|entry| (key.as_str(), entry)))
     }
-
-    pub fn path_len(&self) -> usize {
-        self.by_path.values().flatten().count()
-    }
-
-    pub fn base_len(&self) -> usize {
-        self.by_base.values().flatten().count()
-    }
 }
 
 pub fn merge(sources: &[ProviderIds]) -> ProviderIds {
@@ -148,11 +140,6 @@ pub fn path_suffix_keys(file_path: &str) -> (String, String, String) {
         _ => pair.clone(),
     };
     (triple, pair, base)
-}
-
-pub fn index_path_keys(file_path: &str) -> (String, String) {
-    let (_, pair, base) = path_suffix_keys(file_path);
-    (pair, base)
 }
 
 fn add_unique(

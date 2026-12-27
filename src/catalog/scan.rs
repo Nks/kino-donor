@@ -1667,13 +1667,7 @@ fn target_unreadable(root: &MediaRoot, link: &Path) -> bool {
 }
 
 fn canonical_relative(root: &MediaRoot, rel: &Path) -> Option<PathBuf> {
-    let resolved = root.dir().canonicalize(rel).ok()?;
-    if resolved.is_absolute() {
-        let root_path = root.dir().canonicalize(".").ok()?;
-        resolved.strip_prefix(root_path).ok().map(Path::to_path_buf)
-    } else {
-        Some(resolved)
-    }
+    root.dir().canonicalize(rel).ok()
 }
 
 fn path_part_refs(path: &Path) -> Option<Vec<&str>> {
