@@ -123,10 +123,10 @@ impl DatabaseWatch {
     }
 }
 
-pub fn wal_path(path: &Path) -> PathBuf {
-    let mut wal = path.as_os_str().to_owned();
-    wal.push("-wal");
-    PathBuf::from(wal)
+pub fn side_file(path: &Path, end: &str) -> PathBuf {
+    let mut side = path.as_os_str().to_owned();
+    side.push(end);
+    PathBuf::from(side)
 }
 
 pub fn holds_data(path: &Path) -> bool {
@@ -135,7 +135,7 @@ pub fn holds_data(path: &Path) -> bool {
 
 fn file_marks(path: &Path) -> [Option<FileMark>; 2] {
     let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    [file_mark(&path), file_mark(&wal_path(&path))]
+    [file_mark(&path), file_mark(&side_file(&path, "-wal"))]
 }
 
 fn file_mark(path: &Path) -> Option<FileMark> {
@@ -184,9 +184,9 @@ mod tests {
         fs::write(&path, "one").unwrap();
         assert_eq!(reads_of(Some(3)), 1);
         assert_eq!(reads_of(Some(3)), 0);
-        fs::write(wal_path(&path), "").unwrap();
+        fs::write(side_file(&path, "-wal"), "").unwrap();
         assert_eq!(reads_of(Some(3)), 0);
-        fs::write(wal_path(&path), "new").unwrap();
+        fs::write(side_file(&path, "-wal"), "new").unwrap();
         assert_eq!(reads_of(Some(3)), 1);
         assert_eq!(reads_of(Some(3)), 0);
         fs::remove_file(&path).unwrap();

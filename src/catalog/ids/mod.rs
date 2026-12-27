@@ -12,6 +12,7 @@ pub use nfo::{parse_guid_ids, parse_provider_urls_only};
 
 #[cfg(feature = "media-dbs")]
 mod database {
+    use std::fs;
     use std::hash::{DefaultHasher, Hash, Hasher};
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
@@ -21,7 +22,7 @@ mod database {
     use rusqlite::types::ValueRef;
     use rusqlite::{Connection, OpenFlags, Row};
 
-    use super::watch::{Fingerprint, holds_data, wal_path};
+    use super::watch::{Fingerprint, holds_data, side_file};
 
     pub const MAX_VALUE_BYTES: usize = 4 * 1024;
     pub const LOAD_TIMEOUT: Duration = Duration::from_secs(30);
@@ -62,17 +63,24 @@ mod database {
     }
 
     pub fn open_database(path: &Path, timeout: Duration) -> Option<Opened> {
+        let path = &path.canonicalize().ok()?;
+        let is_file = |path: &Path| fs::metadata(path).map(|metadata| metadata.is_file());
+        let sides = ["-wal", "-shm", "-journal"].map(|end| side_file(path, end));
+        if !is_file(path).unwrap_or(false)
+            || !sides.iter().all(|side| is_file(side).unwrap_or(true))
+        {
+            return None;
+        }
         match open_path(path, timeout) {
             Ok(connection) => Some(Opened {
                 connection,
                 outdated: false,
             }),
             Err(error) if cannot_open(&error) => {
-                let absolute = path.canonicalize().ok()?;
-                let connection = open_immutable(immutable_uri(&absolute), timeout).ok()?;
+                let connection = open_immutable(immutable_uri(path), timeout).ok()?;
                 Some(Opened {
                     connection,
-                    outdated: holds_data(&wal_path(&absolute)),
+                    outdated: holds_data(&side_file(path, "-wal")),
                 })
             }
             Err(_) => None,

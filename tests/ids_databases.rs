@@ -11,6 +11,8 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::sync::mpsc;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use kino_donor::catalog::ids::merge::ProviderIndex;
@@ -361,6 +363,32 @@ fn truncated_databases_return_none() {
          FROM cnt;",
     );
     assert!(jellyfin::load(&jellyfin_path).is_none());
+}
+
+#[test]
+fn a_named_pipe_in_the_place_of_a_file_does_not_stop_the_reader() {
+    for end in ["", "-wal", "-shm", "-journal"] {
+        let temp = tempfile::tempdir().unwrap();
+        let database = temp.path().join("server.db");
+        plex_database(&database, true, true);
+        let pipe = temp.path().join(format!("server.db{end}"));
+        let _ = fs::remove_file(&pipe);
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &pipe,
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::RUSR,
+            0,
+        )
+        .unwrap();
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || {
+            let found = plex::load(&database).is_some() || plex::fingerprint(&database).is_some();
+            sender.send(found).unwrap();
+        });
+        let found = receiver.recv_timeout(Duration::from_secs(5));
+        assert_eq!(found, Ok(false), "server.db{end}");
+    }
 }
 
 #[test]
