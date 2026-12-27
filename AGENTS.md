@@ -33,6 +33,7 @@ All checks run in Docker, so you need no Rust on your machine.
 | `bash scripts/check.sh test <filter>` | While you work. |
 | `bash scripts/check.sh repeat 20 <filter>` | After a change to a test or code that depends on time or threads. |
 | `bash scripts/check.sh all` | Before every commit: format, clippy and all tests. |
+| `bash scripts/lint.sh` | After a change to a script, a Dockerfile, a workflow, `dependabot.yml` or a Python file. |
 | `docker build --tag kino-donor:local .`, then `bash tests/image/smoke.sh kino-donor:local` | After a change to the image, the sandbox or `compose.yaml`. |
 | `bash tests/image/paranoid.sh kino-donor:local` | After a change to the relay, `check-isolation` or `compose.paranoid.yaml`. |
 | `sh tests/e2e/run.sh kino-donor:local` | After a change to the hub connection, streaming, limits, scan or start and stop. **CI does not run this one.** |
