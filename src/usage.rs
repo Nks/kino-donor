@@ -3,7 +3,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
 use jiff::{Timestamp, civil::Date, tz::TimeZone};
@@ -329,14 +329,23 @@ impl Usage {
     }
 
     pub fn tick(&self) {
+        // A write takes long on a slow disk. Whoever finds one running leaves the rest to a later tick.
+        let writer = match self.write_lock.try_lock() {
+            Ok(writer) => Some(writer),
+            Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        };
         let instant = self.clock.instant();
-        let should_write = {
+        let due = {
             let mut state = lock(&self.state);
             let now = self.clock.now();
             self.refresh(&mut state, now);
             self.due(&state, instant)
         };
-        if should_write && let Err(error) = self.write(instant) {
+        if let Some(writer) = writer
+            && due
+            && let Err(error) = self.write(&writer, instant)
+        {
             log::warn!("could not flush usage counters: {error}");
         }
     }
@@ -370,14 +379,13 @@ impl Usage {
     }
 
     pub fn flush(&self) -> io::Result<()> {
-        self.write(self.clock.instant())
+        self.write(&lock(&self.write_lock), self.clock.instant())
     }
 
-    fn write(&self, instant: Instant) -> io::Result<()> {
+    fn write(&self, _writer: &MutexGuard<'_, ()>, instant: Instant) -> io::Result<()> {
         if self.memory_only {
             return Err(io::Error::other("usage state is unreadable"));
         }
-        let _writer = lock(&self.write_lock);
         let (days, dirty) = {
             let state = lock(&self.state);
             (state.days.clone(), state.unflushed)
@@ -589,4 +597,71 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use std::sync::mpsc;
+    use std::thread;
+
+    use super::*;
+
+    #[test]
+    fn a_tick_does_not_wait_for_a_running_write_and_no_byte_stays_unwritten() {
+        const WAIT: Duration = Duration::from_secs(5);
+        let folder = tempfile::tempdir().unwrap();
+        let (config, _) = Config::from_lookup(&|name| match name {
+            "DONOR_TOKEN" => Some("test-token".into()),
+            "STATE_DIR" => Some(folder.path().into()),
+            _ => None,
+        })
+        .unwrap();
+        let clock = ManualClock::new("2026-01-01T12:00:00Z".parse().unwrap());
+        let usage = Arc::new(Usage::open_at(&config, clock.clone()).unwrap());
+        let written = || {
+            read_days(&usage.usage_path)
+                .unwrap()
+                .get("2026-01-01")
+                .copied()
+        };
+        let start = |action: fn(&Usage)| {
+            let (done, ended) = mpsc::channel();
+            let usage = Arc::clone(&usage);
+            thread::spawn(move || {
+                action(&usage);
+                done.send(()).unwrap();
+            });
+            ended
+        };
+
+        usage.add(5);
+        clock.advance(FLUSH_INTERVAL);
+        let running = lock(&usage.write_lock);
+        for _ in 0..8 {
+            start(Usage::tick).recv_timeout(WAIT).unwrap();
+        }
+        let at_the_stop = start(|usage| usage.flush().unwrap());
+        assert!(
+            at_the_stop
+                .recv_timeout(Duration::from_millis(100))
+                .is_err()
+        );
+        usage.add(7);
+        assert_eq!(written(), None);
+        drop(running);
+        at_the_stop.recv_timeout(WAIT).unwrap();
+        assert_eq!(written(), Some(12));
+
+        usage.add(1);
+        clock.advance(FLUSH_INTERVAL);
+        let running = lock(&usage.write_lock);
+        usage.tick();
+        lock(&usage.state).flush_failed = true;
+        drop(running);
+        usage.tick();
+        assert_eq!(written(), Some(13));
+        assert_eq!(lock(&usage.state).unflushed, 0);
+    }
 }
