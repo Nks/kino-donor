@@ -1,0 +1,64 @@
+# Rules for coding agents
+
+`kino-donor` runs on home servers, next to private files, and serves a hub that its user does not control. Three priorities decide every trade-off, in this order:
+
+1. Security of the machine it runs on.
+2. Low memory use.
+3. Full control for the owner: what is published, how much traffic, when.
+
+## Rules for the code
+
+**Treat as hostile** everything that comes from outside: the hub, film files and their names, subtitles, `.nfo` files, the Plex and Jellyfin databases, webhook callers.
+
+- **Bounded:** data from the hub, a child process, a database, a webhook or a small file such as `.nfo` is read with a size limit. Waiting for a network peer or a child process has a time limit.
+- **Library files** are opened only through `MediaRoot` in `src/fsroot.rs`. It keeps links and `..` inside the library.
+- **Hidden stays hidden:** `.kinoignore` and `EXCLUDE_DIRS` are checked again for every request, not only during a scan.
+- **Child processes** start only through `media::sandbox::run`. It takes away their network and the token, and limits their memory.
+- **Secrets** live in the type `Secret`. The donor token goes to the hub and nowhere else: not into a log, an error text, `check-config` or a child process.
+- **Printed text** from outside goes through `escape_text`. The logger does this itself; `println!` does not.
+- **The hub** may restart at any time with all donors connected. Every retry waits longer each time, with a random part.
+- **The sandbox** in `src/run.rs` (`policy`), `src/media/sandbox.rs` and `compose.yaml` gets only the one right that a feature needs. If a test fails because of it, fix the code or the test.
+- **Off by default:** a feature that opens a port, sends more data to the hub or needs more rights is switched on by a setting.
+- **Owner commands:** `pause`, `resume` and `stats` work even when the token or another secret is missing or broken.
+- **Memory:** stream data, and do not collect it. The library can have tens of thousands of films.
+
+Write the smallest change that is right. Use the standard library and the crates that are already there; a new crate needs the maintainer's approval first. Make names and types explain the code. A comment gives a reason that the code cannot show.
+
+## Checks
+
+All checks run in Docker, so you need no Rust on your machine.
+
+| Command | When |
+| --- | --- |
+| `bash scripts/check.sh test <filter>` | While you work. |
+| `bash scripts/check.sh repeat 20 <filter>` | After a change to a test or code that depends on time or threads. |
+| `bash scripts/check.sh all` | Before every commit: format, clippy and all tests. |
+| `docker build --tag kino-donor:local .`, then `bash tests/image/smoke.sh kino-donor:local` | After a change to the image, the sandbox or `compose.yaml`. |
+| `sh tests/e2e/run.sh kino-donor:local` | After a change to the hub connection, streaming, limits, scan or start and stop. **CI does not run this one.** |
+
+- Set `CHECK_NAME` to a name of your own if another checkout runs checks at the same time.
+- Every fix starts with a test that is red without it.
+- A red test shows a fault in the code until you have proved a fault in the test. Never loosen a check, skip a test or raise a limit to get green.
+- The JSON files in `tests/vectors` come from `generate.py` and record how the original Python agent behaves. Correct the Rust code, not the vectors.
+- Say in your report what you did not test.
+
+A change is done when the checks for it are green and the documents below agree with it.
+
+## Documents
+
+Change them in the same commit as the code.
+
+- `README.md` stays short: installation, daily use, security.
+- `docs/settings.md` lists every setting, command and exit code.
+- `CHANGELOG.md` says what changes for the user.
+
+Write short sentences in simple English. Claim only what the code does and what was measured.
+
+## Git and GitHub
+
+- **This repository is public.** Commits, tests, documents and pull requests contain no real host names, IP addresses, local paths, tokens, e-mail addresses or names from a real library. Use `example` names and `/srv/media`.
+- A commit message is one plain English sentence that says what changes, such as "End a stuck stream after one write timeout". No prefix, no co-author line and no line about the tool that wrote it.
+- The maintainer decides about every push, merge, tag, release and comment on GitHub. Ask first.
+- Published commits and tags stay as they are: no force push.
+- Downloads and images are pinned by checksum. Change the version and its checksum together. Rust has the same version in `Dockerfile`, `scripts/check.Dockerfile` and `rust-toolchain.toml`.
+- Before you prepare a release, read `RELEASING.md`.
