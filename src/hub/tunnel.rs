@@ -41,9 +41,14 @@ impl fmt::Debug for TlsSetup {
 }
 
 impl TlsSetup {
-    #[allow(deprecated)]
     pub fn new(cfg: &Config) -> Result<Self, io::Error> {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        #[expect(
+            deprecated,
+            reason = "ring has no post-quantum algorithms; the provider that has them needs a new crate"
+        )]
+        let provider = rustls::crypto::ring::default_provider();
+        // An error only means that an earlier call has installed this provider.
+        let _ = provider.clone().install_default();
         let mut ca_certificates = None;
         let root_store = match cfg.hub_ca_file.as_ref() {
             Some(path) => {
@@ -70,12 +75,11 @@ impl TlsSetup {
             }
             None => public_roots(),
         };
-        let mut config =
-            ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
-                .map_err(|error| io::Error::other(error.to_string()))?
-                .with_root_certificates(root_store)
-                .with_no_client_auth();
+        let mut config = ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+            .map_err(|error| io::Error::other(error.to_string()))?
+            .with_root_certificates(root_store)
+            .with_no_client_auth();
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
         Ok(Self {
             config: Arc::new(config),
