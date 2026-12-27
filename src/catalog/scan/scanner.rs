@@ -139,6 +139,7 @@ struct ScannerState {
     first_scan: Option<Instant>,
     read_kinds: HashSet<Kind>,
     completed: bool,
+    rules_checked: bool,
 }
 
 pub struct Scanner {
@@ -520,10 +521,14 @@ impl Scanner {
         let had_catalog = self.ctx.index.is_ready();
         let previous_index = self.ctx.index.load();
         let env_rules = parse_env(&self.ctx.config.exclude_dirs);
-        let (mut read_kinds, completed) = {
+        let (mut read_kinds, completed, rules_checked) = {
             let mut guard = lock(&self.state);
             guard.first_scan.get_or_insert_with(Instant::now);
-            (guard.read_kinds.clone(), guard.completed)
+            (
+                guard.read_kinds.clone(),
+                guard.completed,
+                guard.rules_checked,
+            )
         };
         let mut dirs: HashMap<String, i64> = HashMap::new();
         let mut recent = HashMap::new();
@@ -531,7 +536,7 @@ impl Scanner {
         let mut any_root = false;
         let mut missed = Vec::new();
         let mut unmatched =
-            (!completed).then(|| UnmatchedRules::new(&self.ctx.config.exclude_dirs));
+            (!rules_checked).then(|| UnmatchedRules::new(&self.ctx.config.exclude_dirs));
 
         for kind in Kind::ALL {
             let root = self.ctx.roots.get(kind);
@@ -563,6 +568,9 @@ impl Scanner {
                         dirs.insert(encode_dir_key(kind, rel), UNREADABLE_MTIME);
                     }
                 }
+            }
+            if walked.counts.entries == 0 {
+                unmatched = None;
             }
             let mut files = walked.files;
             files.sort_unstable_by(|left, right| left.rel.cmp(&right.rel));
@@ -702,9 +710,13 @@ impl Scanner {
             state.completed = true;
         });
         if summary.completed()
-            && let Some(warning) = unmatched.and_then(|rules| rules.warning())
+            && summary.roots_failed.is_empty()
+            && let Some(rules) = unmatched
         {
-            warn!("{warning}");
+            lock(&self.state).rules_checked = true;
+            if let Some(warning) = rules.warning() {
+                warn!("{warning}");
+            }
         }
         summary
     }

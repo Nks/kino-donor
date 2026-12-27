@@ -301,12 +301,8 @@ impl UnmatchedRules {
         };
         (!named.is_empty()).then(|| {
             format!(
-                "EXCLUDE_DIRS: no folder and no film matches {}{more}; if you have such a folder, its films are published. \
-                 Common reasons: an accent in the name is stored in another way, so copy the name from the output of scan; \
-                 brackets stand for one of the characters in them, so write [[]Private] for [Private]; \
-                 a path starts at the media folder, so write /Private and not /media/movies/Private; \
-                 a rule that starts with # is a comment. \
-                 A folder inside a folder that is hidden already stays hidden, but it is not looked at",
+                "EXCLUDE_DIRS: no folder and no film matches {}{more}; films that you wanted to hide with it are published. \
+                 See docs/settings.md for the common reasons",
                 named.join(", ")
             )
         })

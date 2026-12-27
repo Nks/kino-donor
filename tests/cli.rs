@@ -1073,7 +1073,8 @@ fn scan_names_the_rules_that_matched_nothing() {
     let last = stdout.lines().last().unwrap();
     assert!(
         last.starts_with("warning: EXCLUDE_DIRS: ")
-            && last.contains("\"[Private]\", \"wrong\\u202e\"; "),
+            && last.contains("\"[Private]\", \"wrong\\u202e\"; ")
+            && last.contains("docs/settings.md"),
         "{stdout}"
     );
     let output = fixture.output(&["scan"], &[("EXCLUDE_DIRS", "Family")]);

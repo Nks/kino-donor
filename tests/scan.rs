@@ -3182,6 +3182,45 @@ fn first_scan_names_the_excluded_folders_that_it_did_not_find() {
     assert!(warnings[0].contains(named), "{warnings:?}");
 }
 
+#[cfg(unix)]
+#[test]
+fn rules_are_not_called_wrong_while_a_library_cannot_be_read() {
+    let (_temp, movies, tv, state_path) = fixture();
+    write_sparse(&movies.join("a.mkv"), BIG);
+    write_sparse(&tv.join("Private/b.mkv"), BIG);
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let noted = Arc::clone(&lines);
+    let hook = move |line: &str| {
+        if line.contains("EXCLUDE_DIRS") {
+            noted.lock().unwrap().push(line.to_owned());
+        }
+    };
+    let away = movies.with_file_name("away");
+    std::fs::rename(&tv, &away).unwrap();
+    let (scanner, _counters, _stop) =
+        build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "Private,wrong");
+    with_log(hook, || {
+        assert!(scanner.scan_once().completed());
+        std::fs::create_dir(&tv).unwrap();
+        assert!(scanner.scan_once().completed());
+        std::fs::remove_dir(&tv).unwrap();
+        std::fs::rename(&away, &tv).unwrap();
+        set_mode(&tv, 0o000);
+        assert!(scanner.scan_once().completed());
+        set_mode(&tv, 0o700);
+        assert!(lines.lock().unwrap().is_empty(), "{lines:?}");
+        assert!(scanner.scan_once().completed());
+        assert!(scanner.scan_once().completed());
+    });
+    let lines = lines.lock().unwrap();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("\"wrong\"") && !lines[0].contains("Private"));
+    assert!(
+        lines[0].contains("docs/settings.md") && lines[0].len() < 200,
+        "{lines:?}"
+    );
+}
+
 #[test]
 fn rule_with_escaped_brackets_hides_the_folder() {
     let rules = parse_env("[[]Private]");
