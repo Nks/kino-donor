@@ -6,6 +6,9 @@
     clippy::panic
 )]
 
+#[path = "common/landlock.rs"]
+mod landlock;
+
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -317,6 +320,62 @@ echo '}}]}}'
         written.contains(&format!("-map 0:{LIMIT_KIB} ")),
         "{written}"
     );
+}
+
+/// Without shared libraries, because Landlock lets the agent start only the program itself.
+fn compiled(folder: &TempDir, name: &str, source: &str) -> PathBuf {
+    let path = folder.path().join(name);
+    let code = path.with_extension("c");
+    fs::write(&code, source).unwrap();
+    let built = Command::new("gcc")
+        .arg("-static")
+        .arg("-o")
+        .args([&path, &code])
+        .status()
+        .unwrap();
+    assert!(built.success());
+    path
+}
+
+#[test]
+fn landlock_keeps_media_programs_from_opening_files_of_the_library() {
+    let mode = landlock::mode();
+    if mode == "off" {
+        return;
+    }
+    for (mode, opened) in [(mode, 0), ("off", 1)] {
+        let folder = library(&["film.mkv"]);
+        let film = folder.path().join("movies/film.mkv");
+        let source = format!(
+            r#"#include <stdio.h>
+int main(int count, char **args) {{
+    int opened = fopen("{}", "r") != NULL;
+    FILE *output = fopen(args[count - 1], "w");
+    fprintf(output ? output : stdout,
+            "{{\"format\":{{\"duration\":%d}},\"streams\":[{{\"codec_name\":\"subrip\","
+            "\"index\":2,\"tags\":{{\"title\":\"opened %d\"}}}}]}}", opened + 1, opened);
+}}
+"#,
+            film.display()
+        );
+        let program = compiled(&folder, "ffmpeg-and-ffprobe", &source);
+        let program = program.to_str().unwrap().to_owned();
+        let settings = [
+            ("FFPROBE_PATH", program.as_str()),
+            ("FFMPEG_PATH", program.as_str()),
+            ("LANDLOCK", mode),
+        ];
+        let hub = Hub::start(200);
+        let _agent = Agent::start(&hub, folder, &settings);
+        assert_eq!(hub.list()[0]["duration"], f64::from(opened + 1), "{mode}");
+        let (reply, _, _) = hub.ask(&subtitles("film.mkv"));
+        let track = &reply["tracks"][0];
+        let opened = format!("opened {opened}");
+        assert_eq!(track["title"], opened, "{mode}: {reply}");
+        let written = STANDARD.decode(track["data_b64"].as_str().unwrap());
+        let written = String::from_utf8(written.unwrap()).unwrap();
+        assert!(written.contains(&opened), "{mode}: {written}");
+    }
 }
 
 #[test]
