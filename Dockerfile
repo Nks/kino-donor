@@ -1,4 +1,4 @@
-FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS ffmpeg
+FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS ffmpeg
 
 # ffmpeg.org publishes PGP signatures only; the 9.1 tarball was verified
 # against the FFmpeg release signing key
@@ -50,7 +50,7 @@ RUN ./configure \
  && /usr/local/bin/ffmpeg -hide_banner -version > /usr/local/share/licenses/ffmpeg/VERSION \
  && /usr/local/bin/ffmpeg -hide_banner -version | awk '/^configuration:/ { sub(/^configuration: /, ""); print "Configure command: ./configure " $0 }' > /usr/local/share/licenses/ffmpeg/CONFIGURE
 
-FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS ffmpeg-test
+FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS ffmpeg-test
 
 RUN apk add --no-cache ffmpeg mkvtoolnix coreutils binutils
 
@@ -63,7 +63,7 @@ RUN sh /tests/ffmpeg-corpus.sh
 
 # Build natively for each target platform. Alpine's host target is the
 # corresponding musl target and links the final binary statically.
-FROM rust:1.100.0-alpine@sha256:8d0e82abfdf9a38071e07cabc5afba4ddbe077631a80e4e742a760c38beadc33 AS rust
+FROM rust:1.100.1-alpine@sha256:1906bb6dd3d6de828a5b0707f06fb35c1f1de4e79c3bceb0193df54e7caa6d32 AS rust
 
 ENV CARGO_TARGET_DIR=/target
 
@@ -100,7 +100,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
       || { echo "no licence text for $name $version" >&2; exit 1; }; \
     done < /crates.tsv
 
-FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS rootfs
+FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS rootfs
 
 # Alpine's musl package has no licence file; the text is in its source archive.
 ADD --checksum=sha256:d585fd3b613c66151fc3249e8ed44f77020cb5e6c1e635a616d3f9f82460512a https://distfiles.alpinelinux.org/distfiles/v3.24/musl-1.2.6.tar.gz /musl.tar.gz
