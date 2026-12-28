@@ -9,6 +9,8 @@
 )]
 
 mod common;
+#[path = "common/program.rs"]
+mod program;
 
 use std::cell::OnceCell;
 use std::collections::HashMap;
@@ -22,6 +24,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use common::{TestCert, landlock, make_cert, server_config};
+use program::write_program;
 
 const TOKEN: &str = "agent-proof-token";
 const FILE_SIZE: usize = 1_048_576 + 16;
@@ -1164,8 +1167,6 @@ struct GatedProbe {
 
 impl GatedProbe {
     fn new(dirs: &AgentDirs) -> Self {
-        use std::os::unix::fs::PermissionsExt;
-
         let root = dirs.movies.parent().unwrap();
         let script = root.join("gated-probe.sh");
         let gates = [1, 2].map(|run| (root.join(format!("gate.{run}")), OnceCell::new()));
@@ -1178,10 +1179,7 @@ impl GatedProbe {
             gates[0].0.display(),
             gates[1].0.display()
         );
-        std::fs::write(&script, text).unwrap();
-        let mut permissions = std::fs::metadata(&script).unwrap().permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&script, permissions).unwrap();
+        write_program(&script, &text);
         Self { script, gates }
     }
 

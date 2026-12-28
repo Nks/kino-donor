@@ -9,6 +9,8 @@
 )]
 
 mod common;
+#[path = "common/program.rs"]
+mod program;
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -28,6 +30,7 @@ use kino_donor::config::{Config, HubUrl};
 use kino_donor::hub::tunnel::{TlsSetup, Tunnel, connect_with_timeouts};
 use kino_donor::serve::handle_line;
 use kino_donor::types::{Kind, Verdict};
+use program::write_program;
 use serde_json::Value;
 use tempfile::TempDir;
 
@@ -385,21 +388,16 @@ fn a_pause_ends_a_running_subtitle_extraction_without_an_answer() {
         (
             &mut config.ffprobe_path,
             "fake-ffprobe",
-            format!("#!/bin/sh\necho '{streams}'\n"),
+            &*format!("#!/bin/sh\necho '{streams}'\n"),
         ),
         (
             &mut config.ffmpeg_path,
             "slow-ffmpeg",
-            "#!/bin/sh\nexec sleep 20\n".to_owned(),
+            "#!/bin/sh\nexec sleep 20\n",
         ),
     ] {
         *program = temp.path().join(name);
-        fs::write(&*program, script).unwrap();
-        fs::set_permissions(
-            &*program,
-            std::os::unix::fs::PermissionsExt::from_mode(0o700),
-        )
-        .unwrap();
+        write_program(program, script);
     }
     config.transfer_semaphore_timeout = Duration::from_secs(60);
     config.landlock = kino_donor::config::LandlockMode::Off;

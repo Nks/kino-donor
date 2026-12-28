@@ -103,7 +103,13 @@ fn skip_requested() -> bool {
 
 fn copy_busybox(directory: &Path) {
     let program = directory.join("busybox");
-    fs::copy("/bin/busybox", &program).unwrap();
+    // In a child for the reason in tests/common/program.rs.
+    let status = Command::new("/bin/busybox")
+        .args(["cp", "/bin/busybox"])
+        .arg(&program)
+        .status()
+        .unwrap();
+    assert!(status.success());
     let mut permissions = fs::metadata(&program).unwrap().permissions();
     permissions.set_mode(0o755);
     fs::set_permissions(&program, permissions).unwrap();

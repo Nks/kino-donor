@@ -9,6 +9,8 @@
 
 #[path = "common/landlock.rs"]
 mod landlock;
+#[path = "common/program.rs"]
+mod program;
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -21,6 +23,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use program::write_program;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -266,8 +269,7 @@ fn a_kinoignore_that_cannot_be_used_closes_its_folder_at_once() {
 
 fn tool(folder: &TempDir, name: &str, script: &str) -> PathBuf {
     let path = folder.path().join(name);
-    fs::write(&path, format!("#!/bin/sh\n{script}")).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    write_program(&path, &format!("#!/bin/sh\n{script}"));
     path
 }
 

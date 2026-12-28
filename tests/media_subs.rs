@@ -8,6 +8,9 @@
     clippy::unimplemented
 )]
 
+#[path = "common/program.rs"]
+mod program;
+
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -24,6 +27,7 @@ use kino_donor::media::subs::{
 };
 use kino_donor::shutdown::Stop;
 use kino_donor::types::{Kind, SubTrack};
+use program::write_program;
 
 static SANDBOX_EXE_INIT: Once = Once::new();
 static WARNINGS_INIT: Once = Once::new();
@@ -1120,12 +1124,7 @@ fn a_second_extraction_waits_until_the_temp_folder_is_gone() {
     std::fs::create_dir(&root_path).unwrap();
     make_mp4(&root_path.join("movie.mp4"));
     let slow_ffmpeg = library.path().join("slow-ffmpeg");
-    std::fs::write(&slow_ffmpeg, b"#!/bin/sh\nexec sleep 1\n").unwrap();
-    std::fs::set_permissions(
-        &slow_ffmpeg,
-        std::os::unix::fs::PermissionsExt::from_mode(0o700),
-    )
-    .unwrap();
+    write_program(&slow_ffmpeg, "#!/bin/sh\nexec sleep 1\n");
     let mut config = test_config(scratch.path());
     config.ffmpeg_path = slow_ffmpeg;
     config.landlock = LandlockMode::Off;
@@ -1209,12 +1208,7 @@ fn a_film_that_timed_out_rests_for_ten_times_its_cost_unless_it_changed() {
     let film = library.path().join("movie.mp4");
     make_mp4(&film);
     let slow_ffmpeg = scratch.path().join("slow-ffmpeg");
-    std::fs::write(&slow_ffmpeg, b"#!/bin/sh\nexec sleep 20\n").unwrap();
-    std::fs::set_permissions(
-        &slow_ffmpeg,
-        std::os::unix::fs::PermissionsExt::from_mode(0o700),
-    )
-    .unwrap();
+    write_program(&slow_ffmpeg, "#!/bin/sh\nexec sleep 20\n");
     let root = MediaRoot::open(Kind::Movies, library.path()).unwrap();
     let mut config = test_config(scratch.path());
     config.ffmpeg_path = slow_ffmpeg;
@@ -1247,11 +1241,6 @@ fn a_film_that_timed_out_rests_for_ten_times_its_cost_unless_it_changed() {
         .set_modified(changed)
         .unwrap();
     assert_eq!(error(), Some("ffmpeg_timeout"));
-}
-
-fn write_program(path: &Path, script: &str) {
-    std::fs::write(path, script).unwrap();
-    std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
 }
 
 #[test]
@@ -1723,19 +1712,13 @@ fn a_film_swapped_between_the_two_tools_is_refused() {
         .unwrap();
     assert!(created.success());
     let gated_ffprobe = library.path().join("gated-ffprobe");
-    std::fs::write(
+    write_program(
         &gated_ffprobe,
-        format!(
+        &format!(
             "#!/bin/sh\nread -r _ < '{}'\necho '{{\"streams\":[{{\"index\":1,\"codec_name\":\"mov_text\"}}]}}'\n",
             gate.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(
-        &gated_ffprobe,
-        std::os::unix::fs::PermissionsExt::from_mode(0o700),
-    )
-    .unwrap();
+    );
     let mut config = test_config(scratch.path());
     config.ffprobe_path = gated_ffprobe;
     config.landlock = LandlockMode::Off;

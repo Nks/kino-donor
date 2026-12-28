@@ -8,10 +8,12 @@
     clippy::unimplemented
 )]
 
+#[path = "common/program.rs"]
+mod program;
+
 use std::ffi::OsString;
 use std::fmt::Write as _;
-use std::fs::{File, Permissions};
-use std::os::unix::fs::PermissionsExt;
+use std::fs::File;
 use std::path::PathBuf;
 use std::sync::{Mutex, Once};
 use std::time::{Duration, Instant};
@@ -21,6 +23,7 @@ use kino_donor::media::probe::{parse, probe};
 use kino_donor::media::sandbox::{media_slot, set_test_sandbox_exe};
 use kino_donor::shutdown::Stop;
 use kino_donor::types::ProbeOutcome;
+use program::write_program;
 
 static SANDBOX_EXE_INIT: Once = Once::new();
 static SANDBOX_LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -295,12 +298,10 @@ fn sandbox_that_cannot_start_is_one_warn_line() {
     assert!(SANDBOX_LINES.lock().unwrap().is_empty());
 
     let liar = dir.path().join("liar");
-    std::fs::write(
+    write_program(
         &liar,
         "#!/bin/sh\necho 'sandbox-exec: a lie' >&2\nexit 125\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&liar, Permissions::from_mode(0o700)).unwrap();
+    );
     config.ffprobe_path = liar;
     config.landlock = LandlockMode::Off;
     probe(&config, &Stop::new(), File::open(&path).unwrap());
