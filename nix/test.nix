@@ -26,6 +26,7 @@ let
 in
 {
   name = "kino-donor";
+  globalTimeout = 1200;
   nodes.machine = {
     imports = [ flake.nixosModules.default ];
     users.groups.media = { };
@@ -38,11 +39,18 @@ in
       "f /home/alice.txt 0644 root root - private"
       "f /run/donor-token 0400 root root - test-token"
     ];
-    # No hub answers, but the agent has to find its address.
+    # Knows the address of the hub, but the machine does not ask it before the test says so.
     services.dnsmasq = {
       enable = true;
-      settings.address = "/hub.example/127.0.0.1";
+      resolveLocalQueries = false;
+      settings = {
+        no-resolv = true;
+        address = "/hub.example/127.0.0.1";
+        # The line above answers only for IPv4. Without this one, dnsmasq sends IPv6 questions elsewhere.
+        local = "/hub.example/";
+      };
     };
+    specialisation.hosts.configuration.networking.hosts."127.0.0.7" = [ "new.example" ];
     services.kino-donor = {
       enable = true;
       tokenFile = "/run/donor-token";
@@ -53,6 +61,7 @@ in
       maxActiveTransfers = 3;
       settings = {
         HUB_URL = "https://hub.example";
+        HEARTBEAT_INTERVAL_SEC = 10;
         JELLYFIN_DB = "/var/lib/jellyfin/data/jellyfin.db";
         LANDLOCK = "require";
       };
@@ -68,12 +77,25 @@ in
     def main_pid():
         return machine.succeed(f"systemctl show --value -p MainPID {unit}").strip()
 
+    def wait_until(command):
+        machine.wait_until_succeeds(command, timeout=120)
+
     machine.wait_for_unit(unit)
 
-    with subtest("The agent reads the settings, the film, the database and the name of the hub"):
-        machine.wait_until_succeeds(f"journalctl -u {unit} | grep 'limit=42.0 Mbps.*max_transfers=3'")
-        machine.wait_until_succeeds(f"grep '\"w\":320,\"h\":240' {catalog} | grep tt0000001")
-        machine.wait_until_succeeds(f"journalctl -u {unit} | grep 'Connection refused'")
+    with subtest("The agent reads the settings, the film and the database"):
+        wait_until(f"journalctl -u {unit} | grep 'limit=42.0 Mbps.*max_transfers=3'")
+        wait_until(f"grep '\"w\":320,\"h\":240' {catalog} | grep tt0000001")
+
+    with subtest("The agent uses a new DNS server without a restart"):
+        machine.wait_for_unit("dnsmasq.service")
+        wait_until(f"journalctl -u {unit} | grep 'Heartbeat failed'")
+        machine.fail(f"journalctl -u {unit} | grep 'Connection refused'")
+        before = main_pid()
+        # A new file in place of the old one, as systemd-resolved does it.
+        machine.succeed("echo nameserver 127.0.0.1 > /etc/new", "mv /etc/new /etc/resolv.conf")
+        # Nothing listens at the address of the hub, so this means that the agent has found it.
+        wait_until(f"journalctl -u {unit} | grep 'Connection refused'")
+        assert main_pid() == before
 
     with subtest("The service sees nothing else, and changes nothing"):
         root = f"/proc/{main_pid()}/root"
@@ -107,9 +129,13 @@ in
         machine.succeed(f"{command} pause")
         machine.succeed(f"{command} stats | grep owner")
 
+    with subtest("The agent gets the names that a rebuild adds"):
+        machine.succeed("/run/current-system/specialisation/hosts/bin/switch-to-configuration test")
+        machine.succeed(f"grep new.example /proc/{main_pid()}/root/etc/hosts")
+
     with subtest("The agent comes back after a crash, but not with a wrong setting"):
         machine.succeed(f"systemctl kill --signal=KILL {unit}")
-        machine.wait_until_succeeds(f"systemctl show -p NRestarts {unit} | grep =1")
+        wait_until(f"systemctl show -p NRestarts {unit} | grep =1")
         machine.wait_for_unit(unit)
         machine.succeed(
             f"mkdir -p /run/systemd/system/{unit}.d",
@@ -117,7 +143,7 @@ in
             "systemctl daemon-reload",
             f"systemctl restart {unit}",
         )
-        machine.wait_until_succeeds(f"systemctl is-failed {unit}")
+        wait_until(f"systemctl is-failed {unit}")
         machine.succeed(f"systemctl show -p ExecMainStatus {unit} | grep =2")
   '';
 }
