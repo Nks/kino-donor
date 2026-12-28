@@ -12,9 +12,9 @@
       ];
     in
     {
-      nixosModules.default = import ./nixos.nix self;
+      nixosModules.default = import ./nix/nixos.nix self;
       checks = nixpkgs.lib.genAttrs systems (system: {
-        service = nixpkgs.legacyPackages.${system}.testers.runNixOSTest (import ./test.nix self);
+        service = nixpkgs.legacyPackages.${system}.testers.runNixOSTest (import ./nix/test.nix self);
       });
 
       packages = nixpkgs.lib.genAttrs systems (
@@ -23,7 +23,12 @@
           pkgs = nixpkgs.legacyPackages.${system};
           manifest = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).package;
 
-          # Match the container's restricted codec and protocol selection.
+          # The Dockerfile holds the only list of what ffmpeg may contain.
+          afterConfigure = builtins.elemAt (pkgs.lib.splitString "RUN ./configure" (builtins.readFile ./Dockerfile)) 1;
+          configureCommand = builtins.head (pkgs.lib.splitString "&& make" afterConfigure);
+          ffmpegOptions = builtins.filter (
+            word: builtins.isString word && builtins.match "--(enable|disable)-.*" word != null
+          ) (builtins.split "[ \\\n]+" configureCommand);
           ffmpeg = pkgs.stdenv.mkDerivation {
             pname = "kino-donor-ffmpeg";
             inherit (pkgs.ffmpeg) version src;
@@ -34,22 +39,7 @@
             ];
             enableParallelBuilding = true;
             dontDisableStatic = true;
-            configureFlags = [
-              "--disable-everything"
-              "--disable-network"
-              "--disable-autodetect"
-              "--disable-doc"
-              "--disable-ffplay"
-              "--disable-avdevice"
-              "--disable-x86asm"
-              "--disable-shared"
-              "--enable-zlib"
-              "--enable-protocol=fd,file"
-              "--enable-demuxer=matroska,mov,avi,mpegts"
-              "--enable-parser=h264,hevc,av1,vp9,vp8,mpeg4video,mpegvideo,aac,mpegaudio,ac3,dca"
-              "--enable-decoder=movtext,text,subrip,srt"
-              "--enable-encoder=subrip,srt"
-              "--enable-muxer=srt,ass,webvtt"
+            configureFlags = ffmpegOptions ++ [
               "--extra-ldflags=-static-pie"
               "--host-ldflags=-static-pie"
             ];

@@ -15,6 +15,7 @@ First release. It replaces the Python donor agent 2.2 and works with the same hu
 - `ffmpeg` and `ffprobe` run locked in: without network and, on a kernel with Landlock, without access to the token and your other files.
 - The programs in the image are linked statically with glibc. `/licenses/glibc` in the image names its source.
 - Images are signed.
+- New: a Nix package and a [NixOS service](docs/nixos.md) with the same limits as the container.
 - The speed limit now covers subtitles too.
 - After a problem, the agent comes back to the hub slowly and at random times.
 - The last line of a scan in the log counts the files that could not be opened or read by `ffprobe`.

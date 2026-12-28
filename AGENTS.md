@@ -53,6 +53,7 @@ All checks run in Docker, so you need no Rust on your machine.
 | The same with `E2E_RELAY=1` in front | After a change to the relay or paranoid mode. **CI does not run this one.** |
 | The same with `E2E_TRIGGERS=1` in front | After a change to the database watch or the webhook: both are on in this run. **CI does not run this one.** |
 
+- The Nix package and the NixOS service are tested by the workflow "Nix". With Nix on your machine: `nix build .` and `nix build .#checks.x86_64-linux.service`. The flake reads the options of FFmpeg from the `Dockerfile`.
 - Set `CHECK_NAME` to a name of your own if another checkout runs checks at the same time.
 - Every fix starts with a test that is red without it.
 - A red test shows a fault in the code until you have proved a fault in the test. Never loosen a check, skip a test or raise a limit to get green.
@@ -67,6 +68,7 @@ Change them in the same commit as the code.
 
 - `README.md` stays short: installation, daily use, security.
 - `docs/settings.md` lists every setting, command and exit code.
+- `docs/nixos.md` describes the NixOS service in `nix/nixos.nix`. A new setting with a secret, a folder or a port needs a change there too.
 - `docs/paranoid.md` shows how to cut the agent off from the network, and what the check of it can and cannot see.
 - `CHANGELOG.md` says what changes for the user.
 - `CONTRIBUTING.md` and the templates in `.github` are for people who report a problem or send a change.

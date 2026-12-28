@@ -12,17 +12,19 @@
    - `Dockerfile`: FFmpeg. The README names the FFmpeg version too.
    - `.github/workflows/release.yml`: BuildKit (three places) and the SBOM scanner (two places).
    - `.github/workflows/ci.yml`: cargo-deny.
+   - `.github/workflows/nix.yml`: Nix.
    - `tests/image/smoke.sh`: Alpine (three places) and Python.
    - `tests/image/paranoid.sh`: Alpine, the same as in `tests/image/smoke.sh`.
    - `tests/e2e/run.sh`: Python, the same as in `tests/image/smoke.sh`.
    - `docs/paranoid.md`: gluetun (two places).
 2. Set the version in `Cargo.toml` and `Cargo.lock`, and add it to `CHANGELOG.md`.
-3. Merge, and wait until CI is green.
+3. Merge, and wait until CI is green. The workflow "Nix" must be green too: start it by hand if it did not run.
 4. On the commit of the tag, run what CI does not run. `AGENTS.md` shows how to build the image:
 
    ```sh
    sh tests/e2e/run.sh kino-donor:local
    E2E_RELAY=1 sh tests/e2e/run.sh kino-donor:local
+   E2E_TRIGGERS=1 sh tests/e2e/run.sh kino-donor:local
    ```
 
 5. Push the tag `vX.Y.Z`. Wait until its workflow has ended before you push another tag.

@@ -25,6 +25,16 @@ updates:
       github-actions:
         patterns:
           - "*"
+  - package-ecosystem: nix
+    directory: "/"
+    cooldown:
+      default-days: 7
+    schedule:
+      interval: weekly
+    groups:
+      nix:
+        patterns:
+          - "*"
   # One pull request: the Dockerfile refuses an image whose Rust is not the one in rust-toolchain.toml.
   # No cooldown of our own here: GitHub has no security updates for these three, so a fix would wait longer,
   # and a cooldown can split the pull request.
