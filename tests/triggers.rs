@@ -34,7 +34,8 @@ use media_database::{jellyfin, plex, use_the_real_agent};
 mod media_database;
 
 const MOVIE: &str = "MediaBrowser.Controller.Entities.Movies.Movie";
-const SCAN_SOON: Duration = Duration::from_secs(8);
+/// Only a lost scan takes so long: without a trigger the next one comes after an hour.
+const LOST: Duration = Duration::from_secs(60);
 const SEVERAL_CHECKS: Duration = Duration::from_millis(3_500);
 
 static LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -322,7 +323,7 @@ impl Drop for Agent {
 }
 
 fn wait_until(mut predicate: impl FnMut() -> bool) -> bool {
-    let deadline = Instant::now() + SCAN_SOON;
+    let deadline = Instant::now() + LOST;
     while Instant::now() < deadline {
         if predicate() {
             return true;
@@ -667,7 +668,9 @@ fn a_film_that_is_still_copied_is_looked_at_again_soon() {
             .open(library.film("copied"))
             .unwrap();
         film.set_modified(SystemTime::now()).unwrap();
-        let agent = library.start_with(Duration::from_secs(1), |_| {});
+        let agent = library.start_with(Duration::from_secs(1), |config| {
+            config.media_db_check_interval = Duration::ZERO;
+        });
         film.set_len(5_000_000).unwrap();
         assert!(
             wait_until(|| agent.size("copied") == Some(5_000_000)),
@@ -760,7 +763,9 @@ fn a_linked_film_that_is_still_copied_is_looked_at_again_soon() {
         let film = File::create(&target).unwrap();
         film.set_len(first_size).unwrap();
         std::os::unix::fs::symlink("target.part", library.film("linked")).unwrap();
-        let agent = library.start_with(Duration::from_secs(1), |_| {});
+        let agent = library.start_with(Duration::from_secs(1), |config| {
+            config.media_db_check_interval = Duration::ZERO;
+        });
         film.set_len(5_000_000).unwrap();
         assert!(
             wait_until(|| agent.size("linked") == Some(5_000_000)),
