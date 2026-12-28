@@ -188,7 +188,8 @@ fn start<T: Send + 'static>(
     cmd.arg("--memory-mb");
     cmd.arg(spec.limits.memory_mb.to_string());
     cmd.arg("--cpu-seconds");
-    cmd.arg(spec.timeout.as_secs().max(1).to_string());
+    // A busy child meets the time limit first, and not the signal that also means too little memory.
+    cmd.arg(spec.timeout.as_secs().saturating_add(1).to_string());
     cmd.arg("--file-size-bytes");
     cmd.arg(spec.limits.file_size_bytes.to_string());
     cmd.arg("--nofile");

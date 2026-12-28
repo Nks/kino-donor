@@ -117,7 +117,7 @@ Films that failed are tried for one minute at a time, so that they do not hold b
 
 The last line of a scan in the log is a warning if something could not be read. It counts the files and folders that could not be opened, and the films that `ffprobe` could not read. `scan` lists the files and folders. The log names each film when it is tried, at most 20 films an hour.
 
-If the log says `media process ... is still there after the kill`, a disk does not answer. No other film is read until it does, so check the disk.
+If the log says `media process ... is still there after the kill`, a disk does not answer. Until it does, no other film is read, or the database that the line names is left alone. So check the disk.
 
 ### Find new films faster
 
@@ -131,7 +131,7 @@ A database is a file that another program writes, so the agent sets limits:
 
 - A separate process reads the database. It has no network. Landlock lets it open only this database and the files beside it with the same name and `-wal`, `-shm` or `-journal`. If the database breaks this process, the agent and your films go on.
 - This process may use 64 MB of memory and 30 seconds. If it fails after more than 10 seconds, the agent leaves this database alone for 10 minutes.
-- The agent takes at most 229,376 films and episodes from one database, and keeps their numbers in at most 32 MB of memory.
+- A database may have at most 229,376 films and episodes. Their numbers take at most 32 MB of memory. With more, the agent takes no number from this database, and films keep their last ones. New films are still found.
 - It reads only normal files, and leaves out values that are no film numbers.
 
 If a limit is reached, the log says which one.

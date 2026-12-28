@@ -519,9 +519,9 @@ fn a_table_without_end_is_stopped_by_the_number_of_videos() {
         .execute_batch("CREATE INDEX ids ON BaseItems (Id);")
         .unwrap();
     make_endless(&jellyfin_path, "BaseItems");
-    assert_eq!(plex(&plex_path).load().err(), Some(Unread::TooLarge));
+    assert_eq!(plex(&plex_path).load().err(), Some(Unread::TooMany));
     let result = jellyfin(&jellyfin_path).load();
-    assert_eq!(result.err(), Some(Unread::TooLarge));
+    assert_eq!(result.err(), Some(Unread::TooMany));
 }
 
 #[test]

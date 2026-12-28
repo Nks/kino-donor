@@ -379,6 +379,20 @@ fn environment_is_empty() {
 }
 
 #[test]
+fn a_busy_child_meets_the_time_limit_before_the_cpu_limit() {
+    let (_dir, input) = write_input(b"");
+    let result = run_child(
+        Path::new("/usr/bin/python3"),
+        &["-c", "while True: pass"],
+        input,
+        Duration::from_millis(1_900),
+        65_536,
+        Limits::default(),
+    );
+    assert_eq!(result.err(), Some(ChildError::Timeout));
+}
+
+#[test]
 fn deadline_kills_long_running_child() {
     let marker = format!("kd-cage-deadline-{}", std::process::id());
     let (_dir, input) = write_input(b"");

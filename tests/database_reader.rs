@@ -97,7 +97,7 @@ fn an_answer_that_breaks_the_rules_is_refused() {
 fn an_answer_without_end_is_cut_off() {
     let endless = format!("while True: answer('{FILM}' * 1000)");
     let endless = database("endless", &endless);
-    assert_eq!(endless.load().err(), Some(Unread::TooLarge));
+    assert_eq!(endless.load().err(), Some(Unread::TooMany));
 }
 
 #[test]
@@ -111,6 +111,11 @@ fn a_reader_that_fails_after_a_good_part_gives_no_numbers() {
         (
             "abort",
             "os.kill(os.getpid(), signal.SIGABRT)",
+            Unread::TooLarge,
+        ),
+        (
+            "kernel",
+            "os.kill(os.getpid(), signal.SIGKILL)",
             Unread::TooLarge,
         ),
         ("memory", "sys.exit(3)", Unread::TooLarge),

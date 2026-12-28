@@ -19,6 +19,7 @@ struct Watched {
     at_last_pass: Option<u64>,
     unread: Option<Unread>,
     told_outdated: bool,
+    told_too_many: bool,
 }
 
 impl Watched {
@@ -34,6 +35,7 @@ impl Watched {
             at_last_pass: None,
             unread: None,
             told_outdated: false,
+            told_too_many: false,
         }
     }
 
@@ -90,15 +92,29 @@ impl DatabaseWatch {
         }
     }
 
-    /// Says which database could be read before the pass, but not during it.
-    pub fn lost(&self, unread: &[UnreadDatabase]) -> Option<String> {
-        let mut readable = self.databases.iter().filter(|w| w.at_last_pass.is_some());
-        readable.find_map(|Watched { database, .. }| {
-            let (name, reason) = unread.iter().find(|(name, _)| *name == database.setting)?;
-            let path = database.path.display();
-            Some(format!(
-                "{name} {path} could not be read during the scan: {reason}"
-            ))
+    /// Says which database could be read before the pass, but not during it. Another pass does
+    /// not help if it has too many videos.
+    pub fn lost(&mut self, unread: &[UnreadDatabase]) -> Option<String> {
+        let mut readable = self
+            .databases
+            .iter_mut()
+            .filter(|watched| watched.at_last_pass.is_some());
+        readable.find_map(|watched| {
+            let name = watched.database.setting;
+            let (_, reason) = unread.iter().find(|(unread, _)| *unread == name)?;
+            let path = watched.database.path.display();
+            if *reason != Unread::TooMany {
+                return Some(format!(
+                    "{name} {path} could not be read during the scan: {reason}"
+                ));
+            }
+            if !watched.told_too_many {
+                watched.told_too_many = true;
+                warn!(
+                    "{name} {path} gives no film numbers: {reason}; films keep their last numbers"
+                );
+            }
+            None
         })
     }
 

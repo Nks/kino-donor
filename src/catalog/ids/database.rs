@@ -34,6 +34,7 @@ pub enum Unread {
     Broken,
     TooSlow,
     TooLarge,
+    TooMany,
     Killed(i32),
     NotStarted,
 }
@@ -44,6 +45,13 @@ impl fmt::Display for Unread {
             Self::Broken => "missing, locked, damaged or of an unknown kind",
             Self::TooSlow => "reading it took too long and was stopped",
             Self::TooLarge => "reading it needs more memory than the agent allows",
+            Self::TooMany => {
+                return write!(
+                    formatter,
+                    "it has more than {} films and episodes",
+                    ProviderIndex::MAX_VIDEOS
+                );
+            }
             Self::Killed(signal) => {
                 return write!(
                     formatter,
@@ -99,7 +107,7 @@ impl MediaDatabase {
                 let (numbers, size, path) = parse_video(&record).ok_or(Unread::Broken)?;
                 videos += 1;
                 if videos > ProviderIndex::MAX_VIDEOS {
-                    return Err(Unread::TooLarge);
+                    return Err(Unread::TooMany);
                 }
                 index.add_video(path, numbers, size);
             }
@@ -183,8 +191,8 @@ impl MediaDatabase {
         log::debug!("{}: {}", path.display(), output.why_it_failed());
         Err(match (output.status.code(), output.status.signal()) {
             (Some(code), _) if code == i32::from(NEEDS_MORE_MEMORY) => Unread::TooLarge,
-            // Rust ends a program with SIGABRT when it gets no more memory.
-            (_, Some(libc::SIGABRT)) => Unread::TooLarge,
+            // Without memory Rust ends a program with SIGABRT, and the kernel with SIGKILL.
+            (_, Some(libc::SIGABRT | libc::SIGKILL)) => Unread::TooLarge,
             (_, Some(signal)) => Unread::Killed(signal),
             _ => output.stdout.err().unwrap_or(Unread::Broken),
         })

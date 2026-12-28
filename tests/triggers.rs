@@ -67,6 +67,7 @@ fn lines_with(path: &Path, text: &str) -> usize {
 struct LoadFaults {
     next_load_locked: AtomicBool,
     every_load: AtomicBool,
+    too_many_films: AtomicBool,
 }
 
 struct Library {
@@ -301,6 +302,9 @@ fn touch(file: &Path) {
 fn load_numbers(database: &Path, faults: &LoadFaults) -> Result<ProviderIndex, Unread> {
     if faults.every_load.load(Ordering::SeqCst) {
         return jellyfin(&database.with_extension("missing")).load();
+    }
+    if faults.too_many_films.load(Ordering::SeqCst) {
+        return Err(Unread::TooMany);
     }
     if !faults.next_load_locked.swap(false, Ordering::SeqCst) {
         return jellyfin(database).load();
@@ -656,6 +660,21 @@ fn a_change_found_by_a_webhook_call_during_the_distance_is_scanned_at_its_end() 
     assert!(agent.reaches(3), "the change was lost");
     let third = agent.passes.lock().unwrap()[2].started;
     assert!(third - second >= distance, "{:?}", third - second);
+}
+
+#[test]
+fn a_database_with_too_many_films_is_named_once_and_not_tried_again_soon() {
+    let library = Library::new();
+    let server = library.server();
+    server.add_film("one");
+    library.faults.too_many_films.store(true, Ordering::SeqCst);
+    let agent = library.start(|_| {});
+    assert!(agent.stays_at(1), "it was tried again without a change");
+    server.add_film("two");
+    assert!(agent.reaches(2), "a new film started no scan");
+    assert!(agent.stays_at(2), "it was tried again without a change");
+    let named = lines_with(&library.database, "it has more than 229376 films");
+    assert_eq!(named, 1);
 }
 
 #[test]

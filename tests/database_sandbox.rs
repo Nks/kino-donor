@@ -46,7 +46,7 @@ attempt("lock", lambda: fcntl.lockf(sys.stdin, fcntl.LOCK_SH | fcntl.LOCK_NB))
 const FILES: [&str; 8] = [
     "server.db",
     "server.db-wal",
-    "server.db-shm",
+    "server.db-shm/film.mkv",
     "server.db-journal",
     "other.db",
     "donor_token",
@@ -57,7 +57,9 @@ const FILES: [&str; 8] = [
 fn library() -> tempfile::TempDir {
     set_test_sandbox_exe(env!("CARGO_BIN_EXE_kino-donor").into());
     let folder = tempfile::tempdir().unwrap();
-    fs::create_dir(folder.path().join("state")).unwrap();
+    for inner in ["state", "server.db-shm"] {
+        fs::create_dir(folder.path().join(inner)).unwrap();
+    }
     for file in FILES {
         fs::write(folder.path().join(file), "text").unwrap();
     }
@@ -103,7 +105,7 @@ fn the_reader_can_open_only_its_database_and_no_socket() {
     let expected = [
         ("server.db", "ALLOWED"),
         ("server.db-wal", "ALLOWED"),
-        ("server.db-shm", "ALLOWED"),
+        ("server.db-shm/film.mkv", by_landlock),
         ("server.db-journal", by_landlock),
         ("other.db", by_landlock),
         ("donor_token", by_landlock),
