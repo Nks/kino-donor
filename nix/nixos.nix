@@ -204,6 +204,11 @@ in
         # Not true: that would also hide a library below /home.
         ProtectHome = "tmpfs";
         PrivateTmp = "disconnected";
+        # The + means inside the root of the service, which "confinement" makes.
+        InaccessiblePaths = [
+          "+/dev/shm"
+          "+/dev/mqueue"
+        ];
 
         NoNewPrivileges = true;
         CapabilityBoundingSet = "";

@@ -81,6 +81,8 @@ in
         assert machine.succeed(f"ls {root}/var/lib").split() == ["jellyfin", "kino-donor"]
         machine.fail(f"touch '{root}${moviesDir}/new'")
         machine.fail(f"touch {root}/var/lib/jellyfin/data/new")
+        for folder in ["shm", "mqueue"]:
+            machine.succeed(f"test $(stat -c %a {root}/dev/{folder}) = 0")
         machine.fail("sudo -u nobody cat /run/credentials/kino-donor.service/token")
         machine.succeed(f"systemd-analyze security --threshold=20 {unit}")
 
