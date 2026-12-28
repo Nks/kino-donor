@@ -88,7 +88,7 @@ Mount the folder, not the single file: the server keeps its newest entries in a 
 
 Never published: files smaller than 1 MiB, hidden files, samples, extras and trailers, system folders, links that leave the library, and all files other than mkv, mp4, m4v, avi, ts, webm and mov. `scan` gives the reason for each file.
 
-A rule in `EXCLUDE_DIRS` that matches nothing hides nothing. `scan` names such rules at its end. The log names them once, after the first scan that finds something in both libraries. Common reasons:
+A rule in `EXCLUDE_DIRS` that matches nothing hides nothing. `scan` names such rules at its end. The log names them once, after the first scan in which no library is missing. Common reasons:
 
 - An accent or a bracket in the name, as above.
 - The path starts at the wrong place. Write `/Private`, not `/media/movies/Private`.

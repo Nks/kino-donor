@@ -568,7 +568,8 @@ impl Scanner {
                     }
                 }
             }
-            if walked.counts.entries == 0 {
+            let unread = root.is_none() || walked.unreadable_dirs.contains("");
+            if unread || (walked.counts.entries == 0 && previous_index.count(kind) > 0) {
                 unmatched = None;
             }
             let mut files = walked.files;
