@@ -12,9 +12,9 @@
       ];
     in
     {
-      nixosModules.default = import ./nixos.nix self;
+      nixosModules.default = import ./nix/nixos.nix self;
       checks = nixpkgs.lib.genAttrs systems (system: {
-        service = nixpkgs.legacyPackages.${system}.testers.runNixOSTest (import ./test.nix self);
+        service = nixpkgs.legacyPackages.${system}.testers.runNixOSTest (import ./nix/test.nix self);
       });
 
       packages = nixpkgs.lib.genAttrs systems (
