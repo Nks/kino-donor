@@ -2865,6 +2865,34 @@ fn library_that_comes_back_during_the_walk_keeps_its_films_but_no_hidden_one() {
     assert_eq!(counters.probe_calls.load(Ordering::SeqCst), 8);
 }
 
+#[cfg(unix)]
+#[test]
+fn library_whose_only_folder_is_locked_during_the_scan_keeps_its_films() {
+    let (_temp, movies, tv, state_path) = fixture();
+    let films = ["Films/a.mkv", "Films/b.mkv"];
+    for film in films {
+        write_sparse(&movies.join(film), BIG);
+    }
+    let config = make_config(&movies, &tv, &state_path, "");
+    let (mut ctx, _counters, _stop) = scan_ctx(config, ProbeMode::Ok);
+    let folder = movies.join("Films");
+    let locks = Arc::new(AtomicBool::new(false));
+    let (locked, wanted) = (folder.clone(), Arc::clone(&locks));
+    ctx.provider_ids = Box::new(move |_, _, _| {
+        if wanted.load(Ordering::SeqCst) {
+            set_mode(&locked, 0o000);
+        }
+        FilmNumbers::default()
+    });
+    let mut scanner = Scanner::new(ctx);
+    assert!(scanner.scan_once().published());
+    locks.store(true, Ordering::SeqCst);
+    let summary = scanner.scan_once();
+    set_mode(&folder, 0o700);
+    assert_eq!(summary.roots_failed, vec![Kind::Movies]);
+    assert_eq!(published_paths(&state_path), films);
+}
+
 #[test]
 fn folder_deleted_during_the_walk_leaves_the_list() {
     let (_temp, movies, tv, state_path) = fixture();

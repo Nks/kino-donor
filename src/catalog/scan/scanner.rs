@@ -626,7 +626,7 @@ impl Scanner {
                 if missed_here.is_empty()
                     || readable.is_some_and(|root| holds_video(root, &mut PathBuf::new(), 0))
                 {
-                    unopened.extend(self.not_gone(&env_rules, missed_here));
+                    missed.extend(missed_here);
                     continue;
                 }
                 let (kept, newly_lost) = self.in_grace(&mut pass, missed_here.iter().collect());
@@ -715,13 +715,17 @@ impl Scanner {
             return pass.summary.ended(PassEnd::NoLibrary);
         }
         let changed = self.dirs_changed(&dirs);
-        unopened.extend(if changed {
-            missed
-        } else {
-            self.not_gone(&env_rules, missed)
-        });
-        if changed || !unopened.is_empty() {
-            self.settle_plan(&mut pass, &mut plan, &previous_index, &env_rules, &unopened);
+        let look_at_all = changed || !unopened.is_empty();
+        missed.extend(unopened);
+        if look_at_all || !missed.is_empty() {
+            self.settle_plan(
+                &mut pass,
+                &mut plan,
+                &previous_index,
+                &env_rules,
+                look_at_all,
+                &missed,
+            );
             if self.ctx.stop.is_set() {
                 return pass.summary.ended(PassEnd::Aborted);
             }
@@ -851,7 +855,14 @@ impl Scanner {
             }
         }
         if self.mtime_changed() || !unopened.is_empty() {
-            self.settle_plan(&mut pass, &mut plan, &previous_index, &env_rules, &unopened);
+            self.settle_plan(
+                &mut pass,
+                &mut plan,
+                &previous_index,
+                &env_rules,
+                true,
+                &unopened,
+            );
             if self.ctx.stop.is_set() {
                 return pass.summary.ended(PassEnd::Aborted);
             }
@@ -1331,37 +1342,23 @@ impl Scanner {
         (films, newly_lost)
     }
 
-    fn not_gone<'i>(&self, env_rules: &[Rule], mut films: Vec<Film<'i>>) -> Vec<Film<'i>> {
-        for kind in Kind::ALL {
-            if films.iter().any(|(of, _, _)| *of == kind) {
-                let mut check = LateCheck::new(self.ctx.roots.get(kind), env_rules);
-                films.retain(|(of, rel, entry)| {
-                    *of != kind
-                        || matches!(
-                            check.missed_film(rel, entry),
-                            LateState::Unchanged | LateState::Failed
-                        )
-                });
-            }
-        }
-        films
-    }
-
+    /// Without `look_at_all` nothing has changed since the walk, so a missing film has really left.
     fn settle_plan(
         &self,
         pass: &mut Pass,
         plan: &mut CatalogPlan<'_>,
         previous: &Index,
         env_rules: &[Rule],
+        look_at_all: bool,
         unopened: &[Film<'_>],
     ) {
         let mut left_out = HashSet::new();
         for kind in Kind::ALL {
             let mut check = LateCheck::new(self.ctx.roots.get(kind), env_rules);
             let mut gone = Vec::new();
-            let mut present = false;
+            let mut present = !look_at_all;
             plan.visit(previous, |film_kind, rel, size| {
-                if film_kind != kind || self.ctx.stop.is_set() {
+                if !look_at_all || film_kind != kind || self.ctx.stop.is_set() {
                     return;
                 }
                 match check.film(rel, size) {
