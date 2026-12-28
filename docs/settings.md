@@ -256,7 +256,8 @@ In the access log, `closed_by_hub` is normal: players close the connection when 
 | `scan` | 0: everything could be read. 1: something could not. 2: wrong setting. |
 | `pause`, `resume`, `stats` | 0: done. 1: failed. 2: wrong setting. |
 | `relay` | 0: stopped normally. 1: cannot start. 2: wrong setting. |
-| `healthcheck`, `healthcheck relay` | 0: healthy. 1: not healthy. |
+| `healthcheck` | 0: healthy. 1: not healthy. |
+| `healthcheck relay` | 0: healthy. 1: not healthy. 2: wrong setting. |
 
 `version` prints the version. An unknown command exits with 2.
 
