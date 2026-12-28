@@ -69,8 +69,15 @@ run_python() {
 check_compose() {
   services=$1
   shift
-  docker_cmd compose --env-file /dev/null "$@" config --format json > "$tmp_dir/compose.json" ||
-    fail "could not read the compose files"
+  # The second form shows create_host_path as it is written. In the first one, a version of Compose
+  # leaves out either false or true.
+  {
+    printf '[' &&
+      docker_cmd compose --env-file /dev/null "$@" config --format json &&
+      printf ',' &&
+      docker_cmd compose --env-file /dev/null "$@" config --format json --no-interpolate &&
+      printf ']'
+  } > "$tmp_dir/compose.json" || fail "could not read the compose files"
   # shellcheck disable=SC2086 # One argument for each service.
   run_python compose_limits.py $services < "$tmp_dir/compose.json" ||
     fail "the compose files do not set the promised limits"

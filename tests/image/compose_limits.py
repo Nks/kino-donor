@@ -1,4 +1,4 @@
-"""Compares what `docker compose config --format json` prints with the limits in README.md and docs/settings.md."""
+"""Compares what check_compose in smoke.sh reads with the limits in README.md and docs/settings.md."""
 
 import json
 import sys
@@ -20,8 +20,8 @@ EXPECTED = {
         "tmpfs": ["/tmp:size=96m,nr_inodes=1024,noexec,nosuid,nodev"],
         "secrets": ["donor_token"],
         "volumes": [
-            ("bind", "/media/movies", True, False),
-            ("bind", "/media/tv", True, False),
+            ("bind", "/media/movies", True, {"create_host_path": False}),
+            ("bind", "/media/tv", True, {"create_host_path": False}),
             ("volume", "/state", False, None),
         ],
     },
@@ -58,16 +58,15 @@ PARANOID_SETTINGS = {"HUB_RELAY": "relay", "PARANOID_MODE": "true"}
 
 
 def mount(volume):
-    bind = volume.get("bind", {})
     return (
         volume["type"],
         volume["target"],
         volume.get("read_only", False),
-        bind.get("create_host_path"),
+        volume.get("bind"),
     )
 
 
-def limits(service):
+def limits(service, as_written):
     found = {
         key: value
         for key, value in service.items()
@@ -79,11 +78,11 @@ def limits(service):
     if "secrets" in found:
         found["secrets"] = [secret["source"] for secret in found["secrets"]]
     if "volumes" in found:
-        found["volumes"] = [mount(volume) for volume in found["volumes"]]
+        found["volumes"] = [mount(volume) for volume in as_written["volumes"]]
     return found
 
 
-services = json.load(sys.stdin)["services"]
+services, written = (config["services"] for config in json.load(sys.stdin))
 wanted = sys.argv[1:]
 EXPECTED["kino-donor"]["environment"] = SETTINGS | (
     PARANOID_SETTINGS if "relay" in wanted else {}
@@ -92,7 +91,7 @@ wrong = sorted(services) != sorted(wanted)
 if wrong:
     print(f"services: {sorted(services)}, expected {sorted(wanted)}")
 for name in wanted:
-    found = limits(services.get(name, {}))
+    found = limits(services.get(name, {}), written.get(name, {}))
     expected = EXPECTED[name]
     for key in sorted(found.keys() | expected.keys()):
         if found.get(key) != expected.get(key):
