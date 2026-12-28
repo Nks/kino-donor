@@ -12,9 +12,9 @@ use super::schedule::{
     ScanAction, Schedule, WRITE_RETRY_BASE_SEC, WRITE_RETRY_MAX_SEC, action_wait, longer_wait,
 };
 use super::walk::{
-    UNREADABLE_MTIME, Walk, WalkState, WalkedFile, can_list, hidden_by, holds_video,
-    kept_path_excluded, list_error, mtime_from, new_walk_state, open_refused, path_changed,
-    path_excluded, read_refused, walk, walk_explained, written_lately,
+    UNREADABLE_MTIME, Walk, WalkState, WalkedFile, hidden_by, holds_video, kept_path_excluded,
+    list_error, mtime_from, new_walk_state, open_refused, path_changed, path_excluded,
+    read_refused, walk, walk_explained, written_lately,
 };
 use crate::catalog::ids::merge::merge;
 use crate::catalog::ids::watch::{DatabaseWatch, UnreadDatabase};
@@ -233,7 +233,7 @@ enum LateState {
 struct LateCheck<'a> {
     root: Option<Arc<MediaRoot>>,
     walk: WalkState<'a>,
-    listed_dirs: HashSet<PathBuf>,
+    listed_dirs: HashMap<PathBuf, Option<std::io::ErrorKind>>,
     unreadable_dirs: HashSet<String>,
 }
 
@@ -242,7 +242,7 @@ impl<'a> LateCheck<'a> {
         Self {
             root,
             walk: new_walk_state(env_rules),
-            listed_dirs: HashSet::new(),
+            listed_dirs: HashMap::new(),
             unreadable_dirs: HashSet::new(),
         }
     }
@@ -250,6 +250,11 @@ impl<'a> LateCheck<'a> {
     fn film(&mut self, rel: &str, size: u64) -> LateState {
         if self.hides(rel, size) {
             return LateState::Hidden;
+        }
+        match self.list_error_above(rel) {
+            Some(std::io::ErrorKind::PermissionDenied) => return LateState::Refused,
+            Some(std::io::ErrorKind::NotFound) | None => {}
+            Some(_) => return LateState::Failed,
         }
         let Some(root) = self.root.as_ref() else {
             return LateState::Failed;
@@ -276,18 +281,6 @@ impl<'a> LateCheck<'a> {
             return state;
         };
         let folder = Path::new(rel).parent().unwrap_or(Path::new(""));
-        let unlisted = folder
-            .ancestors()
-            .filter(|dir| {
-                dir.to_str()
-                    .is_some_and(|dir| self.unreadable_dirs.contains(dir))
-            })
-            .find_map(|dir| list_error(root, dir));
-        match unlisted {
-            Some(std::io::ErrorKind::PermissionDenied) => return LateState::Refused,
-            Some(_) => return LateState::Failed,
-            None => {}
-        }
         let in_place = folder.as_os_str().is_empty()
             || folder.to_str().is_some_and(|folder| {
                 canonical_relative(root, folder).is_ok_and(|resolved| resolved == folder)
@@ -304,21 +297,30 @@ impl<'a> LateCheck<'a> {
     }
 
     fn hides(&mut self, rel: &str, size: u64) -> bool {
-        for dir in Path::new(rel).ancestors().skip(1) {
-            if self.listed_dirs.contains(dir) {
-                break;
-            }
-            self.listed_dirs.insert(dir.to_owned());
-            if !self.root.as_ref().is_some_and(|root| can_list(root, dir)) {
-                self.unreadable_dirs
-                    .insert(dir.to_string_lossy().into_owned());
-            }
-        }
+        self.list_error_above(rel);
         let readable = self
             .root
             .as_deref()
             .filter(|_| !self.unreadable_dirs.contains(""));
         kept_path_excluded(readable, &mut self.walk, &self.unreadable_dirs, rel, size)
+    }
+
+    /// Lists each folder above a film once, from the library down to the first one that fails.
+    fn list_error_above(&mut self, rel: &str) -> Option<std::io::ErrorKind> {
+        let root = self.root.as_deref()?;
+        let folders: Vec<&Path> = Path::new(rel).ancestors().skip(1).collect();
+        folders.into_iter().rev().find_map(|dir| {
+            if let Some(known) = self.listed_dirs.get(dir) {
+                return *known;
+            }
+            let error = list_error(root, dir);
+            self.listed_dirs.insert(dir.to_owned(), error);
+            if error.is_some() {
+                self.unreadable_dirs
+                    .insert(dir.to_string_lossy().into_owned());
+            }
+            error
+        })
     }
 }
 

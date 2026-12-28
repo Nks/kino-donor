@@ -2491,6 +2491,59 @@ fn scan_that_fails_from(marker: &'static str, mut scanner: Scanner) -> (Scanner,
     .unwrap()
 }
 
+/// Counts how often the folders and what lies in them are opened during the work.
+#[cfg(target_os = "linux")]
+fn opens_in(folders: &HashSet<PathBuf>, work: impl FnOnce()) -> usize {
+    use rustix::fs::inotify::{CreateFlags, ReadFlags, Reader, WatchFlags, add_watch, init};
+
+    let watch = init(CreateFlags::NONBLOCK).unwrap();
+    for folder in folders {
+        // Two equal events in a row count as one, so the end of each access is noted too.
+        add_watch(&watch, folder, WatchFlags::OPEN | WatchFlags::CLOSE_NOWRITE).unwrap();
+    }
+    work();
+    let mut buffer = [std::mem::MaybeUninit::uninit(); 4_096];
+    let mut events = Reader::new(&watch, &mut buffer);
+    let mut opens = 0;
+    while let Ok(event) = events.next() {
+        opens += usize::from(event.events().contains(ReadFlags::OPEN));
+    }
+    opens
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn failing_folder_is_asked_as_often_for_many_films_as_for_one() {
+    for film_folder in ["", "own"] {
+        let opens = [1, 40].map(|films| {
+            let (_temp, movies, tv, state_path) = fixture();
+            write_sparse(&movies.join("a.mkv"), BIG);
+            let failing = movies.join("z");
+            let mut folders = HashSet::from([failing.clone()]);
+            for film in 0..films {
+                let path = match film_folder {
+                    "" => failing.join(format!("{film}.mkv")),
+                    own => failing.join(format!("{own}{film}/a.mkv")),
+                };
+                write_sparse(&path, BIG);
+                folders.insert(path.parent().unwrap().to_owned());
+            }
+            let (mut scanner, _counters, _stop) =
+                build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
+            assert!(scanner.scan_once().published());
+            walk_marker(&movies.join("m"));
+            let opens = opens_in(&folders, || {
+                let (_, summary) = scan_that_fails_from("m", scanner);
+                assert_eq!((summary.found, summary.preserved), (1, films));
+            });
+            assert_eq!(published_paths(&state_path).len(), films + 1);
+            opens
+        });
+        assert!(opens[0] > 0);
+        assert_eq!(opens[0], opens[1], "folder of a film: {film_folder:?}");
+    }
+}
+
 #[test]
 fn library_that_dies_during_the_walk_keeps_its_films() {
     for folder_stays in [false, true] {
