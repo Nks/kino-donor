@@ -778,10 +778,13 @@ fn a_film_that_is_written_for_hours_starts_one_scan_after_its_end() {
 fn a_linked_film_that_is_still_copied_is_looked_at_again_soon() {
     for first_size in [1_048_577, 10] {
         let library = Library::new();
-        let target = library.temp.path().join("movies/target.part");
-        let film = File::create(&target).unwrap();
+        // Too deep for the scan, so only the link leads to it.
+        let target = format!("{}target.mkv", "deep/".repeat(70));
+        let path = library.temp.path().join("movies").join(&target);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let film = File::create(path).unwrap();
         film.set_len(first_size).unwrap();
-        std::os::unix::fs::symlink("target.part", library.film("linked")).unwrap();
+        std::os::unix::fs::symlink(target, library.film("linked")).unwrap();
         let agent = library.start_with(Duration::from_secs(1), |config| {
             config.media_db_check_interval = Duration::ZERO;
         });
