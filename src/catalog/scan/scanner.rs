@@ -306,6 +306,18 @@ impl<'a> LateCheck<'a> {
 
     fn hides(&mut self, rel: &str, size: u64) -> bool {
         self.list_error_above(rel);
+        let errors = self.walk.scan_errors();
+        let hidden = self.rules_hide(rel, size);
+        if !hidden || self.walk.scan_errors() == errors {
+            return hidden;
+        }
+        // The folder may have failed since it was listed, and then its rules are unknown.
+        self.listed_dirs
+            .retain(|dir, _| !Path::new(rel).starts_with(dir));
+        self.list_error_above(rel).is_none() || self.rules_hide(rel, size)
+    }
+
+    fn rules_hide(&mut self, rel: &str, size: u64) -> bool {
         let readable = self
             .root
             .as_deref()
@@ -1501,4 +1513,35 @@ fn saved_attempt(at_unix: u64, retry: Duration) -> Instant {
     let since = Duration::from_secs(unix_now().saturating_sub(at_unix));
     let now = Instant::now();
     now.checked_sub(since.min(retry)).unwrap_or(now)
+}
+
+#[cfg(test)]
+mod late_check_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    #[test]
+    fn a_folder_that_fails_after_its_listing_hides_no_film() {
+        for folder in ["", "a"] {
+            let temp = tempfile::tempdir().unwrap();
+            let failing = temp.path().join(folder);
+            std::fs::create_dir_all(temp.path().join("a/b")).unwrap();
+            std::fs::write(failing.join(".kinoignore"), "other\n").unwrap();
+            let root = Arc::new(MediaRoot::open(Kind::Movies, temp.path()).unwrap());
+            let mut check = LateCheck::new(Some(root), &[]);
+            assert_eq!(check.list_error_above("a/b/film.mkv"), None);
+            std::fs::set_permissions(&failing, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let states = ["a/b/film.mkv", "a/b/next.mkv"].map(|film| check.film(film, 1));
+            std::fs::set_permissions(&failing, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(
+                states
+                    .iter()
+                    .all(|state| matches!(state, LateState::Refused)),
+                "failing folder: {folder:?}"
+            );
+        }
+    }
 }

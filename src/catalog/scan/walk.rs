@@ -664,6 +664,10 @@ pub(super) fn written_lately(mtime_ns: i64) -> bool {
 }
 
 impl WalkState<'_> {
+    pub(super) fn scan_errors(&self) -> usize {
+        self.counts.scan_errors
+    }
+
     fn watch_if_recent(&mut self, path: &Path, metadata: &cap_std::fs::Metadata) {
         let mtime_ns = mtime_from(metadata);
         if written_lately(mtime_ns) {
