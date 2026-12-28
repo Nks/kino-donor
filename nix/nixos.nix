@@ -166,7 +166,12 @@ in
         ExecStart = "${lib.getExe cfg.package} run";
 
         Restart = "on-failure";
+        # Exit code 2 is a wrong setting.
+        RestartPreventExitStatus = 2;
         RestartSec = 10;
+        RestartSteps = 5;
+        RestartMaxDelaySec = "5min";
+        RestartRandomizedDelaySec = 10;
 
         MemoryMax = mkDefault "448M";
         MemorySwapMax = mkDefault 0;
