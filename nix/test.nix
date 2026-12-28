@@ -98,6 +98,9 @@ in
         machine.succeed(f"grep 'oom_kill 1' {cgroup}/memory.events")
         assert main_pid() == before
 
+    with subtest("The agent gives freed memory back"):
+        machine.succeed(f"grep -zx MALLOC_TRIM_THRESHOLD_=131072 /proc/{main_pid()}/environ")
+
     with subtest("The owner can pause the agent"):
         machine.succeed(f"{command} pause")
         machine.succeed(f"{command} stats | grep owner")

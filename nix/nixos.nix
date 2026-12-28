@@ -22,6 +22,12 @@ let
       (setting "JELLYFIN_DB")
     ]
   );
+  # The Dockerfile holds the only value, and says why there has to be one.
+  trimThreshold = lib.head (
+    lib.splitString "\n" (
+      lib.elemAt (lib.splitString "ENV MALLOC_TRIM_THRESHOLD_=" (lib.readFile ../Dockerfile)) 1
+    )
+  );
   quotePath = path: builtins.toJSON (lib.replaceStrings [ "%" ] [ "%%" ] path);
   limit =
     default: description:
@@ -145,7 +151,12 @@ in
       wants = [ "network-online.target" ];
       unitConfig.RequiresMountsFor = map quotePath (readOnlyPaths ++ [ tmpDir ]);
       environment = lib.mapAttrs (_: v: if builtins.isBool v then lib.boolToString v else toString v) (
-        { CHILD_MEMORY_LIMIT_MB = 320; } // cfg.settings // managed
+        {
+          CHILD_MEMORY_LIMIT_MB = 320;
+          MALLOC_TRIM_THRESHOLD_ = trimThreshold;
+        }
+        // cfg.settings
+        // managed
       );
       # The service sees an empty root with its package and the paths below.
       confinement = {

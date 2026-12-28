@@ -148,6 +148,7 @@ Run it as a user that can read your library:
 export DONOR_TOKEN_FILE="$HOME/.config/kino-donor/token"
 export MOVIES_DIR=/srv/media/movies TV_DIR=/srv/media/tv
 export STATE_DIR="$HOME/.local/state/kino-donor"
+export MALLOC_TRIM_THRESHOLD_=131072 # So that the agent gives freed memory back.
 mkdir -p "$STATE_DIR"
 kino-donor check-config
 kino-donor scan
