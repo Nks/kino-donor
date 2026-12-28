@@ -812,6 +812,22 @@ mod exclusion_tests {
         assert!(whole < once * 10, "{whole:?} against {once:?}");
     }
 
+    #[test]
+    fn an_empty_kinoignore_hides_every_folder_but_the_library_and_an_unusable_one_all() {
+        let hides = |ignore: KinoIgnore, folder: &str| {
+            let unreadable = ignore.unusable;
+            let film = Path::new(folder).join("film.mkv");
+            let parts = path_part_refs(&film).unwrap();
+            let mut check = PathCheck::default();
+            let loaded = IgnoreLoad { ignore, unreadable };
+            loaded.hides(Path::new(folder), &mut check, &parts, false, MIN_FILE_SIZE)
+        };
+        assert!(!hides(parse_kinoignore(b"", &[]), ""));
+        assert!(hides(parse_kinoignore(b"", &["a".to_owned()]), "a"));
+        assert!(hides(KinoIgnore::unreadable(), ""));
+        assert!(hides(KinoIgnore::unreadable(), "a"));
+    }
+
     #[allow(clippy::unwrap_used)]
     #[test]
     fn many_unreadable_folders_take_no_quadratic_time() {
