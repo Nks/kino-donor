@@ -9,6 +9,8 @@ let
   inherit (lib) mkDefault mkOption types;
   cfg = config.services.kino-donor;
   tmpDir = "/run/kino-donor";
+  dnsDir = "kino-donor-dns";
+  dnsCopy = "/run/${dnsDir}/resolv.conf";
   setting = name: toString (cfg.settings.${name} or "");
   readOnlyPaths = [
     cfg.moviesDir
@@ -144,11 +146,56 @@ in
       }
     ];
 
+    # systemd-resolved and others replace /etc/resolv.conf with a new file. The service would keep
+    # the old one until a restart, so it gets a copy that is always written in place.
+    systemd.paths.kino-donor-dns = {
+      description = "Watch the DNS settings for kino-donor";
+      pathConfig.PathChanged = "/etc/resolv.conf";
+    };
+    systemd.services.kino-donor-dns = {
+      description = "Copy the DNS settings for kino-donor";
+      # After too many starts the path unit would stop watching.
+      startLimitIntervalSec = 0;
+      path = [ pkgs.diffutils ];
+      # Early at boot the file can be missing: the path unit starts this again when it is there.
+      # The path unit sees no change while this runs, so look again after each copy.
+      script = ''
+        touch ${dnsCopy}
+        while [ -e /etc/resolv.conf ] && ! cmp -s /etc/resolv.conf ${dnsCopy}; do
+          cat /etc/resolv.conf > ${dnsCopy}
+          sleep 1
+        done
+      '';
+      serviceConfig = {
+        Type = "oneshot";
+        RuntimeDirectory = dnsDir;
+        RuntimeDirectoryPreserve = true;
+        UMask = "0022";
+        CapabilityBoundingSet = "";
+        NoNewPrivileges = true;
+        PrivateNetwork = true;
+        ProtectHome = true;
+        ProtectSystem = "strict";
+      };
+    };
+
     systemd.services.kino-donor = {
       description = "kino-donor media library agent";
       wantedBy = [ "multi-user.target" ];
-      after = [ "network-online.target" ];
-      wants = [ "network-online.target" ];
+      after = [
+        "network-online.target"
+        "kino-donor-dns.service"
+      ];
+      wants = [
+        "network-online.target"
+        "kino-donor-dns.path"
+        "kino-donor-dns.service"
+      ];
+      # Files that only a rebuild changes, by pointing a link to a new one.
+      restartTriggers = map (name: config.environment.etc.${name}.source or "") [
+        "hosts"
+        "resolv.conf"
+      ];
       unitConfig.RequiresMountsFor = map quotePath (readOnlyPaths ++ [ tmpDir ]);
       environment = lib.mapAttrs (_: v: if builtins.isBool v then lib.boolToString v else toString v) (
         {
@@ -197,7 +244,7 @@ in
         BindPaths = [ tmpDir ];
         BindReadOnlyPaths = [
           "/etc/hosts"
-          "-/etc/resolv.conf"
+          "${dnsCopy}:/etc/resolv.conf"
         ]
         ++ map quotePath readOnlyPaths;
         ProtectSystem = "strict";

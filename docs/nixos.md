@@ -117,7 +117,8 @@ Raise `MemoryMax` when you raise `CHILD_MEMORY_LIMIT_MB`.
 
 ## What the service can reach
 
-- It sees only its own program, your two media folders, the folders of the databases that you name, `HUB_CA_FILE`, `/etc/hosts` and `/etc/resolv.conf`. Other homes, the state of other services and the rest of the Nix store are not there.
+- It sees only its own program, your two media folders, the folders of the databases that you name, `HUB_CA_FILE`, `/etc/hosts` and a copy of `/etc/resolv.conf`. Other homes, the state of other services and the rest of the Nix store are not there.
+- It uses a new DNS server without a restart: `kino-donor-dns` renews the copy when the file changes. A rebuild that changes `/etc/hosts` restarts the service.
 - It can write only to `/var/lib/kino-donor` and `/run/kino-donor`. On a kernel without Landlock it can also write to a `/tmp` and a `/var/tmp` of its own, which are gone when it stops.
 - It has no root rights and cannot get any. A filter refuses system calls that it does not need.
 - It opens no port, unless you set `WEBHOOK_PORT`. The firewall of NixOS stays closed for that port until you open it.
