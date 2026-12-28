@@ -6,8 +6,9 @@ flake:
   ...
 }:
 let
-  inherit (lib) mkOption types;
+  inherit (lib) mkDefault mkOption types;
   cfg = config.services.kino-donor;
+  tmpDir = "/run/kino-donor";
   mediaDirs = [
     cfg.moviesDir
     cfg.tvDir
@@ -22,7 +23,7 @@ let
     MOVIES_DIR = cfg.moviesDir;
     TV_DIR = cfg.tvDir;
     STATE_DIR = "/var/lib/kino-donor";
-    TMPDIR = "/run/kino-donor";
+    TMPDIR = tmpDir;
     PLEDGED_MBPS = cfg.pledgedMbps;
     MAX_ACTIVE_TRANSFERS = cfg.maxActiveTransfers;
     DAILY_LIMIT_GB = cfg.dailyLimitGB;
@@ -107,14 +108,26 @@ in
       inherit (cfg) extraGroups;
     };
 
+    # Temporary files count as memory, so they get a limit. A RuntimeDirectory cannot have one,
+    # and a tmpfs inside the unit would be out of reach for the command stats.
+    systemd.mounts = [
+      {
+        description = "Temporary files of kino-donor";
+        what = "tmpfs";
+        where = tmpDir;
+        type = "tmpfs";
+        options = "size=96m,nr_inodes=1024,mode=0700,uid=kino-donor,gid=kino-donor,noexec,nosuid,nodev";
+      }
+    ];
+
     systemd.services.kino-donor = {
       description = "kino-donor media library agent";
       wantedBy = [ "multi-user.target" ];
       after = [ "network-online.target" ];
       wants = [ "network-online.target" ];
-      unitConfig.RequiresMountsFor = map builtins.toJSON mediaDirs;
+      unitConfig.RequiresMountsFor = map builtins.toJSON (mediaDirs ++ [ tmpDir ]);
       environment = lib.mapAttrs (_: v: if builtins.isBool v then lib.boolToString v else toString v) (
-        cfg.settings // managed
+        { CHILD_MEMORY_LIMIT_MB = 320; } // cfg.settings // managed
       );
       serviceConfig = {
         User = "kino-donor";
@@ -124,12 +137,18 @@ in
         ExecStart = "${lib.getExe cfg.package} run";
         Restart = "on-failure";
         RestartSec = 10;
+        MemoryMax = mkDefault "448M";
+        MemorySwapMax = mkDefault 0;
+        CPUQuota = mkDefault "200%";
+        TasksMax = mkDefault 128;
+        # When the memory is full, the kernel kills ffmpeg first. The agent goes on without it.
+        OOMPolicy = "continue";
+
         StateDirectory = "kino-donor";
         StateDirectoryMode = "0700";
-        RuntimeDirectory = "kino-donor";
-        RuntimeDirectoryMode = "0700";
         UMask = "0077";
         ProtectSystem = "strict";
+        ReadWritePaths = [ tmpDir ];
         ReadOnlyPaths = map builtins.toJSON mediaDirs;
         NoNewPrivileges = true;
         CapabilityBoundingSet = "";
