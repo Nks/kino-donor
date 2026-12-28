@@ -3145,6 +3145,57 @@ fn failed_film_that_has_changed_is_tried_at_the_next_folder_check() {
     assert!(agent.stays_at(2), "{} passes", agent.passes());
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn failed_film_that_has_changed_is_tried_before_all_others() {
+    let (_temp, movies, tv, state_path) = fixture();
+    let set_date = |name: &str, seconds| {
+        let film = File::open(movies.join(name)).unwrap();
+        let date = UNIX_EPOCH + Duration::from_secs(seconds);
+        film.set_modified(date).unwrap();
+    };
+    let films = ["a.mkv", "b.mkv", "c.mkv", "d.mkv"];
+    for film in films {
+        write_sparse(&movies.join(film), BROKEN);
+        set_date(film, 1_000_000_000);
+    }
+    let (mut ctx, counters, stop) = checking_every_second((&movies, &tv, &state_path), |_| {});
+    ctx.retry_pass = Duration::ZERO;
+    let tried = Arc::new(Mutex::new(Vec::new()));
+    let noted = Arc::clone(&tried);
+    let changing = movies.join("a.mkv");
+    ctx.probe = Box::new(move |film| {
+        let mut tried = noted.lock().unwrap();
+        tried.push(film_name(&film));
+        if tried.len() == films.len() + 1 {
+            let date = UNIX_EPOCH + Duration::from_secs(1_100_000_000);
+            File::open(&changing).unwrap().set_modified(date).unwrap();
+        }
+        ProbeOutcome::Failed {
+            at_unix: now_unix(),
+        }
+    });
+    let agent = Running::start((ctx, counters, stop));
+    let retried = || {
+        tried
+            .lock()
+            .unwrap()
+            .iter()
+            .skip(films.len())
+            .cloned()
+            .collect()
+    };
+    assert!(wait_long(|| {
+        let retried: Vec<String> = retried();
+        retried.len() >= films.len()
+    }));
+    drop(agent);
+    let retried: Vec<String> = retried();
+    let first = &retried[..films.len()];
+    assert_eq!(first[0], "a.mkv");
+    assert!(first[1..].contains(&"a.mkv".to_owned()), "{retried:?}");
+}
+
 #[test]
 fn failed_film_that_has_changed_waits_as_after_its_first_failure() {
     let (_temp, movies, tv, state_path) = fixture();

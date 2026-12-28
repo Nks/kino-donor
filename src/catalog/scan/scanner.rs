@@ -124,6 +124,14 @@ impl FailedFilm {
     fn due(&self) -> Instant {
         self.at + self.wait
     }
+
+    fn try_at_once(&mut self) {
+        self.wait = Duration::ZERO;
+    }
+
+    fn is_tried_at_once(&self) -> bool {
+        self.wait.is_zero()
+    }
 }
 
 #[derive(Debug)]
@@ -777,7 +785,7 @@ impl Scanner {
                 due.push((film, key, *entry));
             }
         }
-        due.sort_by_key(|(film, _, _)| (!film.wait.is_zero(), film.due()));
+        due.sort_by_key(|(film, _, _)| (!film.is_tried_at_once(), film.due()));
         let mut retried = HashMap::new();
         for (film, key, entry) in due {
             if self.ctx.stop.is_set() {
@@ -994,7 +1002,7 @@ impl Scanner {
                     continue;
                 };
                 if (entry.size, entry.mtime_ns) != (metadata.len(), mtime_from(&metadata)) {
-                    film.wait = Duration::ZERO;
+                    film.try_at_once();
                     found = true;
                 }
             }
