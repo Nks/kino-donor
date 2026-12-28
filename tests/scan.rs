@@ -3287,6 +3287,7 @@ fn first_scan_names_the_excluded_folders_that_it_did_not_find() {
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     let named = "\"\u{c9}t\u{e9}\", \"[Private]\", \"#family\", \"/media/movies/Found\"";
     assert!(warnings[0].contains(named), "{warnings:?}");
+    assert!(!warnings[0].contains("published"), "{warnings:?}");
 }
 
 #[cfg(unix)]

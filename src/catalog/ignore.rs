@@ -264,8 +264,8 @@ impl UnmatchedRules {
         };
         (!named.is_empty()).then(|| {
             format!(
-                "EXCLUDE_DIRS: no folder and no film matches {}{more}; films that you wanted to hide with it are published. \
-                 See docs/settings.md for the common reasons",
+                "EXCLUDE_DIRS: the scan found nothing that matches {}{more}. \
+                 If a film that you wanted to hide is on the list, see docs/settings.md",
                 named.join(", ")
             )
         })
