@@ -117,8 +117,20 @@ FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a63
 
 # No sticky bit on /state: after a change of user: the agent has to replace the files of the old user.
 RUN install -d -m 0777 /out/state \
- && install -d -m 1777 /out/tmp \
- && install -D -m 0644 /usr/share/doc/libc6/copyright /out/licenses/glibc/COPYRIGHT
+ && install -d -m 1777 /out/tmp
+
+# Both stages link glibc into their binaries, so its source has to be named.
+RUN --mount=type=bind,from=ffmpeg,target=/ffmpeg --mount=type=bind,from=rust,target=/rust \
+    version=$(dpkg-query --root=/ffmpeg -W -f '${source:Version}' libc6-dev) \
+ && if [ "$version" != "$(dpkg-query --root=/rust -W -f '${source:Version}' libc6-dev)" ]; then \
+      echo "the build stages have different versions of glibc: build again with --no-cache" >&2; exit 1; \
+    fi \
+ && install -D -m 0644 /ffmpeg/usr/share/doc/libc6-dev/copyright /out/licenses/glibc/COPYRIGHT \
+ && install -m 0644 /ffmpeg/usr/share/common-licenses/LGPL-2.1 /out/licenses/glibc/COPYING.LGPLv2.1 \
+ && printf '%s\n' \
+      "Version: ${version}" \
+      "Source URL: https://snapshot.debian.org/package/glibc/${version}/" \
+      > /out/licenses/glibc/SOURCE
 
 FROM scratch
 
