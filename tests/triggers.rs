@@ -17,8 +17,8 @@ use std::sync::{Arc, Mutex, Once};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
+use kino_donor::catalog::ids::database::Unread;
 use kino_donor::catalog::ids::merge::ProviderIndex;
-use kino_donor::catalog::ids::{jellyfin, plex};
 use kino_donor::catalog::index::SharedIndex;
 use kino_donor::catalog::scan::{FilmNumbers, RETRY_PASS, ScanCtx, Scanner};
 use kino_donor::catalog::state::{PUBLISH_FILE, StateDir};
@@ -27,6 +27,12 @@ use kino_donor::fsroot::Roots;
 use kino_donor::shutdown::Stop;
 use kino_donor::types::{Kind, ProbeMeta, ProbeOutcome};
 use rusqlite::Connection;
+use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, UTIME_NOW, utimensat};
+
+use media_database::{jellyfin, plex, use_the_real_agent};
+
+#[path = "common/media_database.rs"]
+mod media_database;
 
 const MOVIE: &str = "MediaBrowser.Controller.Entities.Movies.Movie";
 const SCAN_SOON: Duration = Duration::from_secs(8);
@@ -76,6 +82,7 @@ impl Library {
             log::set_logger(&Lines).unwrap();
             log::set_max_level(log::LevelFilter::Info);
         });
+        use_the_real_agent();
         let temp = tempfile::tempdir().unwrap();
         for folder in ["movies", "tv", "state", "server"] {
             fs::create_dir(temp.path().join(folder)).unwrap();
@@ -189,6 +196,8 @@ impl Agent {
         let index = SharedIndex::new();
         let passes = Arc::new(Mutex::new(Vec::new()));
         let started = Arc::clone(&passes);
+        let ended = Arc::new(AtomicBool::new(false));
+        let first_ended = Arc::clone(&ended);
         let database = library.database.clone();
         let loaded_database = library.database.clone();
         let faults = Arc::clone(&library.faults);
@@ -216,21 +225,23 @@ impl Agent {
             provider_ids: Box::new(move |root, rel, size| {
                 let mut loaded = loaded.lock().unwrap();
                 let index = loaded.get_or_insert_with(|| load_numbers(&loaded_database, &faults));
-                let ids = index
-                    .as_ref()
-                    .and_then(|index| index.lookup_in_root(root.path(), rel, size));
+                let ids = match index {
+                    Ok(index) => index.lookup_in_root(root.path(), rel, size),
+                    Err(_) => None,
+                };
                 FilmNumbers {
                     ids: ids.unwrap_or_default(),
                     unread_databases: index
-                        .is_none()
-                        .then_some("JELLYFIN_DB")
+                        .as_ref()
+                        .err()
+                        .map(|reason| ("JELLYFIN_DB", *reason))
                         .into_iter()
                         .collect(),
                 }
             }),
             transfers_in_use: Box::new(|| 0),
             on_published: Box::new(|| {}),
-            end_pass: Box::new(|_| {}),
+            end_pass: Box::new(move |_| ended.store(true, Ordering::SeqCst)),
             trigger_distance,
             retry_pass: RETRY_PASS,
         }));
@@ -242,7 +253,10 @@ impl Agent {
             stop,
             thread: Some(thread::spawn(move || running.run())),
         };
-        assert!(agent.reaches(1), "no first scan");
+        assert!(
+            wait_until(|| first_ended.load(Ordering::SeqCst)),
+            "no first scan"
+        );
         agent
     }
 
@@ -272,17 +286,30 @@ impl Agent {
     }
 }
 
-fn load_numbers(database: &Path, faults: &LoadFaults) -> Option<ProviderIndex> {
+/// Does not open the file: closing it would end the locks that the server in this process holds.
+fn touch(file: &Path) {
+    let now = Timespec {
+        tv_sec: 0,
+        tv_nsec: UTIME_NOW,
+    };
+    let times = Timestamps {
+        last_access: now,
+        last_modification: now,
+    };
+    utimensat(CWD, file, &times, AtFlags::empty()).unwrap();
+}
+
+fn load_numbers(database: &Path, faults: &LoadFaults) -> Result<ProviderIndex, Unread> {
     if faults.every_load.load(Ordering::SeqCst) {
-        return jellyfin::load(&database.with_extension("missing"));
+        return jellyfin(&database.with_extension("missing")).load();
     }
     if !faults.next_load_locked.swap(false, Ordering::SeqCst) {
-        return jellyfin::load(database);
+        return jellyfin(database).load();
     }
     let server = Connection::open(database).unwrap();
     server.execute_batch("BEGIN EXCLUSIVE;").unwrap();
-    let index = jellyfin::load(database);
-    assert!(index.is_none(), "the lock did not stop the load");
+    let index = jellyfin(database).load();
+    assert!(index.is_err(), "the lock did not stop the load");
     index
 }
 
@@ -443,12 +470,7 @@ fn a_locked_database_starts_a_scan_only_if_it_changed() {
         let warned = lines_with(&library.database, "missing, locked, damaged");
         server.run("BEGIN EXCLUSIVE;");
         server.run(change);
-        fs::File::options()
-            .append(true)
-            .open(&library.database)
-            .unwrap()
-            .set_modified(SystemTime::now())
-            .unwrap();
+        touch(&library.database);
         let seen =
             wait_until(|| lines_with(&library.database, "missing, locked, damaged") > warned);
         server.run("COMMIT;");
@@ -540,7 +562,8 @@ fn a_database_that_never_loads_is_tried_less_and_less_often() {
     server.run("PRAGMA journal_mode = DELETE;");
     server.add_film("one");
     library.faults.every_load.store(true, Ordering::SeqCst);
-    let agent = library.start_with(Duration::from_millis(1_500), |config| {
+    let distance = Duration::from_millis(1_500);
+    let agent = library.start_with(distance, |config| {
         config.media_db_check_interval = Duration::ZERO;
     });
     thread::sleep(Duration::from_secs(16));
@@ -553,9 +576,12 @@ fn a_database_that_never_loads_is_tried_less_and_less_often() {
         .collect();
     let waits: Vec<Duration> = starts.windows(2).map(|pair| pair[1] - pair[0]).collect();
     assert_eq!(waits.len(), 3, "{waits:?}");
-    assert!(waits[1] > waits[0] * 3 / 2, "{waits:?}");
-    assert!(waits[2] > waits[1] * 3 / 2, "{waits:?}");
-    assert_eq!(lines_with(&library.database, "during the scan"), 1);
+    assert!(waits[1] >= distance * 2, "{waits:?}");
+    assert!(waits[2] >= distance * 4, "{waits:?}");
+    assert_eq!(
+        lines_with(&library.database, "during the scan: missing, locked"),
+        1
+    );
 }
 
 #[test]
@@ -586,19 +612,30 @@ fn a_webhook_call_looks_at_folders_and_databases_at_once() {
 #[test]
 fn many_webhook_calls_share_one_look_and_the_last_one_counts() {
     let library = Library::new();
-    let agent = library.start_with(Duration::from_secs(50), |config| {
+    drop(library.server());
+    let distance = Duration::from_secs(50);
+    let agent = library.start_with(distance, |config| {
         config.media_db_check_interval = Duration::ZERO;
     });
+    fs::write(&library.database, "no database").unwrap();
+    let first_call = Instant::now();
     agent.scanner.look_soon();
-    thread::sleep(Duration::from_millis(1_500));
+    assert!(wait_until(|| lines_with(
+        &library.database,
+        "cannot be read"
+    ) == 1));
     library.write_film("two", 1_048_577);
     let until = Instant::now() + Duration::from_secs(4);
     while Instant::now() < until {
         agent.scanner.look_soon();
         thread::sleep(Duration::from_millis(1));
     }
-    assert_eq!(agent.passes(), 1, "the calls were not held back");
     assert!(agent.reaches(2), "the last call was lost");
+    let second = agent.passes.lock().unwrap()[1].started;
+    assert!(
+        second - first_call >= distance / 10,
+        "the calls were not held back"
+    );
 }
 
 #[test]
@@ -757,7 +794,7 @@ fn the_plex_fingerprint_follows_films_and_numbers_only() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("plex.db");
     let server = plex_server(&path);
-    let mut last = plex::fingerprint(&path).unwrap();
+    let mut last = plex(&path).fingerprint().unwrap();
     for (change, counts) in [
         (
             "INSERT INTO metadata_item_settings VALUES ('plex://movie/1', 90)",
@@ -793,7 +830,7 @@ fn the_plex_fingerprint_follows_films_and_numbers_only() {
         ("DELETE FROM taggings WHERE id = 2", true),
     ] {
         server.execute_batch(change).unwrap();
-        let now = plex::fingerprint(&path).unwrap();
+        let now = plex(&path).fingerprint().unwrap();
         assert_eq!(now != last, counts, "{change}");
         assert!(!now.outdated);
         last = now;
@@ -801,6 +838,6 @@ fn the_plex_fingerprint_follows_films_and_numbers_only() {
     server
         .execute_batch("ALTER TABLE media_parts DROP COLUMN size;")
         .unwrap();
-    assert!(plex::fingerprint(&path).is_some());
-    assert!(jellyfin::fingerprint(&path).is_none());
+    assert!(plex(&path).fingerprint().is_ok());
+    assert!(jellyfin(&path).fingerprint().is_err());
 }

@@ -17,7 +17,7 @@ use super::walk::{
     path_excluded, read_refused, walk, walk_explained, written_lately,
 };
 use crate::catalog::ids::merge::merge;
-use crate::catalog::ids::watch::DatabaseWatch;
+use crate::catalog::ids::watch::{DatabaseWatch, UnreadDatabase};
 use crate::catalog::ignore::{Rule, UnmatchedRules, parse_env};
 use crate::catalog::index::{Entry, Index, SharedIndex};
 use crate::catalog::state::{CatalogWriter, Journal, JournalMap, Record, StateDir};
@@ -60,7 +60,7 @@ pub struct ScanSummary {
     pub excluded_dirs: usize,
     pub ids_matched: usize,
     pub roots_failed: Vec<Kind>,
-    pub unread_databases: Vec<&'static str>,
+    pub unread_databases: Vec<UnreadDatabase>,
 }
 
 impl ScanSummary {
@@ -89,7 +89,7 @@ impl ScanSummary {
 #[derive(Debug, Default)]
 pub struct FilmNumbers {
     pub ids: ProviderIds,
-    pub unread_databases: Vec<&'static str>,
+    pub unread_databases: Vec<UnreadDatabase>,
 }
 
 pub type ProviderIdsFn = Box<dyn Fn(&MediaRoot, &str, u64) -> FilmNumbers + Send + Sync>;
@@ -1187,7 +1187,7 @@ impl Scanner {
                 Some(wait) => (wait * 2).min(self.ctx.config.rescan_interval),
                 None => {
                     warn!(
-                        "{database} could not be read during the scan; films keep their last numbers, and the agent scans again soon"
+                        "{database}; films keep their last numbers, and the agent scans again soon"
                     );
                     self.ctx.trigger_distance
                 }

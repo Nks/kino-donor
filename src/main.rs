@@ -1,5 +1,8 @@
 use std::process::ExitCode;
 
+#[cfg(feature = "media-dbs")]
+use kino_donor::catalog::ids::database::READER_COMMAND;
+
 fn main() -> ExitCode {
     let mut args = std::env::args_os();
     let _ = args.next();
@@ -12,6 +15,8 @@ fn main() -> ExitCode {
     };
     match command {
         "sandbox-exec" => kino_donor::media::sandbox::exec_main(&rest),
+        #[cfg(feature = "media-dbs")]
+        READER_COMMAND => kino_donor::catalog::ids::reader::main(&rest),
         "run" if rest.is_empty() => kino_donor::run::run(),
         "check-config" if rest.is_empty() => kino_donor::cli::check_config(),
         "check-isolation" if rest.is_empty() => kino_donor::cli::check_isolation(),

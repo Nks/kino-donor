@@ -9,7 +9,7 @@ use seccompiler::{
 
 type Rules = BTreeMap<i64, Vec<SeccompRule>>;
 
-pub fn apply_seccomp(self_pid: i32, may_write: bool) -> Result<(), String> {
+pub fn apply_seccomp(self_pid: i32, may_write: bool, may_lock: bool) -> Result<(), String> {
     #[cfg(target_arch = "x86_64")]
     let arch = TargetArch::x86_64;
     #[cfg(target_arch = "aarch64")]
@@ -30,6 +30,9 @@ pub fn apply_seccomp(self_pid: i32, may_write: bool) -> Result<(), String> {
     allow_x86_64(&mut rules);
     allow_opening(&mut rules, may_write)?;
     allow_conditional(&mut rules, self_pid)?;
+    if may_lock {
+        allow_commands(&mut rules, &[libc::F_GETLK, libc::F_SETLK])?;
+    }
     install_seccomp(
         rules,
         arch,
@@ -205,19 +208,16 @@ fn allow_conditional(rules: &mut Rules, self_pid: i32) -> Result<(), String> {
         vec![condition(0, SeccompCmpOp::Eq, self_pid)?],
     )?;
 
-    for command in [
-        libc::F_DUPFD as u64,
-        libc::F_DUPFD_CLOEXEC as u64,
-        libc::F_GETFD as u64,
-        libc::F_SETFD as u64,
-        libc::F_GETFL as u64,
-    ] {
-        allow_when(
-            rules,
-            libc::SYS_fcntl,
-            vec![condition(1, SeccompCmpOp::Eq, command)?],
-        )?;
-    }
+    allow_commands(
+        rules,
+        &[
+            libc::F_DUPFD,
+            libc::F_DUPFD_CLOEXEC,
+            libc::F_GETFD,
+            libc::F_SETFD,
+            libc::F_GETFL,
+        ],
+    )?;
     allow_when(
         rules,
         libc::SYS_fcntl,
@@ -244,6 +244,16 @@ fn allow_conditional(rules: &mut Rules, self_pid: i32) -> Result<(), String> {
         libc::SYS_prctl,
         vec![condition(0, SeccompCmpOp::Eq, libc::PR_SET_NAME as u64)?],
     )
+}
+
+/// Commands of `fcntl`.
+fn allow_commands(rules: &mut Rules, commands: &[i32]) -> Result<(), String> {
+    for command in commands {
+        let command = u64::from(command.unsigned_abs());
+        let is_command = condition(1, SeccompCmpOp::Eq, command)?;
+        allow_when(rules, libc::SYS_fcntl, vec![is_command])?;
+    }
+    Ok(())
 }
 
 fn allow(rules: &mut Rules, number: i64) {

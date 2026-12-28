@@ -21,6 +21,7 @@ First release. It replaces the Python donor agent 2.2 and works with the same hu
 - When the hub does not take the film list, the agent waits longer before each new try, and does not send the whole list with every status message.
 - A wrong setting stops the start. The Python agent used the default. For the speed limit this means: `.5` or `fast` was 300, and `1,000` was 1. Both now stop the start.
 - Plex and Jellyfin databases are read only if you set `PLEX_DB` or `JELLYFIN_DB`. New films, removed films and new film numbers in them then start a scan within about a minute.
+- A Plex or Jellyfin database is read in a separate process, locked in like `ffmpeg` and with limits for time and memory. If a damaged or hostile database breaks it, the agent goes on.
 - Plex and Jellyfin can call the agent when a film is added, if you set `WEBHOOK_PORT`. It is off by default.
 - A film that was still being copied during a scan gets its right size a few minutes after the copy, not a day later.
 - A film whose details cannot be read is tried again less and less often, or soon after you replace it, and many such films do not hold back new films.

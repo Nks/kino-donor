@@ -1,7 +1,7 @@
 use std::convert::Infallible;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::os::fd::AsFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -17,6 +17,7 @@ use rustix::io::Errno;
 use rustix::process::{Resource, Rlimit, setrlimit};
 use rustix::rand::GetRandomFlags;
 
+use crate::catalog::ids::watch::side_file;
 use crate::config::LandlockMode;
 use crate::serve::permits::{Permit, Permits};
 
@@ -52,15 +53,15 @@ pub struct ChildSpec<'a> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ChildOutput {
+pub struct ChildOutput<T = Vec<u8>> {
     pub status: ExitStatus,
     pub status_ok: bool,
     pub set_up_failed: bool,
-    pub stdout: Vec<u8>,
+    pub stdout: T,
     pub stderr_tail: String,
 }
 
-impl ChildOutput {
+impl<T> ChildOutput<T> {
     pub fn why_it_failed(&self) -> String {
         let message = self.stderr_tail.trim();
         if message.is_empty() {
@@ -91,14 +92,21 @@ pub struct MediaSlot {
 }
 
 static MEDIA_SLOT: LazyLock<Permits> = LazyLock::new(|| Permits::new(1));
-static STUCK_CHILDREN: Mutex<Vec<Child>> = Mutex::new(Vec::new());
+/// With the database that a child reads. The children without one read films.
+static STUCK_CHILDREN: Mutex<Vec<(Option<PathBuf>, Child)>> = Mutex::new(Vec::new());
 
 pub fn has_stuck_children() -> bool {
+    has_stuck_child(None)
+}
+
+fn has_stuck_child(database: Option<&Path>) -> bool {
     let mut children = STUCK_CHILDREN
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    children.retain_mut(|child| matches!(child.try_wait(), Ok(None)));
-    !children.is_empty()
+    children.retain_mut(|(_, child)| matches!(child.try_wait(), Ok(None)));
+    children
+        .iter()
+        .any(|(reads, _)| reads.as_deref() == database)
 }
 
 pub fn media_slot(
@@ -133,6 +141,34 @@ pub fn run(
     landlock: LandlockMode,
     is_stopped: &dyn Fn() -> bool,
 ) -> Result<ChildOutput, ChildError> {
+    start(spec, None, landlock, is_stopped, |mut output| {
+        let mut all = Vec::new();
+        let _ = output.read_to_end(&mut all);
+        all
+    })
+}
+
+/// The child may read this database and the files beside it. It needs no slot, so that a slow
+/// database holds up no film: only the scanner reads databases, one after the other.
+pub fn run_reader<T: Send + 'static>(
+    database: &Path,
+    spec: ChildSpec,
+    landlock: LandlockMode,
+    read: impl FnOnce(ChildStream) -> T + Send + 'static,
+) -> Result<ChildOutput<T>, ChildError> {
+    if has_stuck_child(Some(database)) {
+        return Err(ChildError::Timeout);
+    }
+    start(spec, Some(database), landlock, &|| false, read)
+}
+
+fn start<T: Send + 'static>(
+    spec: ChildSpec,
+    database: Option<&Path>,
+    landlock: LandlockMode,
+    is_stopped: &dyn Fn() -> bool,
+    read: impl FnOnce(ChildStream) -> T + Send + 'static,
+) -> Result<ChildOutput<T>, ChildError> {
     let started = Instant::now();
     let deadline = started.checked_add(spec.timeout).unwrap_or(started);
     let mut mark = [0u8; 16];
@@ -142,7 +178,7 @@ pub fn run(
         return Err(ChildError::Spawn(Errno::IO));
     }
     let mark = format!("{:032x}", u128::from_ne_bytes(mark));
-    let mut cmd = Command::new(sandbox_exe());
+    let mut cmd = Command::new(agent_exe());
     cmd.arg("sandbox-exec");
     cmd.arg("--failure-mark");
     cmd.arg(&mark);
@@ -162,6 +198,10 @@ pub fn run(
         cmd.arg("--out-dir");
         cmd.arg(out_dir);
     }
+    if let Some(database) = database {
+        cmd.arg("--database");
+        cmd.arg(database);
+    }
     cmd.arg("--");
     cmd.arg(spec.program);
     cmd.args(spec.args);
@@ -172,20 +212,25 @@ pub fn run(
     cmd.process_group(0);
     let mut child = cmd.spawn().map_err(|error| not_started(&error))?;
     let (Some(stdout_pipe), Some(stderr_pipe)) = (child.stdout.take(), child.stderr.take()) else {
-        reap(child);
+        reap(child, database);
         return Err(ChildError::Spawn(Errno::PIPE));
     };
     set_nonblocking(&stdout_pipe);
     set_nonblocking(&stderr_pipe);
     let overflow = Arc::new(AtomicBool::new(false));
-    let stdout_overflow = Arc::clone(&overflow);
+    let stdout = ChildStream {
+        pipe: stdout_pipe,
+        left: spec.max_stdout,
+        overflow: Arc::clone(&overflow),
+        deadline,
+    };
     let stdout_reader = thread::Builder::new()
         .name("sandbox-stdout".to_owned())
-        .spawn(move || read_stdout(stdout_pipe, spec.max_stdout, &stdout_overflow, deadline));
+        .spawn(move || read(stdout));
     let stdout_handle = match stdout_reader {
         Ok(handle) => handle,
         Err(error) => {
-            reap(child);
+            reap(child, database);
             return Err(not_started(&error));
         }
     };
@@ -195,7 +240,7 @@ pub fn run(
     let stderr_handle = match stderr_reader {
         Ok(handle) => handle,
         Err(error) => {
-            reap(child);
+            reap(child, database);
             return Err(not_started(&error));
         }
     };
@@ -218,14 +263,14 @@ pub fn run(
         };
         thread::sleep(pause.min(left));
     }
-    let status = reap(child);
+    let status = reap(child, database);
     if stopped {
         return Err(ChildError::Stopped);
     }
     let Some(status) = status else {
         return Err(ChildError::Timeout);
     };
-    let stdout = stdout_handle.join().unwrap_or_default();
+    let stdout = stdout_handle.join();
     let stderr_tail = stderr_handle.join().unwrap_or_default();
     if overflow.load(Ordering::Relaxed) {
         return Err(ChildError::OutputTooLarge);
@@ -233,6 +278,7 @@ pub fn run(
     if timed_out {
         return Err(ChildError::Timeout);
     }
+    let stdout = stdout.map_err(|_| ChildError::Spawn(Errno::IO))?;
     let stderr_tail = String::from_utf8_lossy(&stderr_tail);
     let set_up_error = stderr_tail.strip_suffix(&format!("{mark}\n"));
     Ok(ChildOutput {
@@ -248,7 +294,7 @@ fn not_started(error: &std::io::Error) -> ChildError {
     ChildError::Spawn(Errno::from_io_error(error).unwrap_or(Errno::IO))
 }
 
-fn reap(mut child: Child) -> Option<ExitStatus> {
+fn reap(mut child: Child, database: Option<&Path>) -> Option<ExitStatus> {
     kill_group(child.id());
     let started = Instant::now();
     loop {
@@ -258,14 +304,18 @@ fn reap(mut child: Child) -> Option<ExitStatus> {
             _ => break,
         }
     }
+    let consequence = match database {
+        Some(database) => format!("{} is left alone", database.display()),
+        None => "no other film is read".to_owned(),
+    };
     log::warn!(
-        "media process {} is still there after the kill; no other film is read until it ends",
+        "media process {} is still there after the kill; {consequence} until it ends",
         child.id()
     );
     STUCK_CHILDREN
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .push(child);
+        .push((database.map(Path::to_owned), child));
     None
 }
 
@@ -305,6 +355,7 @@ fn enter(args: &[OsString]) -> Result<Infallible, String> {
     let mut parent_pid: Option<i32> = None;
     let mut landlock = LandlockMode::Auto;
     let mut out_dir: Option<PathBuf> = None;
+    let mut database: Option<PathBuf> = None;
     let mut iter = args.iter();
     let program = loop {
         let (Some(option), Some(value)) = (iter.next(), iter.next()) else {
@@ -326,6 +377,7 @@ fn enter(args: &[OsString]) -> Result<Infallible, String> {
                 };
             }
             Some("--out-dir") => out_dir = Some(PathBuf::from(value)),
+            Some("--database") => database = Some(PathBuf::from(value)),
             _ => return Err("invalid arguments".to_owned()),
         }
     };
@@ -349,8 +401,8 @@ fn enter(args: &[OsString]) -> Result<Infallible, String> {
         .open("/proc/self/oom_score_adj")
         .and_then(|mut file| file.write_all(b"1000"))
         .map_err(|error| format!("cannot set oom_score_adj: {error}"))?;
-    apply_landlock(program, out_dir.as_deref(), landlock)?;
-    apply_seccomp(out_dir.is_some())?;
+    apply_landlock(program, out_dir.as_deref(), database.as_deref(), landlock)?;
+    apply_seccomp(out_dir.is_some(), database.is_some())?;
     Err(Command::new(program).args(iter).exec().to_string())
 }
 
@@ -365,7 +417,7 @@ fn die_with_parent(parent_pid: Option<i32>) -> Result<(), String> {
     Ok(())
 }
 
-fn sandbox_exe() -> PathBuf {
+pub fn agent_exe() -> PathBuf {
     if let Ok(guard) = TEST_SANDBOX_EXE.lock()
         && let Some(path) = guard.as_ref()
     {
@@ -419,35 +471,35 @@ fn wait_for_data(pipe: &impl AsFd, deadline: Instant) -> bool {
         )
 }
 
-fn read_stdout(
-    mut pipe: ChildStdout,
-    max_stdout: usize,
-    overflow: &AtomicBool,
+/// What the child writes, up to the size limit and the end of its time.
+pub struct ChildStream {
+    pipe: ChildStdout,
+    left: usize,
+    overflow: Arc<AtomicBool>,
     deadline: Instant,
-) -> Vec<u8> {
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 8192];
-    loop {
-        match pipe.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                if buf.len() + n > max_stdout {
-                    overflow.store(true, Ordering::Relaxed);
-                    break;
+}
+
+impl Read for ChildStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            match self.pipe.read(buf) {
+                Ok(n) => {
+                    let Some(left) = self.left.checked_sub(n) else {
+                        self.overflow.store(true, Ordering::Relaxed);
+                        return Err(ErrorKind::QuotaExceeded.into());
+                    };
+                    self.left = left;
+                    return Ok(n);
                 }
-                if let Some(slice) = chunk.get(..n) {
-                    buf.extend_from_slice(slice);
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    if !wait_for_data(&self.pipe, self.deadline) {
+                        return Err(ErrorKind::TimedOut.into());
+                    }
                 }
+                Err(error) => return Err(error),
             }
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                if !wait_for_data(&pipe, deadline) {
-                    break;
-                }
-            }
-            Err(_) => break,
         }
     }
-    buf
 }
 
 fn read_stderr(mut pipe: ChildStderr, deadline: Instant) -> Vec<u8> {
@@ -466,7 +518,7 @@ fn read_stderr(mut pipe: ChildStderr, deadline: Instant) -> Vec<u8> {
                     }
                 }
             }
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {
                 if !wait_for_data(&pipe, deadline) {
                     break;
                 }
@@ -480,6 +532,7 @@ fn read_stderr(mut pipe: ChildStderr, deadline: Instant) -> Vec<u8> {
 fn apply_landlock(
     program: &Path,
     out_dir: Option<&Path>,
+    database: Option<&Path>,
     mode: LandlockMode,
 ) -> Result<(), String> {
     let libraries = ["/lib", "/usr/lib", "/lib64", "/usr/lib64"].map(PathBuf::from);
@@ -488,6 +541,7 @@ fn apply_landlock(
     let policy = crate::landlock::Policy {
         read: libraries.to_vec(),
         execute,
+        read_files: database.map(database_files).unwrap_or_default(),
         ..Default::default()
     };
     crate::landlock::enforce_with_output(&policy, out_dir, mode)
@@ -495,13 +549,19 @@ fn apply_landlock(
         .map_err(|error| error.to_string())
 }
 
+fn database_files(database: &Path) -> Vec<PathBuf> {
+    ["", "-wal", "-shm", "-journal"]
+        .map(|end| side_file(database, end))
+        .to_vec()
+}
+
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-fn apply_seccomp(_may_write: bool) -> Result<(), String> {
+fn apply_seccomp(_may_write: bool, _may_lock: bool) -> Result<(), String> {
     Err("seccomp is not supported on this architecture".to_owned())
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-fn apply_seccomp(may_write: bool) -> Result<(), String> {
+fn apply_seccomp(may_write: bool, may_lock: bool) -> Result<(), String> {
     let self_pid = rustix::process::getpid().as_raw_pid();
-    super::syscalls::apply_seccomp(self_pid, may_write)
+    super::syscalls::apply_seccomp(self_pid, may_write, may_lock)
 }

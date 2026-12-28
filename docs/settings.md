@@ -127,6 +127,15 @@ Scans that start this way keep 5 minutes distance, so many new films share one s
 
 If the database cannot be read, the log says so once, the timed scans go on, and the films keep the numbers from the last list. A film that was replaced by one with another size does not keep them. If it was locked only during a scan, the agent scans again after 5 minutes. It waits twice as long after each further failure.
 
+A database is a file that another program writes, so the agent sets limits:
+
+- A separate process reads the database. It has no network. Landlock lets it open only this database and the files beside it with the same name and `-wal`, `-shm` or `-journal`. If the database breaks this process, the agent and your films go on.
+- This process may use 64 MB of memory and 30 seconds. If it fails after more than 10 seconds, the agent leaves this database alone for 10 minutes.
+- The agent takes at most 229,376 films and episodes from one database, and keeps their numbers in at most 32 MB of memory.
+- It reads only normal files, and leaves out values that are no film numbers.
+
+If a limit is reached, the log says which one.
+
 A film that was written to in the hour before a scan may still be copied. The agent looks at it every 5 minutes, and scans again when it has stopped changing. So the right size is on the list 5 to 10 minutes after the copy has ended, also if the copy stood still for up to an hour. After a longer stop the next timed scan finds it. A recording starts no scans while it runs.
 
 ### Webhooks
@@ -195,9 +204,9 @@ All waits have a random part, so that not all donors come back at the same momen
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `PARANOID_MODE` | `false` | Checks at the start and every 30 seconds that the agent is cut off from your network, and stops it if not. It needs one of the setups in [paranoid mode](paranoid.md). |
-| `LANDLOCK` | `auto` | `auto` uses what the kernel offers. `require` does not start without limits for files and TCP. `off` switches it off. Without Landlock, a fault in `ffmpeg` or `ffprobe` could read every file that the agent can read, also the token and hidden films. |
+| `LANDLOCK` | `auto` | `auto` uses what the kernel offers. `require` does not start without limits for files and TCP. `off` switches it off. Without Landlock, a fault in `ffmpeg`, `ffprobe` or the reader of the media databases could read every file that the agent can read, also the token and hidden films. |
 | `ALLOW_ROOT` | `false` | Allows the agent to run as root. |
-| `CHILD_MEMORY_LIMIT_MB` | `512`; Compose: `320` | Memory limit for `ffmpeg` and `ffprobe`, at least 64. |
+| `CHILD_MEMORY_LIMIT_MB` | `512`; Compose: `320` | Memory limit for `ffmpeg` and `ffprobe`, at least 64. The reader of the media databases has [its own](#find-new-films-faster). |
 
 ## Files and log
 

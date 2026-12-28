@@ -7,6 +7,7 @@ use log::warn;
 
 use crate::catalog::fnmatch::Pattern;
 use crate::catalog::junk::is_junk;
+use crate::catalog::{decode_utf8_ignore, is_python_whitespace};
 
 const MAX_RULES: usize = 1_000;
 const MAX_PATTERN_CHARS: usize = 1_024;
@@ -139,10 +140,6 @@ fn new_scope(parts: &[String], source: Source, total: &'static AtomicUsize) -> A
     })
 }
 
-fn is_python_whitespace(value: char) -> bool {
-    value.is_whitespace() || matches!(value, '\u{001c}'..='\u{001f}')
-}
-
 fn python_trim(value: &str) -> &str {
     value.trim_matches(is_python_whitespace)
 }
@@ -160,40 +157,6 @@ fn is_python_line_boundary(value: char) -> bool {
             | '\u{2028}'
             | '\u{2029}'
     )
-}
-
-fn decode_utf8_ignore(bytes: &[u8]) -> String {
-    let mut output = String::new();
-    let mut remaining = bytes;
-    while !remaining.is_empty() {
-        match std::str::from_utf8(remaining) {
-            Ok(valid) => {
-                output.push_str(valid);
-                break;
-            }
-            Err(error) => {
-                let valid_up_to = error.valid_up_to();
-                if let Some(valid_bytes) = remaining.get(..valid_up_to)
-                    && let Ok(valid) = std::str::from_utf8(valid_bytes)
-                {
-                    output.push_str(valid);
-                }
-                let skip = match error.error_len() {
-                    Some(length) => length,
-                    None => remaining.len().saturating_sub(valid_up_to),
-                };
-                if skip == 0 {
-                    break;
-                }
-                let next = valid_up_to.saturating_add(skip);
-                remaining = match remaining.get(next..) {
-                    Some(rest) => rest,
-                    None => break,
-                };
-            }
-        }
-    }
-    output
 }
 
 fn parse_pattern_to_rule(raw_pattern: &str, scope: &Arc<Scope>) -> Option<Rule> {
