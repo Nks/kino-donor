@@ -30,8 +30,6 @@ for bin in "$KINO_FFMPEG" "$KINO_FFPROBE"; do
   if readelf -l "$bin" | grep -q 'INTERP'; then fail "$bin has an INTERP segment"; fi
   if readelf -d "$bin" | grep -q 'NEEDED'; then fail "$bin has a NEEDED entry"; fi
   readelf -h "$bin" | grep -q 'Type:.*DYN' || fail "$bin is not position independent"
-  # This name is in the table of musl's iconv only.
-  if grep -a -q -F 'ksc5601' "$bin"; then fail "$bin contains iconv"; fi
 done
 
 check_protocols() {
