@@ -11,4 +11,6 @@ RUN apt-get update \
     && install -m 644 /dev/null /kino-old-state/catalog.v1.jsonl
 USER 1000:1000
 WORKDIR /src
+# The tests run the agent as it is shipped: linked statically.
+ENV CARGO_BUILD_TARGET=host-tuple RUSTFLAGS="-C target-feature=+crt-static"
 ENV CARGO_HOME=/cargo CARGO_TARGET_DIR=/target
