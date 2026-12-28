@@ -69,6 +69,7 @@ Change them in the same commit as the code.
 - `docs/settings.md` lists every setting, command and exit code.
 - `docs/paranoid.md` shows how to cut the agent off from the network, and what the check of it can and cannot see.
 - `CHANGELOG.md` says what changes for the user.
+- `CONTRIBUTING.md` and the templates in `.github` are for people who report a problem or send a change.
 
 Write short sentences in simple English. Claim only what the code does and what was measured.
 

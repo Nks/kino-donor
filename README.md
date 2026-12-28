@@ -1,7 +1,7 @@
 # kino-donor
 
 > [!WARNING]
-> **Made by AI.** AI agents wrote all of this project: the code, the tests and the documents. AI agents also checked it, against these practices: [Idiomatic Rust](https://github.com/mre/idiomatic-rust), [Rust API Guidelines](https://rust-lang.github.io/api-guidelines/), [Rust Design Patterns](https://rust-unofficial.github.io/patterns/), [Canonical's Rust Best Practices](https://canonical.github.io/rust-best-practices/), [Pitfalls of Safe Rust](https://corrode.dev/blog/pitfalls-of-safe-rust/) and [Defensive Programming in Rust](https://corrode.dev/blog/defensive-programming/). The project's own rules are in [AGENTS.md](AGENTS.md).
+> **Made by AI.** AI agents wrote this project: the code, the tests and the documents. Some parts come from [other people](https://github.com/Nks/kino-donor/graphs/contributors). AI agents also checked it, against these practices: [Idiomatic Rust](https://github.com/mre/idiomatic-rust), [Rust API Guidelines](https://rust-lang.github.io/api-guidelines/), [Rust Design Patterns](https://rust-unofficial.github.io/patterns/), [Canonical's Rust Best Practices](https://canonical.github.io/rust-best-practices/), [Pitfalls of Safe Rust](https://corrode.dev/blog/pitfalls-of-safe-rust/) and [Defensive Programming in Rust](https://corrode.dev/blog/defensive-programming/). The project's own rules are in [AGENTS.md](AGENTS.md).
 >
 > **No warranty.** The tool is provided "as is", and you use it at your own risk. The author is not responsible for any harm or damage that it causes. The [licence](LICENSE) has the full text.
 
@@ -220,8 +220,10 @@ Then write `image: kino-donor:local` into `compose.yaml`. `bash scripts/check.sh
 
 Released images are signed. The notes of each release contain the command to check the signature.
 
+Do you want to change something? Read [CONTRIBUTING.md](CONTRIBUTING.md) first.
+
 ## Licence
 
 `kino-donor` is under the [MIT licence](LICENSE). It is not connected with the hub or with FFmpeg.
 
-The image contains `ffmpeg` and `ffprobe` 9.1 as separate programs, under the LGPL 2.1 or later, built from the unchanged [source](https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz). All licence texts and the build options are in the image, in `/licenses`.
+The image contains `ffmpeg` and `ffprobe` 9.1 as separate programs, under the LGPL 2.1 or later, built from the unchanged [source](https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz). All three programs contain parts of glibc, under the LGPL 2.1 or later. All licence texts and the build options are in the image, in `/licenses`.
