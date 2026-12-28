@@ -263,6 +263,7 @@ jobs:
         run: cosign sign --yes --recursive --oidc-provider github-actions "$IMAGE_NAME@$DIGEST"
       # Last registry step: a floating tag never points at an unsigned image.
       - name: Move floating tags
+        id: floating
         env:
           IMAGE_NAME: ${{ needs.prepare.outputs.image }}
           VERSION: ${{ needs.prepare.outputs.version }}
@@ -305,6 +306,11 @@ jobs:
           if [[ "${#tags[@]}" -gt 0 ]]; then
             docker buildx imagetools create "${tags[@]}" "$IMAGE_NAME@$DIGEST"
           fi
+          latest=false
+          if [[ "$highest_latest" == 1 ]]; then
+            latest=true
+          fi
+          printf 'latest=%s\n' "$latest" >> "$GITHUB_OUTPUT"
       - name: Create GitHub release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -312,6 +318,7 @@ jobs:
           TAG: ${{ github.ref_name }}
           IMAGE_NAME: ${{ needs.prepare.outputs.image }}
           DIGEST: ${{ steps.manifest.outputs.digest }}
+          LATEST: ${{ steps.floating.outputs.latest }}
         run: |
           set -euo pipefail
           identity="https://github.com/$GH_REPO/.github/workflows/release.yml@refs/tags/$TAG"
@@ -322,4 +329,5 @@ jobs:
             printf "cosign verify --certificate-identity '%s' --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' '%s@%s'\n" "$identity" "$IMAGE_NAME" "$DIGEST"
             printf "\`\`\`\n"
           } > "$notes"
-          gh release create "$TAG" --title "$TAG" --notes-file "$notes"
+          # Without --latest GitHub marks every new release, also one for an older version.
+          gh release create "$TAG" --title "$TAG" --notes-file "$notes" --latest="$LATEST"
