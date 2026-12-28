@@ -11,9 +11,9 @@ use super::schedule::{
     ScanAction, Schedule, WRITE_RETRY_BASE_SEC, WRITE_RETRY_MAX_SEC, action_wait, longer_wait,
 };
 use super::walk::{
-    UNREADABLE_MTIME, Walk, WalkState, WalkedFile, can_list, canonical_relative, hidden_by,
-    holds_video, kept_path_excluded, list_error, mtime_from, new_walk_state, open_refused,
-    path_changed, path_excluded, read_refused, walk, walk_explained, written_lately,
+    UNREADABLE_MTIME, Walk, WalkState, WalkedFile, can_list, hidden_by, holds_video,
+    kept_path_excluded, list_error, mtime_from, new_walk_state, open_refused, path_changed,
+    path_excluded, read_refused, walk, walk_explained, written_lately,
 };
 use crate::catalog::ids::merge::merge;
 use crate::catalog::ids::watch::DatabaseWatch;
@@ -21,7 +21,7 @@ use crate::catalog::ignore::{Rule, UnmatchedRules, parse_env};
 use crate::catalog::index::{Entry, Index, SharedIndex};
 use crate::catalog::state::{CatalogWriter, Journal, JournalMap, Record, StateDir};
 use crate::config::Config;
-use crate::fsroot::{FsError, MediaRoot, Roots};
+use crate::fsroot::{FsError, MediaRoot, Roots, canonical_relative};
 use crate::shutdown::Stop;
 use crate::types::{Kind, ProbeOutcome, ProviderIds};
 
@@ -240,18 +240,14 @@ impl<'a> LateCheck<'a> {
             return LateState::Failed;
         };
         let path = Path::new(rel);
-        match canonical_relative(root, path) {
-            Some(resolved) => {
-                if resolved != path
-                    && resolved
-                        .to_str()
-                        .is_some_and(|resolved| self.hides(resolved, size))
-                {
+        match canonical_relative(root, rel) {
+            Ok(resolved) => {
+                if resolved != rel && self.hides(&resolved, size) {
                     return LateState::Hidden;
                 }
                 LateState::Present
             }
-            None => match root.dir().metadata(path).map_err(|error| error.kind()) {
+            Err(_) => match root.dir().metadata(path).map_err(|error| error.kind()) {
                 Err(std::io::ErrorKind::NotFound) => LateState::Gone,
                 Ok(_) | Err(std::io::ErrorKind::PermissionDenied) => LateState::Refused,
                 Err(_) => LateState::Failed,
@@ -278,7 +274,9 @@ impl<'a> LateCheck<'a> {
             None => {}
         }
         let in_place = folder.as_os_str().is_empty()
-            || canonical_relative(root, folder).is_some_and(|resolved| resolved == folder);
+            || folder.to_str().is_some_and(|folder| {
+                canonical_relative(root, folder).is_ok_and(|resolved| resolved == folder)
+            });
         match root.open_file(rel) {
             Ok(opened)
                 if in_place && (opened.size, opened.mtime_ns) == (entry.size, entry.mtime_ns) =>

@@ -10,8 +10,8 @@ use cap_std::fs::{MetadataExt, OpenOptions, OpenOptionsExt};
 use log::warn;
 
 use crate::catalog::ignore::{KinoIgnore, PathCheck, Rule, is_excluded, parse_kinoignore};
-use crate::fsroot::{FsError, MediaRoot};
-use crate::types::{Kind, VIDEO_EXTENSIONS};
+use crate::fsroot::{FsError, MediaRoot, canonical_relative, path_or_root};
+use crate::types::{Kind, is_video_name};
 
 const MIN_FILE_SIZE: u64 = 1_048_576;
 const MAX_IGNORE_BYTES: u64 = 256 * 1024;
@@ -64,6 +64,21 @@ pub struct Walk {
 pub(crate) struct IgnoreLoad {
     pub(crate) ignore: KinoIgnore,
     pub(crate) unreadable: bool,
+}
+
+impl IgnoreLoad {
+    pub(crate) fn hides(
+        &self,
+        folder: &Path,
+        check: &mut PathCheck,
+        parts: &[&str],
+        is_dir: bool,
+        size: u64,
+    ) -> bool {
+        self.unreadable
+            || (self.ignore.skip_all && !folder.as_os_str().is_empty())
+            || check.excludes(parts, &self.ignore.rules, is_dir, Some(size))
+    }
 }
 
 pub type OnExcluded<'a> = dyn FnMut(&Path, &'static str) + 'a;
@@ -125,13 +140,11 @@ pub(super) fn hidden_by(rules: &HashMap<String, IgnoreLoad>, rel: &str, size: u6
         return true;
     };
     let mut check = PathCheck::default();
-    let folders = Path::new(rel).ancestors().skip(1).filter_map(Path::to_str);
-    folders
-        .filter_map(|folder| Some((folder, rules.get(folder)?)))
-        .any(|(folder, loaded)| {
-            (!loaded.unreadable && loaded.ignore.skip_all && !folder.is_empty())
-                || check.excludes(&parts, &loaded.ignore.rules, false, Some(size))
-        })
+    rule_folders(Path::new(rel), false)
+        .into_iter()
+        .filter_map(|folder| Some((folder, rules.get(folder.to_str()?)?)))
+        .filter(|(_, loaded)| !loaded.unreadable || !loaded.ignore.rules.is_empty())
+        .any(|(folder, loaded)| loaded.hides(folder, &mut check, &parts, false, size))
 }
 
 fn visit_dir(
@@ -307,22 +320,22 @@ fn handle_symlink(
     active_rules: &[Rule],
     name: &str,
 ) {
-    let Some(resolved_rel) = canonical_relative(root, child_path) else {
+    let Ok(resolved) = canonical_relative(root, &child_path.to_string_lossy()) else {
         state.counts.symlink_skipped += 1;
         if target_unreadable(root, child_path) {
             state.counts.scan_errors += 1;
             state.exclude(child_path, "cannot be read");
         } else {
-            state.exclude(child_path, "link is broken, absolute or leaves the library");
+            state.exclude(
+                child_path,
+                "link is broken, absolute, leaves the library or leads to an unusable name",
+            );
         }
         return;
     };
-    let Some(resolved_parts) = path_part_refs(&resolved_rel) else {
-        state.counts.symlink_skipped += 1;
-        state.exclude(child_path, "link to a name that is not UTF-8");
-        return;
-    };
-    let Ok(target_metadata) = root.dir().metadata(&resolved_rel) else {
+    let resolved_rel = Path::new(&resolved);
+    let resolved_parts = path_part_refs(resolved_rel).unwrap_or_default();
+    let Ok(target_metadata) = root.dir().metadata(path_or_root(&resolved)) else {
         state.counts.symlink_skipped += 1;
         state.counts.scan_errors += 1;
         state.exclude(child_path, "cannot be read");
@@ -353,10 +366,10 @@ fn handle_symlink(
         state.exclude_by_rule(child_path, false, Some(size));
         return;
     }
-    if target_is_excluded(root, state, &resolved_rel, &resolved_parts, size) {
+    if target_is_excluded(root, state, resolved_rel, &resolved_parts, size) {
         state.counts.excluded_files += 1;
         if is_excluded(&resolved_parts, state.env_rules, false, Some(size))
-            || hidden_by(&state.ignore_cache, &resolved_rel.to_string_lossy(), size)
+            || hidden_by(&state.ignore_cache, &resolved, size)
         {
             let link = child_path.to_string_lossy().into_owned();
             state.hidden_links.insert(link);
@@ -387,16 +400,6 @@ fn target_unreadable(root: &MediaRoot, link: &Path) -> bool {
     })
 }
 
-pub(super) fn canonical_relative(root: &MediaRoot, rel: &Path) -> Option<PathBuf> {
-    let resolved = root.dir().canonicalize(rel).ok()?;
-    if resolved.is_absolute() {
-        let root_path = root.dir().canonicalize(".").ok()?;
-        resolved.strip_prefix(root_path).ok().map(Path::to_path_buf)
-    } else {
-        Some(resolved)
-    }
-}
-
 fn path_part_refs(path: &Path) -> Option<Vec<&str>> {
     let mut parts = Vec::new();
     for component in path.components() {
@@ -417,27 +420,23 @@ fn target_is_excluded(
     size: u64,
 ) -> bool {
     let mut check = PathCheck::default();
-    let mut excluded = |rules: &[Rule]| check.excludes(resolved_parts, rules, false, Some(size));
-    let root_load = load_ignore(root, state, Path::new(""), true);
-    if root_load.unreadable || excluded(state.env_rules) || excluded(&root_load.ignore.rules) {
-        return true;
-    }
-    let Some(parent) = resolved.parent() else {
-        return false;
-    };
-    let mut ancestor = PathBuf::new();
-    for component in parent.components() {
-        match component {
-            Component::Normal(part) => ancestor.push(part),
-            Component::CurDir => {}
-            _ => return true,
-        }
-        let loaded = load_ignore(root, state, &ancestor, true);
-        if loaded.unreadable || loaded.ignore.skip_all || excluded(&loaded.ignore.rules) {
-            return true;
-        }
-    }
-    false
+    check.excludes(resolved_parts, state.env_rules, false, Some(size))
+        || rule_folders(resolved, false).into_iter().any(|folder| {
+            load_ignore(root, state, folder, true).hides(
+                folder,
+                &mut check,
+                resolved_parts,
+                false,
+                size,
+            )
+        })
+}
+
+/// The folders whose .kinoignore counts for a path, from the library down.
+pub(crate) fn rule_folders(path: &Path, is_dir: bool) -> Vec<&Path> {
+    let mut folders: Vec<&Path> = path.ancestors().skip(usize::from(!is_dir)).collect();
+    folders.reverse();
+    folders
 }
 
 fn load_ignore(
@@ -614,15 +613,6 @@ fn path_scope(path: &Path) -> Option<Vec<String>> {
     Some(parts.iter().map(|part| part.to_lowercase()).collect())
 }
 
-fn is_video_name(name: &str) -> bool {
-    let Some((_, extension)) = name.rsplit_once('.') else {
-        return false;
-    };
-    VIDEO_EXTENSIONS
-        .iter()
-        .any(|candidate| candidate.eq_ignore_ascii_case(extension))
-}
-
 fn watched_mtime(metadata: &cap_std::fs::Metadata) -> i64 {
     mtime_from(metadata).max(UNREADABLE_MTIME + 1)
 }
@@ -777,14 +767,14 @@ pub(super) fn path_excluded(
     rel: &str,
     size: u64,
 ) -> bool {
-    let mut excluded = |path: &Path| {
+    let mut excluded = |path: &str| {
+        let path = Path::new(path);
         path_part_refs(path)
             .is_some_and(|parts| target_is_excluded(root, state, path, &parts, size))
     };
-    let rel = Path::new(rel);
     excluded(rel)
         || canonical_relative(root, rel)
-            .is_some_and(|resolved| resolved != rel && excluded(&resolved))
+            .is_ok_and(|resolved| resolved != rel && excluded(&resolved))
 }
 
 #[cfg(test)]

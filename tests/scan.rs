@@ -3339,6 +3339,20 @@ fn saved_probe_results_that_cannot_be_removed_are_named() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn link_to_a_name_that_no_request_can_ask_for_is_not_listed() {
+    let (_temp, movies, tv, state_path) = fixture();
+    write_sparse(&movies.join("a\\b.mkv"), BIG);
+    write_sparse(&movies.join("c.mkv"), BIG);
+    for (target, link) in [("a\\b.mkv", "bad.mkv"), ("c.mkv", "good.mkv")] {
+        std::os::unix::fs::symlink(target, movies.join(link)).unwrap();
+    }
+    let (scanner, _counters, _stop) = build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
+    assert!(scanner.scan_once().published());
+    assert_eq!(published_paths(&state_path), vec!["c.mkv", "good.mkv"]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn folder_with_a_very_old_date_does_not_look_unreadable() {
     let temp = tempfile::tempdir_in("/dev/shm").unwrap();
     let [movies, tv, state_path] = ["movies", "tv", "state"].map(|name| temp.path().join(name));

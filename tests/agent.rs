@@ -814,7 +814,7 @@ fn scan_command_lists_exactly_what_the_hub_receives() {
         ]
         .map(|line| format!("publish\t{line}"))
     );
-    let link = "link is broken, absolute or leaves the library";
+    let link = "link is broken, absolute, leaves the library or leads to an unusable name";
     for (kind, reason, path) in [
         (
             "tv",
