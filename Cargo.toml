@@ -16,10 +16,6 @@ path = "src/lib.rs"
 name = "kino-donor"
 path = "src/main.rs"
 
-[features]
-default = ["media-dbs"]
-media-dbs = ["dep:rusqlite"]
-
 [dependencies]
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "1.0.12"
@@ -40,7 +36,7 @@ base64 = "0.23.1"
 zeroize = "1.9.2"
 regex-lite = "0.1.9"
 log = "0.4.35"
-rusqlite = { version = "0.44.0", default-features = false, features = ["bundled", "limits", "hooks"], optional = true }
+rusqlite = { version = "0.44.0", default-features = false, features = ["bundled", "limits"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"

@@ -1612,7 +1612,6 @@ fn configuration_errors_name_the_variable_and_the_reason() {
     }
 }
 
-#[cfg(feature = "media-dbs")]
 fn jellyfin_database(path: &Path, dirs: &AgentDirs) -> rusqlite::Connection {
     let connection = rusqlite::Connection::open(path).unwrap();
     connection
@@ -1624,7 +1623,6 @@ fn jellyfin_database(path: &Path, dirs: &AgentDirs) -> rusqlite::Connection {
     connection
 }
 
-#[cfg(feature = "media-dbs")]
 #[test]
 fn database_in_the_root_folder_is_read_under_landlock() {
     let cert = make_cert();
@@ -1648,7 +1646,6 @@ fn database_in_the_root_folder_is_read_under_landlock() {
     assert!(read, "the database in / was not read: {stdout} {stderr}");
 }
 
-#[cfg(feature = "media-dbs")]
 #[test]
 fn every_scan_reads_the_media_server_ids_again() {
     let cert = make_cert();
@@ -1695,7 +1692,6 @@ fn every_scan_reads_the_media_server_ids_again() {
     assert!(second, "a new id did not arrive: {saved}");
 }
 
-#[cfg(feature = "media-dbs")]
 #[test]
 fn number_added_by_a_running_media_server_reaches_the_hub_soon() {
     let cert = make_cert();

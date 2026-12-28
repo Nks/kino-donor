@@ -1,4 +1,3 @@
-#![cfg(feature = "media-dbs")]
 #![allow(
     clippy::disallowed_methods,
     clippy::unwrap_used,

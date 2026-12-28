@@ -78,7 +78,6 @@ impl MediaDatabase {
         ];
         databases
             .into_iter()
-            .filter(|_| cfg!(feature = "media-dbs"))
             .filter_map(|(setting, server, path)| {
                 Some(Self {
                     setting,
