@@ -4,7 +4,7 @@ use std::fs::File;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde::Deserializer;
@@ -15,7 +15,9 @@ use super::sandbox::{self, ChildError, ChildSpec, Limits, SlotError};
 use super::subs::cap_stderr;
 use crate::config::Config;
 use crate::shutdown::Stop;
-use crate::types::{ProbeMeta, ProbeOutcome};
+use crate::sync::lock;
+use crate::time::unix_now;
+use crate::types::{ProbeMeta, ProbeOutcome, is_truthy};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProbeError;
@@ -28,10 +30,7 @@ pub(crate) fn warn_sandbox(stderr: &str) {
         "" => "unknown sandbox error",
         line => line,
     };
-    let mut last = match SANDBOX_WARNING.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    };
+    let mut last = lock(&SANDBOX_WARNING);
     let now = Instant::now();
     if last
         .as_ref()
@@ -56,10 +55,7 @@ const FAILURE_LOG_INTERVAL: Duration = Duration::from_secs(3600);
 const FAILURE_LOG_LINES: u32 = 20;
 
 fn warn_film(film: &str, reason: &str) {
-    let mut log = match FAILURE_LOG.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    };
+    let mut log = lock(&FAILURE_LOG);
     if log
         .since
         .is_none_or(|since| since.elapsed() >= FAILURE_LOG_INTERVAL)
@@ -102,7 +98,7 @@ pub fn probe(cfg: &Config, stop: &Stop, input: File) -> ProbeOutcome {
         Err(SlotError::Stopped) => return ProbeOutcome::Failed { at_unix: 0 },
         Err(SlotError::Busy) => {
             return ProbeOutcome::Failed {
-                at_unix: now_unix(),
+                at_unix: unix_now(),
             };
         }
     };
@@ -160,7 +156,7 @@ pub fn probe(cfg: &Config, stop: &Stop, input: File) -> ProbeOutcome {
         warn_film(&name_in_library(cfg, path.as_deref()), &reason);
     }
     ProbeOutcome::Failed {
-        at_unix: now_unix(),
+        at_unix: unix_now(),
     }
 }
 
@@ -174,7 +170,10 @@ pub fn parse(raw: &[u8]) -> Result<ProbeMeta, ProbeError> {
     let Some(object) = root.as_object() else {
         return Err(ProbeError);
     };
-    if !is_truthy(object.get("format")) && !is_truthy(object.get("streams")) {
+    if !["format", "streams"]
+        .iter()
+        .any(|key| object.get(*key).is_some_and(is_truthy))
+    {
         return Err(ProbeError);
     }
     let raw_probe: RawProbe = serde_json::from_slice(raw).map_err(|_| ProbeError)?;
@@ -200,7 +199,7 @@ pub fn parse(raw: &[u8]) -> Result<ProbeMeta, ProbeError> {
         if matches!(&stream.codec_type, Some(Value::String(kind)) if kind == "video")
             && meta.h == 0
             && let Some(height) = &stream.height
-            && is_truthy(Some(height))
+            && is_truthy(height)
         {
             let h = to_int(height)?;
             let w = width_int(&stream.width)?;
@@ -211,26 +210,6 @@ pub fn parse(raw: &[u8]) -> Result<ProbeMeta, ProbeError> {
     }
     meta.tags = truncate_chars(&tag_parts.join(" | "), 1000);
     Ok(meta)
-}
-
-fn now_unix() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_secs())
-        .unwrap_or(0)
-}
-
-fn is_truthy(value: Option<&Value>) -> bool {
-    match value {
-        None => false,
-        Some(Value::Null) => false,
-        Some(Value::Bool(false)) => false,
-        Some(Value::Bool(true)) => true,
-        Some(Value::Number(number)) => number.as_f64().is_some_and(|n| n != 0.0),
-        Some(Value::String(text)) => !text.is_empty(),
-        Some(Value::Array(items)) => !items.is_empty(),
-        Some(Value::Object(fields)) => !fields.is_empty(),
-    }
 }
 
 fn as_number(value: &Option<Value>) -> Result<f64, ProbeError> {
@@ -332,7 +311,7 @@ const SAFE_TAGS: [&str; 18] = [
 
 fn collect_tags(tags: &OrderedTags, parts: &mut Vec<String>) {
     for (key, value) in &tags.0 {
-        if is_truthy(Some(value)) && SAFE_TAGS.contains(&key.to_lowercase().as_str()) {
+        if is_truthy(value) && SAFE_TAGS.contains(&key.to_lowercase().as_str()) {
             parts.push(format!("{key}={}", render_value(value)));
         }
     }

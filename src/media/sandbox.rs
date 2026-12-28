@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdout, Command, ExitCode, ExitStatus, Stdio};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -20,6 +20,8 @@ use rustix::rand::GetRandomFlags;
 use crate::catalog::ids::watch::side_file;
 use crate::config::LandlockMode;
 use crate::serve::permits::{Permit, Permits};
+use crate::sync::lock;
+use crate::time::later;
 
 const SET_UP_FAILED: u8 = 125;
 const SLOT_CHECK_INTERVAL: Duration = Duration::from_millis(100);
@@ -100,9 +102,7 @@ pub fn has_stuck_children() -> bool {
 }
 
 fn has_stuck_child(database: Option<&Path>) -> bool {
-    let mut children = STUCK_CHILDREN
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
+    let mut children = lock(&STUCK_CHILDREN);
     children.retain_mut(|(_, child)| matches!(child.try_wait(), Ok(None)));
     children
         .iter()
@@ -170,7 +170,7 @@ fn start<T: Send + 'static>(
     read: impl FnOnce(ChildStream) -> T + Send + 'static,
 ) -> Result<ChildOutput<T>, ChildError> {
     let started = Instant::now();
-    let deadline = started.checked_add(spec.timeout).unwrap_or(started);
+    let deadline = later(started, spec.timeout);
     let mut mark = [0u8; 16];
     let filled =
         rustix::rand::getrandom(&mut mark, GetRandomFlags::empty()).map_err(ChildError::Spawn)?;
@@ -312,10 +312,7 @@ fn reap(mut child: Child, database: Option<&Path>) -> Option<ExitStatus> {
         "media process {} is still there after the kill; {consequence} until it ends",
         child.id()
     );
-    STUCK_CHILDREN
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .push((database.map(Path::to_owned), child));
+    lock(&STUCK_CHILDREN).push((database.map(Path::to_owned), child));
     None
 }
 
@@ -325,9 +322,7 @@ pub fn hide_from_children() {
 
 #[doc(hidden)]
 pub fn set_test_sandbox_exe(path: PathBuf) {
-    if let Ok(mut guard) = TEST_SANDBOX_EXE.lock() {
-        *guard = Some(path);
-    }
+    *lock(&TEST_SANDBOX_EXE) = Some(path);
 }
 
 static TEST_SANDBOX_EXE: Mutex<Option<PathBuf>> = Mutex::new(None);
@@ -418,12 +413,8 @@ fn die_with_parent(parent_pid: Option<i32>) -> Result<(), String> {
 }
 
 pub fn agent_exe() -> PathBuf {
-    if let Ok(guard) = TEST_SANDBOX_EXE.lock()
-        && let Some(path) = guard.as_ref()
-    {
-        return path.clone();
-    }
-    PathBuf::from("/proc/self/exe")
+    let test_exe = lock(&TEST_SANDBOX_EXE).clone();
+    test_exe.unwrap_or_else(|| PathBuf::from("/proc/self/exe"))
 }
 
 fn kill_group(pid: u32) {

@@ -5,9 +5,9 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -18,7 +18,9 @@ use crate::fsroot::{
     FileId, FsError, MediaRoot, OpenFile, canonical_relative, normalize_rel, path_or_root,
     resolve_error,
 };
-use crate::types::{Kind, SubTrack, is_subtitle_name, is_video_name};
+use crate::sync::lock;
+use crate::time::unix_now;
+use crate::types::{Kind, SubTrack, is_subtitle_name, is_truthy, is_video_name};
 
 pub const MAX_SUB_TRACK_BYTES: usize = 5 * 1024 * 1024;
 pub const MAX_SUB_TOTAL_BYTES: usize = 15 * 1024 * 1024;
@@ -116,10 +118,6 @@ pub struct FailureMemory {
 impl FailureMemory {
     pub fn new() -> Self {
         Self::default()
-    }
-
-    pub fn clear(&self) {
-        lock(&self.entries).clear();
     }
 
     pub fn len(&self) -> usize {
@@ -776,7 +774,7 @@ fn parse_wanted(raw: &[u8]) -> Result<(Vec<WantedTrack>, usize), ()> {
         } = stream;
         let codec = codec_name
             .as_ref()
-            .filter(|value| truthy(Some(value)))
+            .filter(|value| is_truthy(value))
             .map(value_string)
             .unwrap_or_default()
             .to_lowercase();
@@ -794,7 +792,7 @@ fn parse_wanted(raw: &[u8]) -> Result<(Vec<WantedTrack>, usize), ()> {
         let mut language = String::new();
         if let Some(tags) = tags {
             for (key, value) in tags {
-                if !truthy(Some(&value)) {
+                if !is_truthy(&value) {
                     continue;
                 }
                 match key.to_lowercase().as_str() {
@@ -809,8 +807,8 @@ fn parse_wanted(raw: &[u8]) -> Result<(Vec<WantedTrack>, usize), ()> {
         if let Some(disposition) = disposition {
             for (key, value) in disposition {
                 match key.to_lowercase().as_str() {
-                    "forced" => forced_disposition = truthy(Some(&value)),
-                    "default" => default_disposition = truthy(Some(&value)),
+                    "forced" => forced_disposition = is_truthy(&value),
+                    "default" => default_disposition = is_truthy(&value),
                     _ => {}
                 }
             }
@@ -852,17 +850,6 @@ fn stream_index(value: &Value) -> Option<i64> {
         Value::String(value) => value.parse().ok(),
         Value::Bool(value) => Some(if *value { 1 } else { 0 }),
         _ => None,
-    }
-}
-
-fn truthy(value: Option<&Value>) -> bool {
-    match value {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(value)) => *value,
-        Some(Value::Number(number)) => number.as_f64().is_some_and(|value| value != 0.0),
-        Some(Value::String(value)) => !value.is_empty(),
-        Some(Value::Array(value)) => !value.is_empty(),
-        Some(Value::Object(value)) => !value.is_empty(),
     }
 }
 
@@ -1028,13 +1015,10 @@ impl TempDirGuard {
         builder.mode(0o700);
         for _ in 0..100 {
             let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let nonce = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|duration| duration.as_nanos())
-                .unwrap_or(0);
             let path = tmpdir.join(format!(
-                "{TEMP_PREFIX}{}_{counter}_{nonce}",
-                std::process::id()
+                "{TEMP_PREFIX}{}_{counter}_{}",
+                std::process::id(),
+                unix_now()
             ));
             match builder.create(&path) {
                 Ok(()) => {
@@ -1113,10 +1097,4 @@ pub fn cap_stderr(text: &str) -> &str {
         start += 1;
     }
     text.get(start..).unwrap_or("")
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }

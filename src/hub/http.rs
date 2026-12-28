@@ -13,6 +13,7 @@ use crate::catalog::state::Publish;
 use crate::config::{BUILT_IN_HUB_URL, Config, HubAddress, Secret};
 use crate::hub::pool::BoolCallback;
 use crate::hub::tunnel::TlsSetup;
+use crate::types::is_truthy;
 
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(8);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -147,7 +148,7 @@ impl HubClient {
         let paused = parsed
             .as_ref()
             .and_then(|value| value.get("paused"))
-            .is_some_and(truthy);
+            .is_some_and(is_truthy);
         if let Some(suggestion) = parsed
             .as_ref()
             .and_then(|value| value.get("hub_url"))
@@ -320,17 +321,6 @@ fn heartbeat_prefix(heartbeat: &Heartbeat, include_items: bool) -> Vec<u8> {
         text.push_str(",\"items\":");
     }
     text.into_bytes()
-}
-
-fn truthy(value: &serde_json::Value) -> bool {
-    match value {
-        serde_json::Value::Null => false,
-        serde_json::Value::Bool(value) => *value,
-        serde_json::Value::Number(value) => value.as_f64() != Some(0.0),
-        serde_json::Value::String(value) => !value.is_empty(),
-        serde_json::Value::Array(value) => !value.is_empty(),
-        serde_json::Value::Object(value) => !value.is_empty(),
-    }
 }
 
 fn number(value: f64) -> String {
