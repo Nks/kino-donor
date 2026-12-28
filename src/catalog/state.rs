@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cap_std::fs::{Dir, OpenOptions, OpenOptionsExt};
-use rustix::fs::{Mode, OFlags};
+use rustix::fs::OFlags;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -319,10 +319,8 @@ impl StateDir {
     }
 
     fn sync_dir(&self) -> io::Result<()> {
-        // With glibc, cap-std opens a folder with O_PATH, and fsync refuses such a handle.
-        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
-        let folder = rustix::fs::openat(self.dir.as_ref(), ".", flags, Mode::empty())?;
-        Ok(rustix::fs::fsync(folder)?)
+        // The Dir itself may be an O_PATH descriptor, which fsync refuses.
+        self.dir.open(".")?.sync_all()
     }
 }
 
@@ -966,7 +964,7 @@ mod tests {
             rustix::fs::CWD,
             temp.path(),
             OFlags::PATH | OFlags::DIRECTORY,
-            Mode::empty(),
+            rustix::fs::Mode::empty(),
         )
         .unwrap();
         state.dir = Arc::new(Dir::from_std_file(File::from(path_only)));

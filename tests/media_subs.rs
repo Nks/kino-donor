@@ -1409,7 +1409,7 @@ fn an_ffprobe_that_did_not_start_or_was_stopped_is_not_the_fault_of_the_film() {
     let failures = FailureMemory::new();
     for (path, cause) in [
         ("/nonexistent-kd-ffprobe", "No such file"),
-        ("/a\0path", "I/O error"),
+        ("/a\0path", "os error 5"),
     ] {
         config.ffprobe_path = PathBuf::from(path);
         let ctx = SubsCtx {

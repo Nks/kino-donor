@@ -227,11 +227,7 @@ fn allow_conditional(rules: &mut Rules, self_pid: i32) -> Result<(), String> {
         ],
     )?;
 
-    for request in [
-        libc::TCGETS as u64,
-        libc::TIOCGWINSZ as u64,
-        libc::FIONREAD as u64,
-    ] {
+    for request in [libc::TCGETS, libc::TIOCGWINSZ, libc::FIONREAD] {
         allow_when(
             rules,
             libc::SYS_ioctl,

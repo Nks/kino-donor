@@ -1,7 +1,7 @@
-# hadolint global ignore=DL3018 # Alpine deletes old package versions, so a pinned one would soon break the build.
-FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS ffmpeg
+# hadolint global ignore=DL3008 # Debian deletes old package versions, so a pinned one would soon break the build.
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS ffmpeg
 
-SHELL ["/bin/ash", "-o", "pipefail", "-c"]
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 # ffmpeg.org publishes PGP signatures only; the 9.1 tarball was verified
 # against the FFmpeg release signing key
@@ -9,7 +9,9 @@ SHELL ["/bin/ash", "-o", "pipefail", "-c"]
 ARG FFMPEG_VERSION=9.1
 ARG FFMPEG_SHA256=1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433
 
-RUN apk add --no-cache build-base curl zlib-dev zlib-static
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl gcc libc6-dev make xz-utils zlib1g-dev \
+ && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /build
 RUN curl -fsSL -o ffmpeg.tar.xz "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz" \
@@ -54,9 +56,11 @@ RUN ./configure \
  && /usr/local/bin/ffmpeg -hide_banner -version > /usr/local/share/licenses/ffmpeg/VERSION \
  && /usr/local/bin/ffmpeg -hide_banner -version | awk '/^configuration:/ { sub(/^configuration: /, ""); print "Configure command: ./configure " $0 }' > /usr/local/share/licenses/ffmpeg/CONFIGURE
 
-FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS ffmpeg-test
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS ffmpeg-test
 
-RUN apk add --no-cache ffmpeg mkvtoolnix coreutils binutils
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends binutils ffmpeg mkvtoolnix \
+ && rm -rf /var/lib/apt/lists/*
 
 COPY --from=ffmpeg /usr/local/bin/ffmpeg /usr/local/bin/ffprobe /opt/kino/
 COPY tests/image/ffmpeg-corpus.sh /tests/ffmpeg-corpus.sh
@@ -65,15 +69,16 @@ ENV KINO_FFMPEG=/opt/kino/ffmpeg KINO_FFPROBE=/opt/kino/ffprobe
 
 RUN sh /tests/ffmpeg-corpus.sh
 
-# Build natively for each target platform. Alpine's host target is the
-# corresponding musl target and links the final binary statically.
-FROM rust:1.100.1-alpine@sha256:1906bb6dd3d6de828a5b0707f06fb35c1f1de4e79c3bceb0193df54e7caa6d32 AS rust
+# Build natively for each target platform, statically linked with glibc.
+FROM rust:1.100.1-slim-trixie@sha256:ad7ede69a91f2774ba938f9beeb7971568f056854f269b7be7b27cfb4d72062e AS rust
 
-SHELL ["/bin/ash", "-o", "pipefail", "-c"]
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 ENV CARGO_TARGET_DIR=/target
 
-RUN apk add --no-cache build-base jq
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends gcc jq libc6-dev \
+ && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY . /src
 
@@ -87,12 +92,12 @@ RUN grep -qxF "channel = \"$(cd / && rustc -V | cut -d ' ' -f 2)\"" rust-toolcha
 # hadolint ignore=DL3003,SC2046 # The loop visits every crate, and cp gets the list of its licence files and fails without one.
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
-    cargo build --release --locked \
- && cp /target/release/kino-donor /kino-donor \
+    host=$(rustc -vV | awk '/^host:/ { print $2 }') \
+ && RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --locked --target "$host" \
+ && cp "/target/$host/release/kino-donor" /kino-donor \
  && chmod 0755 /kino-donor \
  && mkdir -p /licenses/rust \
  && if [ -f /src/LICENSE ]; then cp /src/LICENSE /licenses/MIT; fi \
- && host=$(rustc -vV | awk '/^host:/ { print $2 }') \
  && cargo tree -e normal,no-proc-macro --target "$host" --locked --prefix none > /cargo-tree.txt \
  && cargo metadata --format-version 1 --locked --filter-platform "$host" > /cargo-metadata.json \
  && printf 'name\tversion\tlicense\n' > /licenses/third-party.txt \
@@ -108,16 +113,12 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
       || { echo "no licence text for $name $version" >&2; exit 1; }; \
     done < /crates.tsv
 
-FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS rootfs
-
-# Alpine's musl package has no licence file; the text is in its source archive.
-ADD --checksum=sha256:d585fd3b613c66151fc3249e8ed44f77020cb5e6c1e635a616d3f9f82460512a https://distfiles.alpinelinux.org/distfiles/v3.25/musl-1.2.6.tar.gz /musl.tar.gz
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS rootfs
 
 # No sticky bit on /state: after a change of user: the agent has to replace the files of the old user.
 RUN install -d -m 0777 /out/state \
  && install -d -m 1777 /out/tmp \
- && install -d /out/licenses/musl \
- && tar -xzOf /musl.tar.gz musl-1.2.6/COPYRIGHT > /out/licenses/musl/COPYRIGHT
+ && install -D -m 0644 /usr/share/doc/libc6/copyright /out/licenses/glibc/COPYRIGHT
 
 FROM scratch
 

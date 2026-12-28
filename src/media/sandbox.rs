@@ -26,6 +26,8 @@ use crate::sync::lock;
 use crate::time::later;
 
 const SET_UP_FAILED: u8 = 125;
+// glibc reserves this much for each thread; its default of 8 MiB would use up the address space.
+const STACK_BYTES: u64 = 1024 * 1024;
 const SLOT_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 const REAP_WAIT: Duration = Duration::from_secs(3);
 
@@ -384,6 +386,7 @@ fn enter(args: &[OsString]) -> Result<Infallible, String> {
             memory_mb.saturating_mul(1024 * 1024),
             "address-space",
         ),
+        (Resource::Stack, STACK_BYTES, "stack"),
         (Resource::Cpu, cpu_seconds, "cpu"),
         (Resource::Fsize, file_size_bytes, "file-size"),
         (Resource::Nofile, u64::from(max_open_files), "open-file"),
@@ -399,7 +402,12 @@ fn enter(args: &[OsString]) -> Result<Infallible, String> {
         .map_err(|error| format!("cannot set oom_score_adj: {error}"))?;
     apply_landlock(program, out_dir.as_deref(), database.as_deref(), landlock)?;
     apply_seccomp(out_dir.is_some(), database.is_some())?;
-    Err(Command::new(program).args(iter).exec().to_string())
+    // Each further malloc arena of glibc would reserve 64 MiB of the address space.
+    Err(Command::new(program)
+        .args(iter)
+        .env("MALLOC_ARENA_MAX", "1")
+        .exec()
+        .to_string())
 }
 
 fn die_with_parent(parent_pid: Option<i32>) -> Result<(), String> {

@@ -9,7 +9,7 @@
 ## Every release
 
 1. Update what Dependabot does not update. Always change the version and its checksum together:
-   - `Dockerfile`: FFmpeg and the musl source archive. The README names the FFmpeg version too.
+   - `Dockerfile`: FFmpeg. The README names the FFmpeg version too.
    - `.github/workflows/release.yml`: BuildKit (three places) and the SBOM scanner (two places).
    - `.github/workflows/ci.yml`: cargo-deny.
    - `tests/image/smoke.sh`: Alpine (three places), the same as in the `Dockerfile`, and Python.
