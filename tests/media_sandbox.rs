@@ -245,7 +245,7 @@ fn zombie_children() -> Vec<u32> {
         let Some(close) = stat.rfind(')') else {
             continue;
         };
-        let mut fields = stat[close + 1..].split_whitespace();
+        let mut fields = stat.split_at(close + 1).1.split_whitespace();
         if fields.next() == Some("Z")
             && fields
                 .next()

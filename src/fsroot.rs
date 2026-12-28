@@ -105,7 +105,7 @@ impl MediaRoot {
         let normalized = normalize_rel(rel).ok_or(FsError::NotAllowed)?;
         let mut options = OpenOptions::new();
         options.read(true);
-        options.custom_flags(OFlags::NONBLOCK.bits() as i32);
+        options.custom_flags(OFlags::NONBLOCK.bits().cast_signed());
         let file = self
             .dir
             .open_with(&normalized, &options)

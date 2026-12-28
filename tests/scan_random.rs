@@ -106,7 +106,11 @@ impl Library {
                 None => false,
                 Some(Rule::Empty) => !dir.is_empty(),
                 Some(Rule::Everything | Rule::Unusable) => true,
-                Some(Rule::Name(name)) => film[dir.len()..].split('/').any(|part| part == name),
+                Some(Rule::Name(name)) => film
+                    .split_at(dir.len())
+                    .1
+                    .split('/')
+                    .any(|part| part == name),
             };
             if hidden {
                 return true;

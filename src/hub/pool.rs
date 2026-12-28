@@ -688,7 +688,7 @@ fn clamp_fraction(random: f64) -> f64 {
 }
 
 fn random_duration(min: Duration, max: Duration, random: f64) -> Duration {
-    min.saturating_add((max - min).mul_f64(clamp_fraction(random)))
+    min.saturating_add(max.saturating_sub(min).mul_f64(clamp_fraction(random)))
 }
 
 fn auth_pause_duration(base: Duration, random: f64) -> Duration {

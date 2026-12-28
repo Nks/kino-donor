@@ -56,6 +56,9 @@ unimplemented = "deny"
 unreachable = "deny"
 exit = "deny"
 large_stack_arrays = "deny"
+string_slice = "deny"
+unchecked_time_subtraction = "deny"
+cast_possible_wrap = "deny"
 
 [profile.release]
 opt-level = 3

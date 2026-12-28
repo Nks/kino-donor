@@ -521,7 +521,7 @@ pub(crate) fn read_ignore(root: &MediaRoot, path: &Path) -> (IgnoreLoad, Option<
 fn open_nonblocking(root: &MediaRoot, path: &Path) -> std::io::Result<cap_std::fs::File> {
     let mut options = OpenOptions::new();
     options.read(true);
-    options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+    options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits().cast_signed());
     root.dir().open_with(path, &options)
 }
 

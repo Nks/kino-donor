@@ -81,7 +81,7 @@ fn only_a_post_with_the_right_token_counts() {
         format!("post /webhook/{TOKEN} HTTP/1.1\r\n\r\n"),
         format!("POST /webhook/{other} HTTP/1.1\r\n\r\n"),
         format!("POST /webhook/{TOKEN}0 HTTP/1.1\r\n\r\n"),
-        format!("POST /webhook/{} HTTP/1.1\r\n\r\n", &TOKEN[..21]),
+        format!("POST /webhook/{} HTTP/1.1\r\n\r\n", TOKEN.split_at(21).0),
         format!("POST /webhook/{TOKEN}/ HTTP/1.1\r\n\r\n"),
         format!("POST /{TOKEN} HTTP/1.1\r\n\r\n"),
         format!("POST /webhook/{TOKEN}\r\n\r\n"),

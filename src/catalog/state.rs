@@ -779,7 +779,7 @@ fn create_temp(state: &StateDir, final_name: &str) -> io::Result<(String, File)>
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         options.mode(0o600);
-        options.custom_flags(OFlags::NOFOLLOW.bits() as i32);
+        options.custom_flags(OFlags::NOFOLLOW.bits().cast_signed());
         match state.dir.open_with(&temp_name, &options) {
             Ok(file) => {
                 let file = into_std_file(file)?;
@@ -799,7 +799,7 @@ fn create_temp(state: &StateDir, final_name: &str) -> io::Result<(String, File)>
 fn open_read(state: &StateDir, name: &str) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true);
-    options.custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32);
+    options.custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits().cast_signed());
     let file = into_std_file(state.dir.open_with(name, &options)?)?;
     if !file.metadata()?.is_file() {
         return Err(io::Error::new(
@@ -814,7 +814,7 @@ fn open_append(state: &StateDir, name: &str) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true).append(true).create(true);
     options.mode(0o600);
-    options.custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32);
+    options.custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits().cast_signed());
     let mut file = into_std_file(state.dir.open_with(name, &options)?)?;
     set_private(&file)?;
     ensure_newline(&mut file)?;

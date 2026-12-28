@@ -47,7 +47,7 @@ fn record(index: usize) -> Record {
         kind,
         path: format!("folder/file-{index}.mkv"),
         size: 1_000 + index as u64,
-        mtime_ns: 2_000 + index as i64,
+        mtime_ns: 2_000 + i64::try_from(index).unwrap(),
         probe,
         ids: ProviderIds {
             imdb: Some(format!("tt{index:07}")),

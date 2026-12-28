@@ -467,6 +467,6 @@ fn agents_come_back_to_a_failing_hub_at_different_times() {
         })
         .collect::<Vec<_>>();
     waits.sort();
-    let spread = waits[waits.len() - 1] - waits[0];
+    let spread = waits[waits.len() - 1].saturating_sub(waits[0]);
     assert!(spread > Duration::from_millis(300), "{waits:?}");
 }

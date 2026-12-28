@@ -1190,7 +1190,7 @@ impl GatedProbe {
 
         std::fs::OpenOptions::new()
             .write(true)
-            .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
+            .custom_flags(rustix::fs::OFlags::NONBLOCK.bits().cast_signed())
             .open(&self.gates[run - 1].0)
             .ok()
     }

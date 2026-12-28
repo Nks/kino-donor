@@ -231,7 +231,7 @@ fn heartbeat_catalog_send_due_rules() {
         catalog
             .snapshot_for_heartbeat(
                 Some(&first),
-                start + refresh - Duration::from_millis(1),
+                start + refresh.saturating_sub(Duration::from_millis(1)),
                 refresh,
             )
             .is_none()
@@ -260,7 +260,7 @@ fn heartbeat_catalog_send_pause_rules() {
         catalog
             .snapshot_for_heartbeat(
                 Some(&paused),
-                start + retry - Duration::from_millis(1),
+                start + retry.saturating_sub(Duration::from_millis(1)),
                 refresh
             )
             .is_none()
@@ -279,7 +279,7 @@ fn heartbeat_catalog_send_pause_rules() {
         catalog
             .snapshot_for_heartbeat(
                 Some(&accepted),
-                start + retry - Duration::from_millis(1),
+                start + retry.saturating_sub(Duration::from_millis(1)),
                 refresh
             )
             .is_none()
@@ -314,7 +314,7 @@ fn heartbeat_refused_catalog_waits_double_up_to_a_maximum() {
             assert_eq!(catalog.mark_failed("list", now, first, random), wait);
             assert!(wait <= Duration::from_secs(2 * 3600));
             assert!(!catalog.hub_answered(false));
-            let before = now + wait - Duration::from_millis(1);
+            let before = now + wait.saturating_sub(Duration::from_millis(1));
             assert!(!catalog.due(&list, before, refresh));
             assert_eq!(catalog.due(&changed, before, refresh), index == 0);
             now += wait;

@@ -1443,7 +1443,7 @@ fn an_ffprobe_that_did_not_start_or_was_stopped_is_not_the_fault_of_the_film() {
     let is_stopped = || {
         let opened = std::os::unix::fs::OpenOptionsExt::custom_flags(
             std::fs::OpenOptions::new().write(true),
-            rustix::fs::OFlags::NONBLOCK.bits() as i32,
+            rustix::fs::OFlags::NONBLOCK.bits().cast_signed(),
         )
         .open(&gate);
         started.fetch_or(opened.is_ok(), Ordering::Relaxed) || opened.is_ok()
@@ -1757,7 +1757,7 @@ fn a_film_swapped_between_the_two_tools_is_refused() {
             let mut opened = loop {
                 let opened = std::os::unix::fs::OpenOptionsExt::custom_flags(
                     std::fs::OpenOptions::new().write(true),
-                    rustix::fs::OFlags::NONBLOCK.bits() as i32,
+                    rustix::fs::OFlags::NONBLOCK.bits().cast_signed(),
                 )
                 .open(&gate);
                 if let Ok(opened) = opened {
