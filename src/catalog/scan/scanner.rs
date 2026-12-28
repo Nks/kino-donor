@@ -61,6 +61,7 @@ pub struct ScanSummary {
     pub excluded_dirs: usize,
     pub ids_matched: usize,
     pub roots_failed: Vec<Kind>,
+    pub asked_for_numbers: bool,
     pub unread_databases: Vec<UnreadDatabase>,
 }
 
@@ -999,6 +1000,7 @@ impl Scanner {
         old: Option<&Record>,
     ) -> ProviderIds {
         let found = (self.ctx.provider_ids)(root, path, size);
+        pass.summary.asked_for_numbers = true;
         if found.unread_databases.is_empty() {
             return found.ids;
         }
@@ -1240,6 +1242,9 @@ impl Scanner {
             schedule.library_missing(finished, grace_end);
         }
         schedule.copy_check = self.next_copy_check(finished);
+        if summary.asked_for_numbers {
+            self.databases.was_read(&summary.unread_databases);
+        }
         let lost = self.databases.lost(&summary.unread_databases);
         schedule.numbers_wait = lost.map(|database| {
             let wait = match schedule.numbers_wait {

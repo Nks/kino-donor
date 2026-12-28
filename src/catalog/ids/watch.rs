@@ -98,6 +98,13 @@ impl DatabaseWatch {
         self.databases.is_empty()
     }
 
+    pub fn was_read(&mut self, unread: &[UnreadDatabase]) {
+        for watched in &mut self.databases {
+            let name = watched.database.setting;
+            watched.told_too_many &= unread.iter().any(|(unread, _)| *unread == name);
+        }
+    }
+
     pub fn begin_pass(&mut self) {
         for watched in &mut self.databases {
             watched.at_last_pass = watched.look();

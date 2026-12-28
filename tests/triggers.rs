@@ -678,6 +678,34 @@ fn a_database_with_too_many_films_is_named_once_and_not_tried_again_soon() {
 }
 
 #[test]
+fn a_database_that_grows_too_large_again_is_named_again() {
+    let library = Library::new();
+    let server = library.server();
+    server.add_film("one");
+    let named = || lines_with(&library.database, "it has more than 229376 films");
+    library.faults.too_many_films.store(true, Ordering::SeqCst);
+    let agent = library.start(|_| {});
+    assert!(wait_until(|| named() == 1));
+    let away = library.temp.path().join("away");
+    fs::rename(library.film("one"), &away).unwrap();
+    server.add_film("two");
+    assert!(agent.reaches(2), "a new film started no scan");
+    fs::rename(&away, library.film("one")).unwrap();
+    server.add_film("three");
+    assert!(agent.reaches(3), "a new film started no scan");
+    assert!(agent.stays_at(3), "it was tried again without a change");
+    assert_eq!(named(), 1, "a scan without a film read no database");
+    library.faults.too_many_films.store(false, Ordering::SeqCst);
+    server.add_film("four");
+    assert!(agent.reaches(4), "a new film started no scan");
+    assert!(agent.stays_at(4), "it was tried again without a change");
+    library.faults.too_many_films.store(true, Ordering::SeqCst);
+    server.add_film("five");
+    assert!(agent.reaches(5), "a new film started no scan");
+    assert!(wait_until(|| named() == 2), "it is not named again");
+}
+
+#[test]
 fn a_film_that_is_still_copied_is_looked_at_again_soon() {
     for first_size in [1_048_577, 10] {
         let library = Library::new();
