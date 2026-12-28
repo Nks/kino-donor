@@ -1,4 +1,4 @@
-"""Compares what `docker compose config --format json` prints with the limits that README.md promises."""
+"""Compares what `docker compose config --format json` prints with the limits in README.md and docs/settings.md."""
 
 import json
 import sys
@@ -42,20 +42,19 @@ FREE = {
 }
 
 # Another one could weaken the agent, such as LANDLOCK or ALLOW_ROOT.
-FREE_SETTINGS = {
-    "ACTIVE_HOURS",
-    "CHILD_MEMORY_LIMIT_MB",
-    "DAILY_LIMIT_GB",
-    "DONOR_TOKEN_FILE",
-    "HUB_RELAY",
-    "MAX_ACTIVE_TRANSFERS",
-    "MONTHLY_LIMIT_GB",
-    "MOVIES_DIR",
-    "PARANOID_MODE",
-    "PLEDGED_MBPS",
-    "TV_DIR",
-    "TZ",
+SETTINGS = {
+    "ACTIVE_HOURS": "",
+    "CHILD_MEMORY_LIMIT_MB": "320",
+    "DAILY_LIMIT_GB": "0",
+    "DONOR_TOKEN_FILE": "/run/secrets/donor_token",
+    "MAX_ACTIVE_TRANSFERS": "8",
+    "MONTHLY_LIMIT_GB": "0",
+    "MOVIES_DIR": "/media/movies",
+    "PLEDGED_MBPS": "300",
+    "TV_DIR": "/media/tv",
+    "TZ": "UTC",
 }
+PARANOID_SETTINGS = {"HUB_RELAY": "relay", "PARANOID_MODE": "true"}
 
 
 def mount(volume):
@@ -74,9 +73,6 @@ def limits(service):
         for key, value in service.items()
         if key not in FREE and value is not None
     }
-    settings = found.pop("environment", {}).keys() - FREE_SETTINGS
-    if settings:
-        found["environment"] = sorted(settings)
     for key in ("mem_limit", "memswap_limit"):
         if key in found:
             found[key] = int(found[key])
@@ -89,6 +85,9 @@ def limits(service):
 
 services = json.load(sys.stdin)["services"]
 wanted = sys.argv[1:]
+EXPECTED["kino-donor"]["environment"] = SETTINGS | (
+    PARANOID_SETTINGS if "relay" in wanted else {}
+)
 wrong = sorted(services) != sorted(wanted)
 if wrong:
     print(f"services: {sorted(services)}, expected {sorted(wanted)}")
