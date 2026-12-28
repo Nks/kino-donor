@@ -25,10 +25,10 @@ updates:
       github-actions:
         patterns:
           - "*"
-  - package-ecosystem: nix
+  # No cooldown of our own for nix and the three below: GitHub has no security updates for them,
+  # so a fix would wait longer.
+  - package-ecosystem: nix # zizmor: ignore[dependabot-cooldown] see above
     directory: "/"
-    cooldown:
-      default-days: 7
     schedule:
       interval: weekly
     groups:
@@ -36,8 +36,7 @@ updates:
         patterns:
           - "*"
   # One pull request: the Dockerfile refuses an image whose Rust is not the one in rust-toolchain.toml.
-  # No cooldown of our own here: GitHub has no security updates for these three, so a fix would wait longer,
-  # and a cooldown can split the pull request.
+  # A cooldown of our own could also split it.
   - package-ecosystem: docker # zizmor: ignore[dependabot-cooldown] see above
     directory: "/"
     patterns:
