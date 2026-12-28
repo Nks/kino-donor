@@ -236,7 +236,7 @@ fn journal_and_dirs_survive_restart_and_clear() {
     let value = record(1);
     let key = (value.kind, value.path.clone(), value.size, value.mtime_ns);
     assert_eq!(loaded.get(&key), Some(&value.probe));
-    journal.clear().unwrap();
+    state.clear_journal().unwrap();
     assert!(state.load_journal().is_empty());
     assert!(!state.path.join(JOURNAL_FILE).exists());
 

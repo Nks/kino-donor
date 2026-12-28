@@ -866,10 +866,8 @@ impl Scanner {
         }
         self.state.failed = pass.take_failed(self.ctx.config.probe_fail_retry);
         update(&mut self.state);
-        if (pass.journal.is_some() || !pass.journal_map.is_empty() || pass.set_aside_grew)
-            && let Some(journal) = self.open_journal(&mut pass)
-        {
-            if let Err(error) = journal.clear() {
+        if pass.journal.is_some() || !pass.journal_map.is_empty() || pass.set_aside_grew {
+            if let Err(error) = self.ctx.state.clear_journal() {
                 warn!("cannot remove the saved probe results: {error}");
             }
             self.journal_set_aside(&pass.set_aside);

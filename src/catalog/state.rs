@@ -143,6 +143,14 @@ impl StateDir {
         })
     }
 
+    pub fn clear_journal(&self) -> io::Result<()> {
+        match self.dir.remove_file(JOURNAL_FILE) {
+            Ok(()) => self.sync_dir(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
     pub fn load_journal(&self) -> JournalMap {
         read_journal(self).unwrap_or_else(|error| {
             log::warn!("cannot read the saved probe results: {error}");
@@ -669,7 +677,7 @@ pub type JournalMap = HashMap<JournalKey, ProbeOutcome>;
 pub struct Journal {
     state: StateDir,
     flush_every: usize,
-    file: Option<File>,
+    file: File,
     since_flush: usize,
 }
 
@@ -680,7 +688,7 @@ impl Journal {
         Ok(Self {
             state: state.clone(),
             flush_every: flush_every.max(1),
-            file: Some(file),
+            file,
             since_flush: 0,
         })
     }
@@ -688,29 +696,15 @@ impl Journal {
     pub fn append(&mut self, record: &Record) -> io::Result<()> {
         let mut bytes = serde_json::to_vec(record).map_err(json_error)?;
         bytes.push(b'\n');
-        let file = match &mut self.file {
-            Some(file) => file,
-            closed => closed.insert(open_append(&self.state, JOURNAL_FILE)?),
-        };
-        ensure_newline(file)?;
-        file.write_all(&bytes)?;
+        ensure_newline(&mut self.file)?;
+        self.file.write_all(&bytes)?;
         self.since_flush = self.since_flush.saturating_add(1);
         if self.since_flush >= self.flush_every {
-            file.sync_all()?;
+            self.file.sync_all()?;
             self.state.sync_dir()?;
             self.since_flush = 0;
         }
         Ok(())
-    }
-
-    pub fn clear(&mut self) -> io::Result<()> {
-        self.file = None;
-        self.since_flush = 0;
-        match self.state.dir.remove_file(JOURNAL_FILE) {
-            Ok(()) => self.state.sync_dir(),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error),
-        }
     }
 }
 
