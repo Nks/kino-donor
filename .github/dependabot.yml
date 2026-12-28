@@ -20,6 +20,16 @@ updates:
       github-actions:
         patterns:
           - "*"
+  - package-ecosystem: nix
+    directory: "/"
+    cooldown:
+      default-days: 7
+    schedule:
+      interval: weekly
+    groups:
+      nix:
+        patterns:
+          - "*"
   # One pull request: the Dockerfile refuses an image whose Rust is not the one in rust-toolchain.toml.
   - package-ecosystem: docker
     directory: "/"

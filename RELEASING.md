@@ -12,9 +12,10 @@
    - `Dockerfile`: FFmpeg. The README names the FFmpeg version too.
    - `.github/workflows/release.yml`: BuildKit (three places) and the SBOM scanner (two places).
    - `.github/workflows/ci.yml`: cargo-deny.
+   - `.github/workflows/nix.yml`: Nix.
    - `tests/image/smoke.sh`: Alpine (three places).
 2. Set the version in `Cargo.toml` and `Cargo.lock`, and add it to `CHANGELOG.md`.
-3. Merge, and wait until CI is green.
+3. Merge, and wait until CI is green. The workflow "Nix" must be green too: start it by hand if it did not run.
 4. Push the tag `vX.Y.Z`. Wait until its workflow has ended before you push another tag.
 
 The workflow builds, signs and publishes the image and writes the release notes. If it fails, use "Re-run failed jobs". Never use "Re-run all jobs" on a finished release: it puts another image behind the same version.
