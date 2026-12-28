@@ -19,7 +19,7 @@ use std::time::{Duration, Instant, SystemTime};
 use kino_donor::catalog::ids::database::Unread;
 use kino_donor::catalog::ids::merge::ProviderIndex;
 use kino_donor::catalog::index::SharedIndex;
-use kino_donor::catalog::scan::{FilmNumbers, RETRY_PASS, ScanCtx, Scanner};
+use kino_donor::catalog::scan::{FilmNumbers, RETRY_PASS, ScanCtx, ScanTrigger, Scanner};
 use kino_donor::catalog::state::{PUBLISH_FILE, StateDir};
 use kino_donor::config::Config;
 use kino_donor::fsroot::Roots;
@@ -184,7 +184,7 @@ struct Pass {
 struct Agent {
     passes: Arc<Mutex<Vec<Pass>>>,
     index: SharedIndex,
-    scanner: Arc<Scanner>,
+    trigger: ScanTrigger,
     stop: Stop,
     thread: Option<JoinHandle<()>>,
 }
@@ -202,7 +202,7 @@ impl Agent {
         let faults = Arc::clone(&library.faults);
         let loaded = Arc::new(Mutex::new(None));
         let forget = Arc::clone(&loaded);
-        let scanner = Arc::new(Scanner::new(ScanCtx {
+        let mut scanner = Scanner::new(ScanCtx {
             roots: Roots::open(&config),
             index: index.clone(),
             state: StateDir::open(&config.state_dir).unwrap(),
@@ -243,14 +243,13 @@ impl Agent {
             end_pass: Box::new(move |_| ended.store(true, Ordering::SeqCst)),
             trigger_distance,
             retry_pass: RETRY_PASS,
-        }));
-        let running = Arc::clone(&scanner);
+        });
         let agent = Self {
             passes,
             index,
-            scanner,
+            trigger: scanner.trigger(),
             stop,
-            thread: Some(thread::spawn(move || running.run())),
+            thread: Some(thread::spawn(move || scanner.run())),
         };
         assert!(
             wait_until(|| first_ended.load(Ordering::SeqCst)),
@@ -597,13 +596,13 @@ fn a_webhook_call_looks_at_folders_and_databases_at_once() {
     let library = Library::new();
     let server = library.server();
     let agent = library.start(|config| config.media_db_check_interval = Duration::ZERO);
-    agent.scanner.look_soon();
+    agent.trigger.look_soon();
     assert!(agent.stays_at(1), "a call without a change started a scan");
     library.write_film("two", 1_048_577);
-    agent.scanner.look_soon();
+    agent.trigger.look_soon();
     assert!(agent.reaches(2), "the new file was not noticed");
     server.add_film("two");
-    agent.scanner.look_soon();
+    agent.trigger.look_soon();
     assert!(agent.reaches(3), "the new entry was not noticed");
     assert!(agent.stays_at(3), "scans go on without a call");
 }
@@ -618,7 +617,7 @@ fn many_webhook_calls_share_one_look_and_the_last_one_counts() {
     });
     fs::write(&library.database, "no database").unwrap();
     let first_call = Instant::now();
-    agent.scanner.look_soon();
+    agent.trigger.look_soon();
     assert!(wait_until(|| lines_with(
         &library.database,
         "cannot be read"
@@ -626,7 +625,7 @@ fn many_webhook_calls_share_one_look_and_the_last_one_counts() {
     library.write_film("two", 1_048_577);
     let until = Instant::now() + Duration::from_secs(4);
     while Instant::now() < until {
-        agent.scanner.look_soon();
+        agent.trigger.look_soon();
         thread::sleep(Duration::from_millis(1));
     }
     assert!(agent.reaches(2), "the last call was lost");
@@ -643,12 +642,12 @@ fn a_change_found_by_a_webhook_call_during_the_distance_is_scanned_at_its_end() 
     let distance = Duration::from_secs(6);
     let agent = library.start_with(distance, |_| {});
     library.write_film("two", 1_048_577);
-    agent.scanner.look_soon();
+    agent.trigger.look_soon();
     assert!(agent.reaches(2), "the first change did not start a scan");
     let second = agent.passes.lock().unwrap()[1].started;
     thread::sleep(Duration::from_millis(100));
     library.write_film("three", 1_048_577);
-    agent.scanner.look_soon();
+    agent.trigger.look_soon();
     thread::sleep(Duration::from_secs(3));
     assert_eq!(agent.passes(), 2, "the change did not wait");
     assert!(agent.reaches(3), "the change was lost");
@@ -742,7 +741,7 @@ fn a_film_that_is_written_for_hours_starts_one_scan_after_its_end() {
     let until = Instant::now() + Duration::from_secs(9);
     while Instant::now() < until {
         film.write_all(b"more").unwrap();
-        agent.scanner.look_soon();
+        agent.trigger.look_soon();
         thread::sleep(Duration::from_millis(50));
     }
     assert_eq!(agent.passes(), 1, "a growing film started scans");

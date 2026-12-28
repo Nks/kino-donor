@@ -495,7 +495,7 @@ fn check_tree(seed: u64) -> Vec<String> {
         (world.random.below(4) == 0, world.random.below(3) == 0)
     };
     let retry = retry && !first_pass;
-    let scanner = scanner(base, &world, &passes, retry);
+    let mut scanner = scanner(base, &world, &passes, retry);
     if !first_pass {
         assert!(scanner.scan_once().completed());
     }

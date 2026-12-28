@@ -14,7 +14,9 @@ use crate::app::App;
 use crate::catalog::ids::database::{MediaDatabase, Unread};
 use crate::catalog::ids::merge::{ProviderIndex, merge};
 use crate::catalog::ids::nfo;
-use crate::catalog::scan::{FilmNumbers, RETRY_PASS, ScanCtx, Scanner, TRIGGER_DISTANCE};
+use crate::catalog::scan::{
+    FilmNumbers, RETRY_PASS, ScanCtx, ScanTrigger, Scanner, TRIGGER_DISTANCE,
+};
 use crate::catalog::state::Publish;
 use crate::config::{Config, is_file_system_root, parse_bool, tmpdir_from_env};
 use crate::fsroot::{MediaRoot, Roots};
@@ -121,8 +123,8 @@ pub fn run() -> ExitCode {
     let scanned = scanned_callback(&shared_heartbeat, &wake_signal, &pool_slot);
     let ids_config = Arc::clone(&app.cfg);
     let media_ids = Arc::new(PassCache::new(move || MediaServerIds::load(&ids_config)));
-    let scanner = Arc::new(make_scanner(&app, &shared_heartbeat, &scanned, &media_ids));
-    let webhook_scanner = Arc::clone(&scanner);
+    let mut scanner = make_scanner(&app, &shared_heartbeat, &scanned, &media_ids);
+    let scan_trigger = scanner.trigger();
     let _scanner_thread = match thread::Builder::new()
         .name("catalog-scanner".to_owned())
         .spawn(move || scanner.run())
@@ -137,7 +139,7 @@ pub fn run() -> ExitCode {
     };
 
     if let Some(listener) = webhook {
-        start_webhook(listener, &app, webhook_scanner);
+        start_webhook(listener, &app, scan_trigger);
     }
 
     let can_serve_app = Arc::clone(&app);
@@ -232,14 +234,14 @@ fn start_isolation(
         })
 }
 
-fn start_webhook(listener: TcpListener, app: &Arc<App>, scanner: Arc<Scanner>) {
+fn start_webhook(listener: TcpListener, app: &Arc<App>, scan: ScanTrigger) {
     let app = Arc::clone(app);
     let served = thread::Builder::new()
         .name("webhook".to_owned())
         .spawn(move || {
             if let Some(hook) = &app.cfg.webhook {
                 log::info!("Webhook calls are accepted on port {}", hook.port);
-                webhook::serve(&listener, &hook.token, || scanner.look_soon());
+                webhook::serve(&listener, &hook.token, || scan.look_soon());
             }
         });
     if let Err(error) = served {
@@ -1000,7 +1002,7 @@ mod tests {
         }));
         let scanned: Arc<ScannedCallback> = Arc::new(|| {});
         let heartbeat = Arc::new(SharedHeartbeat::new());
-        let scanner = make_scanner(&app, &heartbeat, &scanned, &media_ids);
+        let mut scanner = make_scanner(&app, &heartbeat, &scanned, &media_ids);
         let list = path("state").join(crate::catalog::state::PUBLISH_FILE);
         for (load, number) in [
             (Ok("tt0000001"), "tt0000001"),

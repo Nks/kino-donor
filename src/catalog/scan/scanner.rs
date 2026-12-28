@@ -2,8 +2,8 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use log::{info, warn};
@@ -145,9 +145,23 @@ struct ScannerState {
 
 pub struct Scanner {
     ctx: ScanCtx,
-    state: Mutex<ScannerState>,
-    databases: Mutex<DatabaseWatch>,
-    look_wanted: AtomicBool,
+    state: ScannerState,
+    databases: DatabaseWatch,
+    trigger: ScanTrigger,
+}
+
+#[derive(Clone)]
+pub struct ScanTrigger {
+    look_wanted: Arc<AtomicBool>,
+    stop: Stop,
+}
+
+impl ScanTrigger {
+    pub fn look_soon(&self) {
+        if !self.look_wanted.swap(true, Ordering::SeqCst) {
+            self.stop.wake();
+        }
+    }
 }
 
 #[derive(Default)]
@@ -444,26 +458,27 @@ impl Scanner {
             ctx.index.store(index);
         }
         Self {
-            databases: Mutex::new(DatabaseWatch::new(&ctx.config)),
+            databases: DatabaseWatch::new(&ctx.config),
+            trigger: ScanTrigger {
+                look_wanted: Arc::default(),
+                stop: ctx.stop.clone(),
+            },
             ctx,
-            state: Mutex::new(state),
-            look_wanted: AtomicBool::new(false),
+            state,
         }
     }
 
-    pub fn look_soon(&self) {
-        if !self.look_wanted.swap(true, Ordering::SeqCst) {
-            self.ctx.stop.wake();
-        }
+    pub fn trigger(&self) -> ScanTrigger {
+        self.trigger.clone()
     }
 
-    pub fn scan_once(&self) -> ScanSummary {
+    pub fn scan_once(&mut self) -> ScanSummary {
         if self.ctx.stop.is_set() {
             return ScanSummary::default().ended(PassEnd::Aborted);
         }
         let started = Instant::now();
-        lock(&self.databases).begin_pass();
-        let summary = self.run_pass(|pass| self.scan_library(pass));
+        self.databases.begin_pass();
+        let summary = self.run_pass(Self::scan_library);
         if summary.completed() {
             if summary.excluded_dirs > 0 {
                 info!(
@@ -483,7 +498,7 @@ impl Scanner {
                 started.elapsed().as_secs_f64()
             );
             let not_opened = summary.scan_errors;
-            let not_probed = lock(&self.state).failed.len();
+            let not_probed = self.state.failed.len();
             if not_opened > 0 {
                 line += &format!(
                     "; files and folders that could not be opened: {not_opened} \
@@ -505,29 +520,24 @@ impl Scanner {
         summary
     }
 
-    fn run_pass(&self, work: impl FnOnce(Pass) -> ScanSummary) -> ScanSummary {
+    fn run_pass(&mut self, work: impl FnOnce(&mut Self, Pass) -> ScanSummary) -> ScanSummary {
         (self.ctx.begin_pass)();
-        let summary = work(Pass {
+        let pass = Pass {
             journal_map: self.ctx.state.load_journal(),
             ..Pass::default()
-        });
+        };
+        let summary = work(self, pass);
         (self.ctx.end_pass)(summary.completed());
         summary
     }
 
-    fn scan_library(&self, mut pass: Pass) -> ScanSummary {
+    fn scan_library(&mut self, mut pass: Pass) -> ScanSummary {
         let had_catalog = self.ctx.index.is_ready();
         let previous_index = self.ctx.index.load();
         let env_rules = parse_env(&self.ctx.config.exclude_dirs);
-        let (mut read_kinds, completed, rules_checked) = {
-            let mut guard = lock(&self.state);
-            guard.first_scan.get_or_insert_with(Instant::now);
-            (
-                guard.read_kinds.clone(),
-                guard.completed,
-                guard.rules_checked,
-            )
-        };
+        self.state.first_scan.get_or_insert_with(Instant::now);
+        let completed = self.state.completed;
+        let mut read_kinds = self.state.read_kinds.clone();
         let mut dirs: HashMap<String, i64> = HashMap::new();
         let mut recent = HashMap::new();
         let mut plan = CatalogPlan::new(&self.ctx.state);
@@ -535,7 +545,7 @@ impl Scanner {
         let mut missed = Vec::new();
         let mut unopened = Vec::new();
         let mut unmatched =
-            (!rules_checked).then(|| UnmatchedRules::new(&self.ctx.config.exclude_dirs));
+            (!self.state.rules_checked).then(|| UnmatchedRules::new(&self.ctx.config.exclude_dirs));
 
         for kind in Kind::ALL {
             let root = self.ctx.roots.get(kind);
@@ -693,18 +703,17 @@ impl Scanner {
                 return pass.summary.ended(PassEnd::Aborted);
             }
         }
-        let unsaved = {
-            let mut guard = lock(&self.state);
-            guard.lost = std::mem::take(&mut pass.lost);
-            guard.saved_dirs != dirs
-        };
-        if unsaved && let Err(error) = self.ctx.state.save_dirs(&dirs) {
+        self.state.lost = std::mem::take(&mut pass.lost);
+        if self.state.saved_dirs != dirs
+            && let Err(error) = self.ctx.state.save_dirs(&dirs)
+        {
             warn!("cannot save the scanned folders: {error}");
             return pass.summary.ended(PassEnd::NotSaved);
         }
         let changed_meanwhile = !completed && changed;
-        let had = (previous_index.len(), had_catalog);
-        let summary = self.finish_pass(pass, plan, had, changed_meanwhile, |state| {
+        let previous_len = previous_index.len();
+        let finished = plan.finish(previous_len, had_catalog);
+        let summary = self.finish_pass(pass, finished, previous_len, changed_meanwhile, |state| {
             state.saved_dirs = dirs;
             state.recent = recent;
             state.read_kinds = read_kinds;
@@ -714,7 +723,7 @@ impl Scanner {
             && summary.roots_failed.is_empty()
             && let Some(rules) = unmatched
         {
-            lock(&self.state).rules_checked = true;
+            self.state.rules_checked = true;
             if let Some(warning) = rules.warning() {
                 warn!("{warning}");
             }
@@ -722,7 +731,7 @@ impl Scanner {
         summary
     }
 
-    pub fn retry_failed_probes(&self) -> ScanSummary {
+    pub fn retry_failed_probes(&mut self) -> ScanSummary {
         if self.ctx.stop.is_set() {
             return ScanSummary::default().ended(PassEnd::Aborted);
         }
@@ -730,10 +739,10 @@ impl Scanner {
         if self.failed_due_instant().is_none_or(|due| due > started) {
             return ScanSummary::default();
         }
-        self.run_pass(|pass| self.retry_files(pass, started))
+        self.run_pass(|scanner, pass| scanner.retry_files(pass, started))
     }
 
-    fn retry_files(&self, mut pass: Pass, started: Instant) -> ScanSummary {
+    fn retry_files(&mut self, mut pass: Pass, started: Instant) -> ScanSummary {
         let had_catalog = self.ctx.index.is_ready();
         let previous_index = self.ctx.index.load();
         let env_rules = parse_env(&self.ctx.config.exclude_dirs);
@@ -741,7 +750,7 @@ impl Scanner {
         let mut unopened = Vec::new();
         let mut plan = CatalogPlan::new(&self.ctx.state);
         for kind in Kind::ALL {
-            if !lock(&self.state).read_kinds.contains(&kind) {
+            if !self.state.read_kinds.contains(&kind) {
                 pass.set_aside_journaled(kind);
             }
         }
@@ -753,7 +762,7 @@ impl Scanner {
                 continue;
             }
             let key = (*kind, (*rel).to_owned());
-            let known = lock(&self.state).failed.get(&key).copied();
+            let known = self.state.failed.get(&key).copied();
             let film = known.unwrap_or(FailedFilm {
                 at: started,
                 wait: Duration::ZERO,
@@ -824,9 +833,10 @@ impl Scanner {
                 return pass.summary.ended(PassEnd::Aborted);
             }
         }
-        lock(&self.state).lost.extend(pass.lost.drain());
-        let had = (previous_index.len(), had_catalog);
-        self.finish_pass(pass, plan, had, false, |state| {
+        self.state.lost.extend(pass.lost.drain());
+        let previous_len = previous_index.len();
+        let finished = plan.finish(previous_len, had_catalog);
+        self.finish_pass(pass, finished, previous_len, false, |state| {
             for key in locked_dirs {
                 state.saved_dirs.insert(key, UNREADABLE_MTIME);
             }
@@ -834,14 +844,14 @@ impl Scanner {
     }
 
     fn finish_pass(
-        &self,
+        &mut self,
         mut pass: Pass,
-        plan: CatalogPlan<'_>,
-        (previous_len, had_catalog): (usize, bool),
+        finished: std::io::Result<Option<Index>>,
+        previous_len: usize,
         changed_meanwhile: bool,
         update: impl FnOnce(&mut ScannerState),
     ) -> ScanSummary {
-        let finished = match plan.finish(previous_len, had_catalog) {
+        let finished = match finished {
             Ok(finished) => finished,
             Err(error) => {
                 warn!("cannot save the catalog: {error}");
@@ -853,11 +863,8 @@ impl Scanner {
         if let Some(index) = finished {
             self.ctx.index.store(index);
         }
-        {
-            let mut guard = lock(&self.state);
-            guard.failed = pass.take_failed(self.ctx.config.probe_fail_retry);
-            update(&mut guard);
-        }
+        self.state.failed = pass.take_failed(self.ctx.config.probe_fail_retry);
+        update(&mut self.state);
         if (pass.journal.is_some() || !pass.journal_map.is_empty() || pass.set_aside_grew)
             && let Some(journal) = self.open_journal(&mut pass)
         {
@@ -968,15 +975,19 @@ impl Scanner {
         pass.journal.as_ref()
     }
 
-    fn failed_film_changed(&self) -> bool {
+    fn failed_film_changed(&mut self) -> bool {
         let index = self.ctx.index.load();
-        let mut state = lock(&self.state);
         let mut found = false;
         for kind in Kind::ALL {
             let Some(root) = self.ctx.roots.get(kind) else {
                 continue;
             };
-            for ((_, rel), film) in state.failed.iter_mut().filter(|((of, _), _)| *of == kind) {
+            for ((_, rel), film) in self
+                .state
+                .failed
+                .iter_mut()
+                .filter(|((of, _), _)| *of == kind)
+            {
                 let (Some(entry), Ok(metadata)) = (index.get(kind, rel), root.dir().metadata(rel))
                 else {
                     continue;
@@ -991,7 +1002,7 @@ impl Scanner {
     }
 
     pub fn mtime_changed(&self) -> bool {
-        self.dirs_changed(&lock(&self.state).saved_dirs)
+        self.dirs_changed(&self.state.saved_dirs)
     }
 
     fn dirs_changed(&self, dirs: &HashMap<String, i64>) -> bool {
@@ -1014,7 +1025,7 @@ impl Scanner {
         })
     }
 
-    pub fn run(&self) {
+    pub fn run(&mut self) {
         if self.ctx.stop.is_set() {
             return;
         }
@@ -1049,7 +1060,8 @@ impl Scanner {
                 return;
             }
             let (action, wait) = action_wait(&schedule, Instant::now());
-            let wanted = || schedule.look.is_none() && self.look_wanted.load(Ordering::SeqCst);
+            let wanted =
+                || schedule.look.is_none() && self.trigger.look_wanted.load(Ordering::SeqCst);
             if self.ctx.stop.wait_or(wait, wanted) {
                 return;
             }
@@ -1083,11 +1095,9 @@ impl Scanner {
                     }
                 }
                 ScanAction::LibraryCheck => {
-                    let changed = {
-                        let state = lock(&self.state);
-                        let mut missing = missing.iter();
-                        missing.any(|kind| self.library_changed(*kind, &state.saved_dirs))
-                    };
+                    let changed = missing
+                        .iter()
+                        .any(|kind| self.library_changed(*kind, &self.state.saved_dirs));
                     let finished = Instant::now();
                     schedule.library_check = Some(finished + schedule.write_base);
                     if changed {
@@ -1095,7 +1105,7 @@ impl Scanner {
                     }
                 }
                 ScanAction::DatabaseCheck => {
-                    let changed = lock(&self.databases).changed();
+                    let changed = self.databases.changed();
                     let finished = Instant::now();
                     schedule.database_check = self.next_database_check(finished);
                     if changed {
@@ -1111,8 +1121,8 @@ impl Scanner {
                     }
                 }
                 ScanAction::Look => {
-                    self.look_wanted.store(false, Ordering::SeqCst);
-                    let changed = self.mtime_changed() || lock(&self.databases).changed();
+                    self.trigger.look_wanted.store(false, Ordering::SeqCst);
+                    let changed = self.mtime_changed() || self.databases.changed();
                     let finished = Instant::now();
                     schedule.look = None;
                     schedule.look_from = finished + self.ctx.trigger_distance / LOOKS_PER_TRIGGER;
@@ -1139,18 +1149,18 @@ impl Scanner {
 
     fn next_database_check(&self, now: Instant) -> Option<Instant> {
         let interval = self.ctx.config.media_db_check_interval;
-        let watched = !interval.is_zero() && !lock(&self.databases).is_empty();
+        let watched = !interval.is_zero() && !self.databases.is_empty();
         watched.then(|| now + interval)
     }
 
     fn next_copy_check(&self, now: Instant) -> Option<Instant> {
-        let copying = !lock(&self.state).recent.is_empty();
+        let copying = !self.state.recent.is_empty();
         copying.then(|| now + self.ctx.trigger_distance)
     }
 
-    fn copy_ended(&self) -> bool {
+    fn copy_ended(&mut self) -> bool {
         let mut ended = false;
-        lock(&self.state).recent.retain(|(kind, rel), film| {
+        self.state.recent.retain(|(kind, rel), film| {
             let root = self.ctx.roots.get(*kind);
             let Some(metadata) = root.and_then(|root| root.dir().metadata(rel).ok()) else {
                 return written_lately(film.seen);
@@ -1164,7 +1174,7 @@ impl Scanner {
         ended
     }
 
-    fn after_full(&self, schedule: &mut Schedule, summary: &ScanSummary, finished: Instant) {
+    fn after_full(&mut self, schedule: &mut Schedule, summary: &ScanSummary, finished: Instant) {
         schedule.full_pass = finished
             + if summary.changed_meanwhile() {
                 log_early_rescan();
@@ -1176,12 +1186,12 @@ impl Scanner {
             };
         schedule.library_check = None;
         if summary.completed() && !summary.roots_failed.is_empty() {
-            let since = lock(&self.state).lost.values().min().copied();
+            let since = self.state.lost.values().min().copied();
             let grace_end = since.and_then(|at| at.checked_add(self.ctx.config.root_missing_grace));
             schedule.library_missing(finished, grace_end);
         }
         schedule.copy_check = self.next_copy_check(finished);
-        let lost = lock(&self.databases).lost(&summary.unread_databases);
+        let lost = self.databases.lost(&summary.unread_databases);
         schedule.numbers_wait = lost.map(|database| {
             let wait = match schedule.numbers_wait {
                 Some(wait) => (wait * 2).min(self.ctx.config.rescan_interval),
@@ -1225,7 +1235,7 @@ impl Scanner {
     }
 
     fn set_aside(&self, pass: &mut Pass, previous_index: &Index, kind: Kind) {
-        let first_scan = lock(&self.state).first_scan;
+        let first_scan = self.state.first_scan;
         let in_grace =
             first_scan.is_none_or(|at| at.elapsed() < self.ctx.config.root_missing_grace);
         if in_grace {
@@ -1286,11 +1296,10 @@ impl Scanner {
         mut films: Vec<&'f Film<'i>>,
     ) -> (Vec<&'f Film<'i>>, usize) {
         let now = *pass.loss_seen.get_or_insert_with(Instant::now);
-        let state = lock(&self.state);
         let mut newly_lost = 0;
         films.retain(|(kind, rel, _)| {
             let film = (*kind, rel.to_string());
-            let known = state.lost.get(&film).copied();
+            let known = self.state.lost.get(&film).copied();
             let since = known.unwrap_or(now);
             let stays = since.elapsed() < self.ctx.config.root_missing_grace;
             if stays {
@@ -1397,7 +1406,7 @@ impl Scanner {
     fn carry_failed(&self, pass: &mut Pass, record: &Record) {
         if let ProbeOutcome::Failed { at_unix } = &record.probe {
             let key = (record.kind, record.path.clone());
-            let known = lock(&self.state).failed.get(&key).copied();
+            let known = self.state.failed.get(&key).copied();
             match known {
                 Some(at) => {
                     pass.failed.insert(key, at);
@@ -1443,13 +1452,12 @@ impl Scanner {
     }
 
     fn last_wait(&self, film: &(Kind, String)) -> Duration {
-        let last = lock(&self.state).failed.get(film).map(|film| film.wait);
+        let last = self.state.failed.get(film).map(|film| film.wait);
         last.unwrap_or(self.ctx.config.probe_fail_retry)
     }
 
     fn failed_due_instant(&self) -> Option<Instant> {
-        let guard = lock(&self.state);
-        guard.failed.values().map(FailedFilm::due).min()
+        self.state.failed.values().map(FailedFilm::due).min()
     }
 }
 
@@ -1488,10 +1496,4 @@ fn saved_attempt(at_unix: u64, retry: Duration) -> Instant {
         .saturating_sub(Duration::from_secs(at_unix));
     let now = Instant::now();
     now.checked_sub(since.min(retry)).unwrap_or(now)
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
