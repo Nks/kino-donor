@@ -9,10 +9,6 @@ pub mod hub;
 pub mod isolation;
 pub mod landlock;
 pub mod logging;
-#[expect(
-    clippy::disallowed_methods,
-    reason = "media::sandbox starts the child processes"
-)]
 pub mod media;
 pub mod relay;
 pub mod run;

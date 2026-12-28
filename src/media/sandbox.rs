@@ -1,3 +1,5 @@
+#![expect(clippy::disallowed_methods, reason = "the child processes start here")]
+
 use std::convert::Infallible;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
