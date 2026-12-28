@@ -177,7 +177,7 @@ impl MediaDatabase {
             Err(ChildError::OutputTooLarge) => return Err(Unread::TooLarge),
             Err(ChildError::Timeout | ChildError::Stopped) => return Err(Unread::TooSlow),
         };
-        if output.status_ok {
+        if output.status.success() {
             return output.stdout;
         }
         log::debug!("{}: {}", path.display(), output.why_it_failed());

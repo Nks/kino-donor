@@ -132,7 +132,7 @@ pub fn probe(cfg: &Config, stop: &Stop, input: File) -> ProbeOutcome {
         },
     };
     let reason = match sandbox::run(&slot, spec, cfg.landlock, &|| false) {
-        Ok(output) if output.status_ok => match parse(&output.stdout) {
+        Ok(output) if output.status.success() => match parse(&output.stdout) {
             Ok(meta) => return ProbeOutcome::Ok(meta),
             Err(ProbeError) => Some("its answer cannot be read".to_owned()),
         },

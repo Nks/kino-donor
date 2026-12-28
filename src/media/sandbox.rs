@@ -59,7 +59,6 @@ pub struct ChildSpec<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChildOutput<T = Vec<u8>> {
     pub status: ExitStatus,
-    pub status_ok: bool,
     pub set_up_failed: bool,
     pub stdout: T,
     pub stderr_tail: String,
@@ -285,7 +284,6 @@ fn start<T: Send + 'static>(
     let set_up_error = stderr_tail.strip_suffix(&format!("{mark}\n"));
     Ok(ChildOutput {
         status,
-        status_ok: status.success(),
         set_up_failed: set_up_error.is_some(),
         stdout,
         stderr_tail: set_up_error.unwrap_or(&stderr_tail).to_owned(),

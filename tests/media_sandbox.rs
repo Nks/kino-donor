@@ -172,7 +172,7 @@ fn assert_direct_allowed(script: &str) {
 
 fn assert_denied(output: &ChildOutput) {
     assert!(
-        output.status_ok,
+        output.status.success(),
         "expected caged run to complete: {output:?}"
     );
     let text = stdout_text(output);
@@ -191,7 +191,7 @@ fn python_attempt(body: &str) -> String {
 
 fn assert_epperm(output: &ChildOutput) {
     assert!(
-        output.status_ok,
+        output.status.success(),
         "expected caged run to complete: {output:?}"
     );
     let text = stdout_text(output);
@@ -325,7 +325,7 @@ fn stdin_carries_input_file() {
         Limits::default(),
     )
     .expect("run");
-    assert!(output.status_ok);
+    assert!(output.status.success());
     assert_eq!(output.stdout, b"hello\n");
 }
 
@@ -341,7 +341,7 @@ fn nonzero_exit_is_not_an_error() {
         Limits::default(),
     )
     .expect("run");
-    assert!(!output.status_ok);
+    assert!(!output.status.success());
 }
 
 #[test]
@@ -356,7 +356,7 @@ fn missing_program_reports_failure() {
         Limits::default(),
     )
     .expect("run");
-    assert!(!output.status_ok);
+    assert!(!output.status.success());
 }
 
 #[test]
@@ -374,7 +374,7 @@ fn environment_is_empty() {
         Limits::default(),
     )
     .expect("run");
-    assert!(output.status_ok);
+    assert!(output.status.success());
     assert_eq!(output.stdout, b"unset\n");
 }
 
@@ -419,7 +419,7 @@ fn oom_score_adj_is_1000_in_child() {
         LandlockMode::Off,
     )
     .expect("run");
-    assert!(output.status_ok, "caged run failed: {output:?}");
+    assert!(output.status.success(), "caged run failed: {output:?}");
     assert_eq!(stdout_text(&output).trim(), "1000");
 }
 
@@ -457,7 +457,7 @@ fn oom_score_adj_is_1000_under_the_policy_of_the_agent() {
         LandlockMode::Off,
     )
     .expect("run");
-    assert!(output.status_ok, "caged run failed: {output:?}");
+    assert!(output.status.success(), "caged run failed: {output:?}");
     assert_eq!(stdout_text(&output).trim(), "1000");
 }
 
@@ -493,7 +493,10 @@ fn a_failed_set_up_has_an_exit_code_of_its_own() {
     let (_dir, input) = write_input(b"");
     let missing = Path::new("/nonexistent-kd-program");
     let output = run_mode(missing, &[], input, LandlockMode::Auto).unwrap();
-    assert!(output.set_up_failed && !output.status_ok, "{output:?}");
+    assert!(
+        output.set_up_failed && !output.status.success(),
+        "{output:?}"
+    );
     assert!(output.stderr_tail.starts_with("sandbox-exec: "));
     assert_eq!(output.stderr_tail.lines().count(), 1, "{output:?}");
     for (script, said) in [
@@ -510,7 +513,10 @@ fn a_failed_set_up_has_an_exit_code_of_its_own() {
         let (_dir, input) = write_input(b"");
         let shell = Path::new("/bin/sh");
         let output = run_mode(shell, &["-c", script], input, LandlockMode::Off).unwrap();
-        assert!(!output.set_up_failed && !output.status_ok, "{output:?}");
+        assert!(
+            !output.set_up_failed && !output.status.success(),
+            "{output:?}"
+        );
         assert!(output.stderr_tail.contains(said), "{output:?}");
         assert!(!output.stderr_tail.contains("--failure-mark"), "{output:?}");
     }
@@ -816,7 +822,7 @@ fn memory_limit_blocks_large_allocation() {
         },
     )
     .expect("tight run");
-    assert!(!tight.status_ok);
+    assert!(!tight.status.success());
     let (_dir, input) = write_input(b"");
     let loose = run_child(
         Path::new("/usr/bin/python3"),
@@ -830,7 +836,7 @@ fn memory_limit_blocks_large_allocation() {
         },
     )
     .expect("loose run");
-    assert!(loose.status_ok);
+    assert!(loose.status.success());
 }
 
 #[test]
@@ -1007,7 +1013,7 @@ fn fork_allowed_without_cage() {
 fn kill_parent_denied_inside_cage() {
     let output = run_python(KILL_PARENT, LandlockMode::Auto);
     assert!(
-        output.status_ok,
+        output.status.success(),
         "expected caged run to survive the kill attempt: {output:?}"
     );
     assert!(stdout_text(&output).contains("BLOCKED"));
@@ -1051,7 +1057,7 @@ fn no_zombie_children_remain() {
         Limits::default(),
     )
     .expect("run");
-    assert!(output.status_ok);
+    assert!(output.status.success());
     for _ in 0..40 {
         if zombie_children().is_empty() {
             return;
@@ -1111,7 +1117,7 @@ fn writes_into_out_dir() {
         LandlockMode::Auto,
     )
     .expect("run");
-    assert!(output.status_ok);
+    assert!(output.status.success());
     assert_eq!(std::fs::read(out.path().join("out.txt")).unwrap(), b"hi\n");
 }
 
@@ -1323,7 +1329,7 @@ fn prlimit_on_self_works_inside_cage() {
     );
     assert_direct_allowed(&script);
     let output = run_python(&script, LandlockMode::Off);
-    assert!(output.status_ok, "expected caged run: {output:?}");
+    assert!(output.status.success(), "expected caged run: {output:?}");
     let text = stdout_text(&output);
     assert!(text.contains("ALLOWED"), "expected ALLOWED, got: {text}");
     assert!(!text.contains("EPERM"), "unexpected EPERM: {text}");
@@ -1496,7 +1502,7 @@ fn threads_work_inside_cage() {
     );
     assert_direct_allowed(&script);
     let output = run_python(&script, LandlockMode::Off);
-    assert!(output.status_ok, "expected caged run: {output:?}");
+    assert!(output.status.success(), "expected caged run: {output:?}");
     let text = stdout_text(&output);
     assert!(text.contains("ALLOWED"), "expected ALLOWED, got: {text}");
     assert!(!text.contains("BLOCKED"), "unexpected BLOCKED: {text}");
@@ -1545,7 +1551,7 @@ fn ffprobe_reads_supported_formats_inside_cage() {
     ] {
         let path = generate_video(dir.path(), name, codec);
         let output = run_ffprobe(&path);
-        assert!(output.status_ok, "ffprobe {name}: {output:?}");
+        assert!(output.status.success(), "ffprobe {name}: {output:?}");
         assert!(
             String::from_utf8_lossy(&output.stdout).contains("\"streams\""),
             "ffprobe {name} returned no streams"
@@ -1554,7 +1560,7 @@ fn ffprobe_reads_supported_formats_inside_cage() {
     let broken = dir.path().join("broken.bin");
     std::fs::write(&broken, b"not a media file").unwrap();
     let output = run_ffprobe(&broken);
-    assert!(!output.status_ok, "broken input unexpectedly probed");
+    assert!(!output.status.success(), "broken input unexpectedly probed");
     assert!(
         output.stderr_tail.contains("Invalid data"),
         "unexpected broken-input error: {output:?}"
@@ -1612,7 +1618,7 @@ fn ffmpeg_writes_subtitle_formats_inside_cage() {
             ],
             &output_path,
         );
-        assert!(output.status_ok, "ffmpeg {input:?}: {output:?}");
+        assert!(output.status.success(), "ffmpeg {input:?}: {output:?}");
         let converted = std::fs::read_to_string(&output_path).unwrap();
         assert!(
             converted.contains("KD-CAGE"),
@@ -1643,7 +1649,10 @@ fn ffmpeg_writes_subtitle_formats_inside_cage() {
         ],
         &output_path,
     );
-    assert!(!output.status_ok, "broken input unexpectedly converted");
+    assert!(
+        !output.status.success(),
+        "broken input unexpectedly converted"
+    );
     assert!(
         output.stderr_tail.contains("Invalid data"),
         "unexpected broken-input error: {output:?}"
@@ -1655,8 +1664,8 @@ fn landlock_require_matches_kernel_support() {
     let (_dir, input) = write_input(b"");
     let output = run_mode(Path::new("/bin/true"), &[], input, LandlockMode::Require).expect("run");
     if landlock_require_available() {
-        assert!(output.status_ok);
+        assert!(output.status.success());
     } else {
-        assert!(!output.status_ok);
+        assert!(!output.status.success());
     }
 }

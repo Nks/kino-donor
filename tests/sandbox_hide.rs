@@ -80,7 +80,7 @@ except Exception:
         LandlockMode::Off,
     )
     .expect("run");
-    assert!(output.status_ok, "caged run failed: {output:?}");
+    assert!(output.status.success(), "caged run failed: {output:?}");
     let text = String::from_utf8_lossy(&output.stdout);
     assert!(text.contains("BLOCKED"), "expected BLOCKED: {text}");
     assert!(!text.contains("ALLOWED"), "unexpected ALLOWED: {text}");

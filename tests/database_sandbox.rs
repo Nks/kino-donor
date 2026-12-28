@@ -98,7 +98,7 @@ fn the_reader_can_open_only_its_database_and_no_socket() {
     };
     let database = folder.path().canonicalize().unwrap().join("server.db");
     let output = run_reader(&database, attempts(folder.path()), mode, read_all).unwrap();
-    assert!(output.status_ok, "{output:?}");
+    assert!(output.status.success(), "{output:?}");
     let by_landlock = if has_landlock { "BLOCKED" } else { "ALLOWED" };
     let expected = [
         ("server.db", "ALLOWED"),
@@ -129,7 +129,7 @@ fn a_media_tool_gets_no_right_that_only_the_reader_needs() {
     let slot = media_slot(&|| false, None).unwrap();
     let mode = LandlockMode::Auto;
     let output = run(&slot, attempts(folder.path()), mode, &|| false).unwrap();
-    assert!(output.status_ok, "{output:?}");
+    assert!(output.status.success(), "{output:?}");
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(text.contains("lock BLOCKED\n"), "{text}");
     if !landlock::skip_requested() {

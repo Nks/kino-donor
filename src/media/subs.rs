@@ -708,7 +708,7 @@ fn run_tool(
         Err(tool.not_started.into())
     };
     let (failure, stderr) = match result {
-        Ok(output) if output.status_ok => return Ok((output, cost)),
+        Ok(output) if output.status.success() => return Ok((output, cost)),
         Ok(output) if output.set_up_failed => return not_started(&output.stderr_tail),
         Ok(output) => (tool.failed, output.why_it_failed()),
         Err(ChildError::Stopped) => return Err(Ended::Stopped),
