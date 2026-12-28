@@ -196,6 +196,9 @@ if ! image_user=$(docker_cmd image inspect --format '{{.Config.User}}' "$image")
 fi
 [ "$image_user" = "65532:65532" ] || fail "expected USER 65532:65532, got $image_user"
 
+docker_cmd image inspect --format '{{json .Config.Env}}' "$image" | grep -qF '"MALLOC_TRIM_THRESHOLD_=131072"' ||
+  fail "the image does not make glibc give freed memory back"
+
 if ! image_shell=$(docker_cmd image inspect --format '{{json .Config.Shell}}' "$image"); then
   fail "could not inspect the image shell"
 fi

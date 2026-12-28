@@ -147,6 +147,10 @@ COPY --from=ffmpeg /usr/local/share/licenses/ffmpeg/ /licenses/ffmpeg/
 COPY --from=rust /licenses/ /licenses/
 COPY --from=rootfs /out/ /
 
+# With a fixed value glibc gives freed memory back. By default it raises the value after each large
+# block, such as the index of a media database, and then keeps tens of MB.
+ENV MALLOC_TRIM_THRESHOLD_=131072
+
 USER 65532:65532
 ENTRYPOINT ["/kino-donor"]
 CMD ["run"]
