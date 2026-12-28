@@ -86,7 +86,7 @@ Mount the folder, not the single file: the server keeps its newest entries in a 
 - Accents must be stored in the same way. A name from a Mac can look the same as your rule and still be another one. Copy the name from the output of `scan`.
 - A `.kinoignore` that cannot be used hides its whole folder. The reason is in the log. Common reasons: it cannot be read, it is UTF-16, it is larger than 256 KB, it has more than 1,000 rules, or a rule is longer than 1,024 characters.
 
-Never published: files smaller than 1 MiB, hidden files, samples, extras and trailers, system folders, links that leave the library, and all files other than mkv, mp4, m4v, avi, ts, webm and mov. `scan` gives the reason for each file.
+Never published: files smaller than 1 MiB, hidden files, samples, extras and trailers, system folders, links that leave the library or lead to a file without a film name, and all files other than mkv, mp4, m4v, avi, ts, webm and mov. `scan` gives the reason for each file.
 
 A rule in `EXCLUDE_DIRS` that matches nothing hides nothing. `scan` names such rules at its end. The log names them once, after the first scan in which no library is missing. Common reasons:
 

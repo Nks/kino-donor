@@ -25,7 +25,7 @@ use crate::config::Config;
 use crate::fsroot::{FsError, MediaRoot, Roots, canonical_relative};
 use crate::shutdown::Stop;
 use crate::time::unix_now;
-use crate::types::{Kind, ProbeOutcome, ProviderIds};
+use crate::types::{Kind, ProbeOutcome, ProviderIds, is_video_name};
 
 pub const TRIGGER_DISTANCE: Duration = Duration::from_secs(300);
 pub const RETRY_PASS: Duration = Duration::from_secs(60);
@@ -262,7 +262,7 @@ impl<'a> LateCheck<'a> {
         let path = Path::new(rel);
         match canonical_relative(root, rel) {
             Ok(resolved) => {
-                if resolved != rel && self.hides(&resolved, size) {
+                if resolved != rel && (!is_video_name(&resolved) || self.hides(&resolved, size)) {
                     return LateState::Hidden;
                 }
                 LateState::Present

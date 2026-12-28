@@ -346,7 +346,7 @@ fn handle_symlink(
         state.exclude(child_path, "link to a folder");
         return;
     }
-    if !is_video_name(name) || !target_metadata.file_type().is_file() {
+    if !is_video_name(name) || !is_video_name(&resolved) || !target_metadata.file_type().is_file() {
         state.exclude(child_path, "not a video file");
         return;
     }

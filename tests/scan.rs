@@ -3470,6 +3470,25 @@ fn link_to_a_name_that_no_request_can_ask_for_is_not_listed() {
     assert_eq!(published_paths(&state_path), vec!["c.mkv", "good.mkv"]);
 }
 
+#[test]
+fn link_to_a_file_without_a_film_name_is_not_listed() {
+    let (_temp, movies, tv, state_path) = fixture();
+    let link = movies.join("film.mkv");
+    write_sparse(&movies.join("real.mkv"), BIG);
+    std::os::unix::fs::symlink("real.mkv", &link).unwrap();
+    let (mut scanner, _counters, _stop) =
+        build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
+    assert!(scanner.scan_once().published());
+    assert_eq!(published_paths(&state_path), vec!["film.mkv", "real.mkv"]);
+    std::fs::rename(movies.join("real.mkv"), movies.join("data.bin")).unwrap();
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink("data.bin", &link).unwrap();
+    write_sparse(&movies.join("other.mkv"), BIG);
+    let summary = scanner.scan_once();
+    assert!(summary.published() && summary.roots_failed.is_empty());
+    assert_eq!(published_paths(&state_path), vec!["other.mkv"]);
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn folder_with_a_very_old_date_does_not_look_unreadable() {
