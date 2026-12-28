@@ -240,21 +240,12 @@ fn journal_and_dirs_survive_restart_and_clear() {
     assert!(journal.load().is_empty());
     assert!(!state.path.join(JOURNAL_FILE).exists());
 
-    let entries = vec![("one".to_owned(), 10_i64), ("two".to_owned(), 20_i64)];
-    state.save_dirs(&entries).unwrap();
-    assert_eq!(state.load_dirs().get("one"), Some(&10));
-    state.save_dirs(entries.clone()).unwrap();
-    assert_eq!(state.load_dirs().get("one"), Some(&10));
-    let map = HashMap::from([("three".to_owned(), 30_i64)]);
-    state.save_dirs(&map).unwrap();
-    assert_eq!(state.load_dirs(), map);
-    state.save_dirs(map.clone()).unwrap();
-    assert_eq!(state.load_dirs(), map);
-    let borrowed = vec![("four", 40_i64)];
-    state.save_dirs(&borrowed).unwrap();
-    assert_eq!(state.load_dirs().get("four"), Some(&40));
-    state.save_dirs(borrowed).unwrap();
-    assert_eq!(state.load_dirs().get("four"), Some(&40));
+    let mut dirs = HashMap::from([("one".to_owned(), 10_i64), ("a \"b\"".to_owned(), -20_i64)]);
+    state.save_dirs(&dirs).unwrap();
+    assert_eq!(state.load_dirs(), dirs);
+    dirs.remove("one");
+    state.save_dirs(&dirs).unwrap();
+    assert_eq!(state.load_dirs(), dirs);
 }
 
 #[test]

@@ -8,7 +8,7 @@ use cap_std::fs::Metadata;
 
 use crate::app::App;
 use crate::catalog::ignore::PathCheck;
-use crate::catalog::scan::read_ignore;
+use crate::catalog::scan::{read_ignore, rule_folders};
 use crate::fsroot::{
     FileId, FsError, MediaRoot, OpenFile, canonical_relative, normalize_rel, path_or_root,
     resolve_error,
@@ -645,40 +645,18 @@ fn path_parts(path: &str) -> Option<Vec<&str>> {
     Some(parts)
 }
 
-fn ignore_folders(path: &str, is_dir: bool) -> Vec<String> {
-    let mut folders = vec![String::new()];
-    let mut current = String::new();
-    let mut parts = path.split('/').peekable();
-    while let Some(part) = parts.next() {
-        if part.is_empty() {
-            continue;
-        }
-        if !is_dir && parts.peek().is_none() {
-            break;
-        }
-        if !current.is_empty() {
-            current.push('/');
-        }
-        current.push_str(part);
-        folders.push(current.clone());
-    }
-    folders
-}
-
 fn path_excluded(app: &App, root: &MediaRoot, path: &str, is_dir: bool, size: u64) -> bool {
     let Some(parts) = path_parts(path) else {
         return true;
     };
     let mut check = PathCheck::default();
-    if check.excludes(&parts, &app.rules, is_dir, Some(size)) {
-        return true;
-    }
-    ignore_folders(path, is_dir).iter().any(|folder| {
-        let (loaded, _) = read_ignore(root, Path::new(folder));
-        loaded.unreadable
-            || (!folder.is_empty() && loaded.ignore.skip_all)
-            || check.excludes(&parts, &loaded.ignore.rules, is_dir, Some(size))
-    })
+    check.excludes(&parts, &app.rules, is_dir, Some(size))
+        || rule_folders(Path::new(path), is_dir)
+            .into_iter()
+            .any(|folder| {
+                let (loaded, _) = read_ignore(root, folder);
+                loaded.hides(folder, &mut check, &parts, is_dir, size)
+            })
 }
 
 fn fits_mode(path: &str, mode: PathMode) -> bool {

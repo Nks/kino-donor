@@ -8,18 +8,20 @@
     clippy::unimplemented
 )]
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use kino_donor::catalog::ignore::{KinoIgnore, is_excluded, parse_env, parse_kinoignore};
 use kino_donor::catalog::index::{Index, SharedIndex};
 use kino_donor::catalog::scan::{
-    FilmNumbers, ProviderIdsFn, ScanCtx, Scanner, TRIGGER_DISTANCE, walk, walk_explained,
+    FilmNumbers, ProviderIdsFn, RETRY_PASS, ScanCtx, ScanSummary, Scanner, TRIGGER_DISTANCE, walk,
+    walk_explained,
 };
 use kino_donor::catalog::state::{
     CATALOG_FILE, DIRS_FILE, JOURNAL_FILE, PUBLISH_FILE, PUBLISH_META_FILE, Record, StateDir,
@@ -32,6 +34,42 @@ use proptest::prelude::*;
 
 const BIG: u64 = 1_048_577;
 const BROKEN: u64 = BIG + 1;
+
+type LogHook = Box<dyn FnMut(&str)>;
+
+thread_local! {
+    static LOG_HOOK: RefCell<Option<LogHook>> = const { RefCell::new(None) };
+}
+
+struct HookedLog;
+
+impl log::Log for HookedLog {
+    fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        LOG_HOOK.with_borrow_mut(|hook| {
+            if let Some(hook) = hook {
+                hook(&format!("{} {}", record.level(), record.args()));
+            }
+        });
+    }
+
+    fn flush(&self) {}
+}
+
+fn with_log<T>(hook: impl FnMut(&str) + 'static, work: impl FnOnce() -> T) -> T {
+    static LOGGER: Once = Once::new();
+    LOGGER.call_once(|| {
+        log::set_logger(&HookedLog).unwrap();
+        log::set_max_level(log::LevelFilter::Info);
+    });
+    LOG_HOOK.set(Some(Box::new(hook)));
+    let result = work();
+    LOG_HOOK.set(None);
+    result
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ProbeMode {
@@ -152,6 +190,11 @@ fn build_scanner_with_retry_timing(
 }
 
 fn build_scanner_with_config(config: Arc<Config>, mode: ProbeMode) -> (Scanner, Counters, Stop) {
+    let (ctx, counters, stop) = scan_ctx(config, mode);
+    (Scanner::new(ctx), counters, stop)
+}
+
+fn scan_ctx(config: Arc<Config>, mode: ProbeMode) -> (ScanCtx, Counters, Stop) {
     let counters = Counters::new();
     let roots = Roots::open(&config);
     let index = SharedIndex::new();
@@ -233,7 +276,7 @@ fn build_scanner_with_config(config: Arc<Config>, mode: ProbeMode) -> (Scanner, 
         published_count.fetch_add(1, Ordering::SeqCst);
     });
     (
-        Scanner::new(ScanCtx {
+        ScanCtx {
             config,
             roots,
             index,
@@ -246,7 +289,8 @@ fn build_scanner_with_config(config: Arc<Config>, mode: ProbeMode) -> (Scanner, 
             on_published,
             end_pass,
             trigger_distance: TRIGGER_DISTANCE,
-        }),
+            retry_pass: RETRY_PASS,
+        },
         counters,
         stop,
     )
@@ -301,6 +345,10 @@ fn wait_until(mut predicate: impl FnMut() -> bool) -> bool {
         std::thread::sleep(Duration::from_millis(25));
     }
     predicate()
+}
+
+fn wait_long(mut predicate: impl FnMut() -> bool) -> bool {
+    (0..4).any(|_| wait_until(&mut predicate))
 }
 
 fn published_calls_reach(counters: &Counters, wanted: usize) -> bool {
@@ -450,6 +498,31 @@ fn walk_excludes_symlinked_folder_target() {
 
 #[cfg(unix)]
 #[test]
+fn walk_excludes_a_link_to_a_folder_that_the_owner_hides() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let (_temp, movies, tv, state_path) = fixture();
+    write_sparse(&movies.join("Private/x.mkv"), BIG);
+    write_sparse(&movies.join("closed/y.mkv"), BIG);
+    write_sparse(&movies.join("open/z.mkv"), BIG);
+    write_text(&movies.join("closed/.kinoignore"), "other\n");
+    let closed = std::fs::Permissions::from_mode(0o000);
+    std::fs::set_permissions(movies.join("closed/.kinoignore"), closed).unwrap();
+    for (target, link) in [
+        ("Private/x.mkv", "a.mkv"),
+        ("closed/y.mkv", "b.mkv"),
+        ("open/z.mkv", "c.mkv"),
+    ] {
+        symlink(target, movies.join(link)).unwrap();
+    }
+    let (scanner, _counters, _stop) =
+        build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "Private");
+    scanner.scan_once();
+    assert_eq!(published_paths(&state_path), ["c.mkv", "open/z.mkv"]);
+}
+
+#[cfg(unix)]
+#[test]
 fn walk_excludes_symlink_parent_target() {
     use std::os::unix::fs::symlink;
 
@@ -539,7 +612,7 @@ fn scan_finishes_with_fifo_kinoignore() {
     .unwrap();
     let (scanner, _counters, _stop) = build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
     let summary = scanner.scan_once();
-    assert!(summary.published);
+    assert!(summary.published());
     assert_eq!(published_paths(&state_path), vec!["keep.mkv"]);
 }
 
@@ -549,7 +622,7 @@ fn scan_once_publishes_and_reuses_saved_records() {
     write_sparse(&movies.join("a/ep1.mkv"), BIG);
     let (scanner, counters, _stop) = build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
     let first = scanner.scan_once();
-    assert!(first.published);
+    assert!(first.published());
     assert_eq!(first.items, 1);
     assert_eq!(counters.probe_calls.load(Ordering::SeqCst), 1);
     assert_eq!(counters.provider_calls.load(Ordering::SeqCst), 1);
@@ -557,7 +630,7 @@ fn scan_once_publishes_and_reuses_saved_records() {
     assert_eq!(counters.published_calls.load(Ordering::SeqCst), 1);
 
     let second = scanner.scan_once();
-    assert!(!second.published);
+    assert!(!second.published());
     assert_eq!(second.reused, 1);
     assert_eq!(counters.probe_calls.load(Ordering::SeqCst), 1);
     assert_eq!(counters.provider_calls.load(Ordering::SeqCst), 2);
@@ -573,14 +646,14 @@ fn scan_once_unchanged_pass_preserves_catalog_inode() {
     let (_temp, movies, tv, state_path) = fixture();
     write_sparse(&movies.join("a/ep1.mkv"), BIG);
     let (scanner, counters, _stop) = build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
-    assert!(scanner.scan_once().published);
+    assert!(scanner.scan_once().published());
     let catalog = state_path.join(CATALOG_FILE);
     let dirs = state_path.join(DIRS_FILE);
     let catalog_inode = std::fs::metadata(&catalog).unwrap().ino();
     let dirs_inode = std::fs::metadata(&dirs).unwrap().ino();
     let published_calls = counters.published_calls.load(Ordering::SeqCst);
     let second = scanner.scan_once();
-    assert!(!second.published);
+    assert!(!second.published());
     assert_eq!(second.items, 1);
     assert_eq!(second.reused, 1);
     assert_eq!(
@@ -596,7 +669,7 @@ fn restart_serves_from_saved_state_without_one_probe() {
     let (_temp, movies, tv, state_path) = fixture();
     write_sparse(&movies.join("a/ep1.mkv"), BIG);
     let (scanner, counters, _stop) = build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
-    assert!(scanner.scan_once().published);
+    assert!(scanner.scan_once().published());
     assert_eq!(counters.probe_calls.load(Ordering::SeqCst), 1);
     drop(scanner);
     drop(counters);
@@ -605,7 +678,7 @@ fn restart_serves_from_saved_state_without_one_probe() {
         build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
     assert_eq!(published_index(&state_path).len(), 1);
     let summary = restarted.scan_once();
-    assert!(!summary.published);
+    assert!(!summary.published());
     assert_eq!(summary.reused, 1);
     assert_eq!(restarted_counters.probe_calls.load(Ordering::SeqCst), 0);
     assert_eq!(restarted_counters.provider_calls.load(Ordering::SeqCst), 1);
@@ -620,7 +693,7 @@ fn interrupted_first_scan_resumes_from_journal() {
     let (scanner, counters, stop) =
         build_scanner(&movies, &tv, &state_path, ProbeMode::StopAfterThird, "");
     let interrupted = scanner.scan_once();
-    assert!(interrupted.aborted);
+    assert!(interrupted.aborted());
     assert_eq!(counters.probe_calls.load(Ordering::SeqCst), 3);
     assert!(state_path.join(JOURNAL_FILE).exists());
     drop(scanner);
@@ -630,7 +703,7 @@ fn interrupted_first_scan_resumes_from_journal() {
     let (resumed, resumed_counters, _stop) =
         build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
     let summary = resumed.scan_once();
-    assert!(summary.published);
+    assert!(summary.published());
     assert_eq!(summary.reused_from_journal, 3);
     assert_eq!(resumed_counters.probe_calls.load(Ordering::SeqCst), 1);
     assert_eq!(
@@ -647,11 +720,11 @@ fn mtime_check_detects_new_deep_file_and_edited_kinoignore() {
     write_sparse(&deep.join("ep1.mkv"), BIG);
     write_text(&deep.join(".kinoignore"), "# none\n");
     let (scanner, counters, _stop) = build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
-    assert!(scanner.scan_once().published);
+    assert!(scanner.scan_once().published());
     assert!(!scanner.mtime_changed());
     write_sparse(&deep.join("ep2.mkv"), BIG);
     assert!(scanner.mtime_changed());
-    assert!(scanner.scan_once().published);
+    assert!(scanner.scan_once().published());
     assert_eq!(counters.probe_calls.load(Ordering::SeqCst), 2);
     assert!(!scanner.mtime_changed());
 
@@ -659,7 +732,7 @@ fn mtime_check_detects_new_deep_file_and_edited_kinoignore() {
     write_sparse(&movies.join("keep.mkv"), BIG);
     write_text(&deep.join(".kinoignore"), "ep1.mkv\nep2.mkv\n");
     assert!(scanner.mtime_changed());
-    assert!(scanner.scan_once().published);
+    assert!(scanner.scan_once().published());
     assert_eq!(published_paths(&state_path), vec!["keep.mkv"]);
 }
 
@@ -669,13 +742,13 @@ fn root_emptied_then_back_keeps_records_within_grace() {
     let path = movies.join("a/ep1.mkv");
     write_sparse(&path, BIG);
     let (scanner, counters, _stop) = build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
-    assert!(scanner.scan_once().published);
+    assert!(scanner.scan_once().published());
     std::fs::remove_file(&path).unwrap();
-    assert!(scanner.scan_once().published);
+    assert!(scanner.scan_once().published());
     assert_eq!(published_paths(&state_path), vec!["a/ep1.mkv"]);
     assert_eq!(counters.probe_calls.load(Ordering::SeqCst), 1);
     write_sparse(&path, BIG);
-    assert!(scanner.scan_once().published);
+    assert!(scanner.scan_once().published());
     assert_eq!(published_paths(&state_path), vec!["a/ep1.mkv"]);
 }
 
@@ -685,10 +758,10 @@ fn scan_once_drops_emptied_nested_folder() {
     write_sparse(&movies.join("keep.mkv"), BIG);
     write_sparse(&movies.join("nested/ep.mkv"), BIG);
     let (scanner, _counters, _stop) = build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
-    assert!(scanner.scan_once().published);
+    assert!(scanner.scan_once().published());
     std::fs::remove_file(movies.join("nested/ep.mkv")).unwrap();
     let summary = scanner.scan_once();
-    assert!(summary.published);
+    assert!(summary.published());
     assert!(!summary.roots_failed.contains(&Kind::Movies));
     assert_eq!(published_paths(&state_path), vec!["keep.mkv"]);
 }
@@ -700,10 +773,10 @@ fn scan_once_grace_drops_deleted_file_from_nonempty_folder() {
     write_sparse(&movies.join("keep.mkv"), BIG);
     write_text(&movies.join("a/notes.txt"), "keep");
     let (scanner, _counters, _stop) = build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
-    assert!(scanner.scan_once().published);
+    assert!(scanner.scan_once().published());
     std::fs::remove_file(movies.join("a/ep1.mkv")).unwrap();
     let summary = scanner.scan_once();
-    assert!(summary.published);
+    assert!(summary.published());
     assert!(!summary.roots_failed.contains(&Kind::Movies));
     assert_eq!(published_paths(&state_path), vec!["keep.mkv"]);
 }
@@ -718,7 +791,7 @@ fn scan_once_new_exclusions_apply_with_readable_neighbour() {
     write_sparse(&movies.join("keep.mp4"), BIG);
     write_sparse(&movies.join("Locked/ep.mkv"), BIG);
     let (scanner, _counters, _stop) = build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
-    assert!(scanner.scan_once().published);
+    assert!(scanner.scan_once().published());
     write_text(&movies.join(".kinoignore"), "*.mkv\n");
     std::fs::set_permissions(
         movies.join("Locked"),
@@ -730,7 +803,7 @@ fn scan_once_new_exclusions_apply_with_readable_neighbour() {
         movies.join("Locked"),
         std::fs::Permissions::from_mode(0o700),
     );
-    assert!(summary.published);
+    assert!(summary.published());
     assert!(!summary.roots_failed.contains(&Kind::Movies));
     assert_eq!(published_paths(&state_path), vec!["keep.mp4"]);
 }
@@ -741,10 +814,10 @@ fn scan_once_grace_zero_drops_missing_records() {
     write_sparse(&movies.join("a/ep1.mkv"), BIG);
     let (scanner, _counters, _stop) =
         build_scanner_with_grace(&movies, &tv, &state_path, ProbeMode::Ok, "", Duration::ZERO);
-    assert!(scanner.scan_once().published);
+    assert!(scanner.scan_once().published());
     std::fs::remove_file(movies.join("a/ep1.mkv")).unwrap();
     let summary = scanner.scan_once();
-    assert!(summary.published);
+    assert!(summary.published());
     assert!(!summary.roots_failed.contains(&Kind::Movies));
     assert!(published_paths(&state_path).is_empty());
 }
@@ -756,7 +829,7 @@ fn scan_once_grace_ignores_root_without_records() {
     write_sparse(&movies.join("keep.mkv"), BIG);
     let (scanner, _counters, _stop) = build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
     let summary = scanner.scan_once();
-    assert!(summary.published);
+    assert!(summary.published());
     assert!(!summary.roots_failed.contains(&Kind::Tv));
 }
 
@@ -769,7 +842,7 @@ fn scan_once_drops_unreadable_folder() {
     write_sparse(&movies.join("keep.mkv"), BIG);
     write_sparse(&movies.join("Locked/ep.mkv"), BIG);
     let (scanner, _counters, _stop) = build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
-    assert!(scanner.scan_once().published);
+    assert!(scanner.scan_once().published());
     std::fs::set_permissions(
         movies.join("Locked"),
         std::fs::Permissions::from_mode(0o000),
@@ -780,7 +853,7 @@ fn scan_once_drops_unreadable_folder() {
         movies.join("Locked"),
         std::fs::Permissions::from_mode(0o700),
     );
-    assert!(summary.published);
+    assert!(summary.published());
     assert!(!summary.roots_failed.contains(&Kind::Movies));
     assert_eq!(published_paths(&state_path), vec!["keep.mkv"]);
 }
@@ -793,11 +866,11 @@ fn scan_once_locked_root_keeps_records_within_grace() {
     let (_temp, movies, tv, state_path) = fixture();
     write_sparse(&movies.join("keep.mkv"), BIG);
     let (scanner, _counters, _stop) = build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
-    assert!(scanner.scan_once().published);
+    assert!(scanner.scan_once().published());
     std::fs::set_permissions(&movies, std::fs::Permissions::from_mode(0o000)).unwrap();
     let summary = scanner.scan_once();
     let _ = std::fs::set_permissions(&movies, std::fs::Permissions::from_mode(0o700));
-    assert!(summary.published);
+    assert!(summary.published());
     assert!(summary.roots_failed.contains(&Kind::Movies));
     assert_eq!(published_paths(&state_path), vec!["keep.mkv"]);
 }
@@ -812,7 +885,7 @@ fn retry_drops_failed_file_in_locked_folder() {
     write_sparse(&movies.join("Locked/ep.mkv"), BIG);
     let (scanner, counters, _stop) =
         build_scanner(&movies, &tv, &state_path, ProbeMode::FailFirst, "");
-    assert!(scanner.scan_once().published);
+    assert!(scanner.scan_once().published());
     std::fs::set_permissions(
         movies.join("Locked"),
         std::fs::Permissions::from_mode(0o000),
@@ -824,7 +897,7 @@ fn retry_drops_failed_file_in_locked_folder() {
         movies.join("Locked"),
         std::fs::Permissions::from_mode(0o700),
     );
-    assert!(retry.published);
+    assert!(retry.published());
     assert_eq!(published_paths(&state_path), vec!["keep.mkv"]);
     assert_eq!(counters.probe_calls.load(Ordering::SeqCst), 2);
 }
@@ -837,12 +910,12 @@ fn failed_probe_retried_alone() {
     let (scanner, counters, _stop) =
         build_scanner(&movies, &tv, &state_path, ProbeMode::FailFirst, "");
     let first = scanner.scan_once();
-    assert!(first.published);
+    assert!(first.published());
     assert_eq!(first.probe_failures, 1);
     assert_eq!(counters.probe_calls.load(Ordering::SeqCst), 2);
     std::thread::sleep(Duration::from_millis(80));
     let retry = scanner.retry_failed_probes();
-    assert!(retry.published);
+    assert!(retry.published());
     assert_eq!(retry.probed, 1);
     assert_eq!(retry.reused, 1);
     assert_eq!(retry.probe_failures, 0);
@@ -863,15 +936,15 @@ fn deleted_failed_probe_retry_preserves_without_publishing() {
     write_sparse(&path, BIG);
     let (scanner, counters, _stop) =
         build_scanner(&movies, &tv, &state_path, ProbeMode::FailFirst, "");
-    assert!(scanner.scan_once().published);
+    assert!(scanner.scan_once().published());
     std::fs::remove_file(&path).unwrap();
     std::thread::sleep(Duration::from_millis(80));
     let retry = scanner.retry_failed_probes();
-    assert!(!retry.published);
+    assert!(!retry.published());
     assert_eq!(retry.preserved, 1);
     assert_eq!(counters.published_calls.load(Ordering::SeqCst), 1);
     assert_eq!(counters.probe_calls.load(Ordering::SeqCst), 1);
-    assert!(!scanner.retry_failed_probes().published);
+    assert!(!scanner.retry_failed_probes().published());
     assert_eq!(counters.published_calls.load(Ordering::SeqCst), 1);
 }
 
@@ -885,17 +958,17 @@ fn unopenable_failed_probe_retry_preserves_without_publishing() {
     write_sparse(&path, BIG);
     let (scanner, counters, _stop) =
         build_scanner(&movies, &tv, &state_path, ProbeMode::FailFirst, "");
-    assert!(scanner.scan_once().published);
+    assert!(scanner.scan_once().published());
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
     std::thread::sleep(Duration::from_millis(80));
     let retry = scanner.retry_failed_probes();
     let immediate = scanner.retry_failed_probes();
     let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    assert!(!retry.published);
+    assert!(!retry.published());
     assert_eq!(retry.preserved, 1);
     assert_eq!(counters.published_calls.load(Ordering::SeqCst), 1);
     assert_eq!(counters.probe_calls.load(Ordering::SeqCst), 1);
-    assert!(!immediate.published);
+    assert!(!immediate.published());
     assert_eq!(counters.published_calls.load(Ordering::SeqCst), 1);
 }
 
@@ -1037,7 +1110,7 @@ fn failed_write_replays_retry_from_the_old_index_and_journal() {
     write_sparse(&path, BIG);
     let (scanner, counters, _stop) =
         build_scanner(&movies, &tv, &state_path, ProbeMode::FailFirst, "");
-    assert!(scanner.scan_once().published);
+    assert!(scanner.scan_once().published());
     let metadata = std::fs::metadata(&path).unwrap();
     let mtime_ns = metadata
         .mtime()
@@ -1064,11 +1137,11 @@ fn failed_write_replays_retry_from_the_old_index_and_journal() {
     std::thread::sleep(Duration::from_millis(80));
     std::fs::set_permissions(&state_path, std::fs::Permissions::from_mode(0o500)).unwrap();
     let failed_write = scanner.retry_failed_probes();
-    assert!(!failed_write.published);
+    assert!(!failed_write.published());
     assert_eq!(counters.probe_calls.load(Ordering::SeqCst), 1);
     std::fs::set_permissions(&state_path, std::fs::Permissions::from_mode(0o700)).unwrap();
     let retry = scanner.retry_failed_probes();
-    assert!(retry.published);
+    assert!(retry.published());
     assert_eq!(retry.reused_from_journal, 1);
     assert_eq!(counters.probe_calls.load(Ordering::SeqCst), 1);
     assert_eq!(published_paths(&state_path), vec!["a/ep1.mkv"]);
@@ -1080,12 +1153,27 @@ fn retry_drops_a_newly_excluded_failed_file_without_probing() {
     write_sparse(&movies.join("a/ep1.mkv"), BIG);
     let (scanner, counters, _stop) =
         build_scanner(&movies, &tv, &state_path, ProbeMode::FailFirst, "");
-    assert!(scanner.scan_once().published);
+    assert!(scanner.scan_once().published());
     write_text(&movies.join(".kinoignore"), "a/ep1.mkv\n");
     std::thread::sleep(Duration::from_millis(80));
     let retry = scanner.retry_failed_probes();
-    assert!(retry.published);
+    assert!(retry.published());
     assert_eq!(counters.probe_calls.load(Ordering::SeqCst), 1);
+    assert!(published_paths(&state_path).is_empty());
+}
+
+#[test]
+fn retry_drops_a_link_to_a_newly_excluded_film() {
+    let (_temp, movies, tv, state_path) = fixture();
+    write_sparse(&movies.join("a/ep1.mkv"), BROKEN);
+    std::os::unix::fs::symlink("a/ep1.mkv", movies.join("link.mkv")).unwrap();
+    let (scanner, counters, _stop) =
+        build_scanner(&movies, &tv, &state_path, ProbeMode::FailBroken, "");
+    assert_eq!(scanner.scan_once().items, 2);
+    write_text(&movies.join(".kinoignore"), "a/ep1.mkv\n");
+    std::thread::sleep(Duration::from_millis(80));
+    assert!(scanner.retry_failed_probes().published());
+    assert_eq!(counters.probe_calls.load(Ordering::SeqCst), 2);
     assert!(published_paths(&state_path).is_empty());
 }
 
@@ -1150,7 +1238,7 @@ fn probe_yields_to_streams() {
     let started = std::time::Instant::now();
     let summary = scanner.scan_once();
     releaser.join().unwrap();
-    assert!(summary.published);
+    assert!(summary.published());
     assert_eq!(counters.probe_calls.load(Ordering::SeqCst), 1);
     assert!(started.elapsed() >= Duration::from_millis(150));
 }
@@ -1190,13 +1278,13 @@ fn run_publishes_nothing_until_a_late_root_is_mounted() {
 fn waiting_for_the_first_mount_survives_an_empty_saved_catalog() {
     let (_temp, movies, tv, state_path) = fixture();
     let (scanner, _counters, _stop) = build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
-    assert!(scanner.scan_once().published);
+    assert!(scanner.scan_once().published());
     drop(scanner);
     std::fs::remove_dir(&movies).unwrap();
     std::fs::remove_dir(&tv).unwrap();
     let (restarted, _counters, _stop) = build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
     let waiting = restarted.scan_once();
-    assert!(!waiting.published);
+    assert!(!waiting.published());
     assert_eq!(waiting.roots_failed, Kind::ALL.to_vec());
 }
 
@@ -1206,11 +1294,11 @@ fn mtime_check_notices_a_root_mounted_after_the_scan() {
     std::fs::remove_dir(&tv).unwrap();
     write_sparse(&movies.join("keep.mkv"), BIG);
     let (scanner, _counters, _stop) = build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
-    assert!(scanner.scan_once().published);
+    assert!(scanner.scan_once().published());
     assert!(!scanner.mtime_changed());
     write_sparse(&tv.join("show/ep1.mkv"), BIG);
     assert!(scanner.mtime_changed());
-    assert!(scanner.scan_once().published);
+    assert!(scanner.scan_once().published());
     assert_eq!(
         published_paths(&state_path),
         vec!["keep.mkv", "show/ep1.mkv"]
@@ -1232,17 +1320,17 @@ fn mtime_check_notices_a_root_back_after_its_grace() {
         "",
         Duration::from_millis(500),
     );
-    assert!(scanner.scan_once().published);
+    assert!(scanner.scan_once().published());
     std::fs::rename(&movies, &away).unwrap();
     assert!(scanner.mtime_changed());
     assert_eq!(scanner.scan_once().preserved, 1);
     std::thread::sleep(Duration::from_millis(600));
-    assert!(scanner.scan_once().published);
+    assert!(scanner.scan_once().published());
     assert_eq!(published_paths(&state_path), vec!["show/ep1.mkv"]);
     assert!(!scanner.mtime_changed());
     std::fs::rename(&away, &movies).unwrap();
     assert!(scanner.mtime_changed());
-    assert!(scanner.scan_once().published);
+    assert!(scanner.scan_once().published());
     assert_eq!(
         published_paths(&state_path),
         vec!["a/ep1.mkv", "show/ep1.mkv"]
@@ -1261,13 +1349,13 @@ fn grace_of_an_empty_mount_point_ends() {
         "",
         Duration::from_secs(2),
     );
-    assert!(scanner.scan_once().published);
+    assert!(scanner.scan_once().published());
     std::fs::remove_file(movies.join("ep1.mkv")).unwrap();
     write_text(&movies.join(".DS_Store"), "x");
     std::fs::create_dir_all(movies.join("@eaDir/ep1.mkv")).unwrap();
     assert_eq!(scanner.scan_once().roots_failed, vec![Kind::Movies]);
     assert_eq!(published_paths(&state_path), vec!["ep1.mkv"]);
-    assert!(!scanner.scan_once().published);
+    assert!(!scanner.scan_once().published());
     std::thread::sleep(Duration::from_millis(2_100));
     let summary = scanner.scan_once();
     assert!(summary.roots_failed.is_empty());
@@ -1282,7 +1370,7 @@ fn kept_root_leaves_the_published_bytes_alone() {
         write_sparse(&movies.join(format!("film-{index}.mkv")), BIG);
     }
     let (scanner, _counters, _stop) = build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
-    assert!(scanner.scan_once().published);
+    assert!(scanner.scan_once().published());
     let before = std::fs::read(state_path.join(PUBLISH_FILE)).unwrap();
     set_mode(&movies, 0o000);
     let summary = scanner.scan_once();
@@ -1301,13 +1389,13 @@ fn library_hidden_by_exclude_dirs_leaves_at_once() {
     write_sparse(&movies.join("Films/a/ep1.mkv"), BIG);
     write_sparse(&tv.join("show/ep1.mkv"), BIG);
     let (scanner, _counters, _stop) = build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
-    assert!(scanner.scan_once().published);
+    assert!(scanner.scan_once().published());
     drop(scanner);
     std::fs::rename(movies.join("Films"), movies.join("Private")).unwrap();
     let (restarted, _counters, _stop) =
         build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "private");
     let summary = restarted.scan_once();
-    assert!(summary.published);
+    assert!(summary.published());
     assert!(summary.roots_failed.is_empty());
     assert_eq!(published_paths(&state_path), vec!["show/ep1.mkv"]);
 }
@@ -1324,10 +1412,10 @@ fn library_hidden_by_kinoignore_leaves_at_once() {
         write_sparse(&movies.join("Films/ep1.mkv"), BIG);
         let (scanner, _counters, _stop) =
             build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
-        assert!(scanner.scan_once().published);
+        assert!(scanner.scan_once().published());
         write_text(&movies.join(ignore_path), contents);
         let summary = scanner.scan_once();
-        assert!(summary.published);
+        assert!(summary.published());
         assert!(summary.roots_failed.is_empty());
         assert!(published_paths(&state_path).is_empty());
     }
@@ -1339,7 +1427,7 @@ fn kinoignore_applies_to_the_kept_records_of_an_empty_root() {
     write_sparse(&movies.join("Films/ep1.mkv"), BIG);
     write_sparse(&movies.join("Other/ep2.mkv"), BIG);
     let (scanner, _counters, _stop) = build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
-    assert!(scanner.scan_once().published);
+    assert!(scanner.scan_once().published());
     std::fs::remove_file(movies.join("Films/ep1.mkv")).unwrap();
     std::fs::remove_file(movies.join("Other/ep2.mkv")).unwrap();
     write_text(&movies.join(".kinoignore"), "films\n");
@@ -1356,19 +1444,19 @@ fn hidden_folder_triggers_no_scan_until_its_kinoignore_changes() {
     write_sparse(&busy.join("ep1.mkv"), BIG);
     write_text(&busy.join(".kinoignore"), "");
     let (scanner, _counters, _stop) = build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
-    assert!(scanner.scan_once().published);
+    assert!(scanner.scan_once().published());
     std::thread::sleep(Duration::from_millis(20));
     write_sparse(&busy.join("ep2.mkv"), BIG);
     assert!(!scanner.mtime_changed());
     write_text(&busy.join(".kinoignore"), "ep1.mkv\n");
     assert!(scanner.mtime_changed());
-    assert!(scanner.scan_once().published);
+    assert!(scanner.scan_once().published());
     assert_eq!(
         published_paths(&state_path),
         vec!["Busy/ep2.mkv", "keep.mkv"]
     );
     write_text(&busy.join(".kinoignore"), "");
-    assert!(scanner.scan_once().published);
+    assert!(scanner.scan_once().published());
     assert!(!scanner.mtime_changed());
     std::fs::remove_file(busy.join(".kinoignore")).unwrap();
     assert!(scanner.mtime_changed());
@@ -1387,12 +1475,12 @@ fn mtime_check_notices_a_folder_that_can_be_read_again() {
     let (scanner, _counters, _stop) = build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
     for path in [&locked, &hidden.join(".kinoignore")] {
         set_mode(path, 0o000);
-        assert!(scanner.scan_once().published);
+        assert!(scanner.scan_once().published());
         let still_locked = scanner.mtime_changed();
         set_mode(path, 0o700);
         assert!(!still_locked);
         assert!(scanner.mtime_changed());
-        assert!(scanner.scan_once().published);
+        assert!(scanner.scan_once().published());
         assert_eq!(
             published_paths(&state_path),
             vec!["Hidden/ep.mkv", "Locked/ep.mkv", "keep.mkv"]
@@ -1409,17 +1497,17 @@ fn file_that_cannot_be_opened_leaves_and_comes_back() {
     write_sparse(&movies.join("keep.mkv"), BIG);
     write_sparse(&locked, BIG);
     let (scanner, counters, _stop) = build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
-    assert!(scanner.scan_once().published);
+    assert!(scanner.scan_once().published());
     set_mode(&locked, 0o000);
     let summary = scanner.scan_once();
     let still_locked = scanner.mtime_changed();
     set_mode(&locked, 0o600);
-    assert!(summary.published);
+    assert!(summary.published());
     assert_eq!((summary.items, summary.scan_errors), (1, 1));
     assert_eq!(published_paths(&state_path), vec!["keep.mkv"]);
     assert!(!still_locked);
     assert!(scanner.mtime_changed());
-    assert!(scanner.scan_once().published);
+    assert!(scanner.scan_once().published());
     assert_eq!(published_paths(&state_path), vec!["keep.mkv", "locked.mkv"]);
     assert_eq!(counters.probe_calls.load(Ordering::SeqCst), 3);
 }
@@ -1433,7 +1521,7 @@ fn journaled_file_that_cannot_be_opened_is_left_out() {
     }
     let (scanner, _counters, _stop) =
         build_scanner(&movies, &tv, &state_path, ProbeMode::StopAfterThird, "");
-    assert!(scanner.scan_once().aborted);
+    assert!(scanner.scan_once().aborted());
     drop(scanner);
     set_mode(&movies.join("a.mkv"), 0o000);
     let (resumed, _counters, _stop) = build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
@@ -1486,17 +1574,17 @@ fn file_dropped_by_a_retry_comes_back_with_its_folder() {
     write_sparse(&locked.join("ep.mkv"), BROKEN);
     let (scanner, _counters, _stop) =
         build_scanner(&movies, &tv, &state_path, ProbeMode::FailBroken, "");
-    assert!(scanner.scan_once().published);
+    assert!(scanner.scan_once().published());
     std::thread::sleep(Duration::from_millis(80));
     set_mode(&locked, 0o000);
     let retry = scanner.retry_failed_probes();
     let still_locked = scanner.mtime_changed();
     set_mode(&locked, 0o700);
-    assert!(retry.published);
+    assert!(retry.published());
     assert!(!still_locked);
     assert_eq!(published_paths(&state_path), vec!["keep.mkv"]);
     assert!(scanner.mtime_changed());
-    assert!(scanner.scan_once().published);
+    assert!(scanner.scan_once().published());
     assert_eq!(
         published_paths(&state_path),
         vec!["Locked/ep.mkv", "keep.mkv"]
@@ -1521,9 +1609,9 @@ fn every_pass_tells_whether_it_completed() {
     scanner.scan_once();
     set_mode(&state_path, 0o700);
     assert_eq!(ended(), vec![false]);
-    assert!(scanner.scan_once().published);
+    assert!(scanner.scan_once().published());
     assert_eq!(ended(), vec![true]);
-    assert!(!scanner.scan_once().published);
+    assert!(!scanner.scan_once().published());
     assert_eq!(ended(), vec![true]);
     assert_eq!(scanner.retry_failed_probes().found, 0);
     assert!(ended().is_empty());
@@ -1531,7 +1619,7 @@ fn every_pass_tells_whether_it_completed() {
     assert_eq!(scanner.retry_failed_probes().found, 1);
     assert_eq!(ended(), vec![true]);
     stop.request();
-    assert!(scanner.scan_once().aborted);
+    assert!(scanner.scan_once().aborted());
     assert!(ended().is_empty());
 }
 
@@ -1540,7 +1628,7 @@ fn every_pass_tells_whether_it_completed() {
 fn unopenable_videos_do_not_keep_a_saved_empty_catalog_unconfirmed() {
     let (_temp, movies, tv, state_path) = fixture();
     let (scanner, _counters, _stop) = build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
-    assert!(scanner.scan_once().published);
+    assert!(scanner.scan_once().published());
     drop(scanner);
     let locked = movies.join("locked.mkv");
     write_sparse(&locked, BIG);
@@ -1560,7 +1648,7 @@ fn aborted_pass_is_not_a_completed_one() {
     }
     let (scanner, counters, _stop) =
         build_scanner(&movies, &tv, &state_path, ProbeMode::StopAfterThird, "");
-    assert!(scanner.scan_once().aborted);
+    assert!(scanner.scan_once().aborted());
     assert_eq!(*counters.ended.lock().unwrap(), vec![false]);
 }
 
@@ -1570,7 +1658,7 @@ fn restart_without_any_mount_keeps_the_saved_catalog_unconfirmed() {
     let away = temp.path().join("away");
     write_sparse(&movies.join("a.mkv"), BIG);
     let (scanner, _counters, _stop) = build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
-    assert!(scanner.scan_once().published);
+    assert!(scanner.scan_once().published());
     drop(scanner);
     std::fs::rename(&movies, &away).unwrap();
     std::fs::remove_dir(&tv).unwrap();
@@ -1583,11 +1671,11 @@ fn restart_without_any_mount_keeps_the_saved_catalog_unconfirmed() {
         Duration::from_millis(500),
     );
     let waiting = restarted.scan_once();
-    assert!(!waiting.published);
+    assert!(!waiting.published());
     assert_eq!(waiting.roots_failed, Kind::ALL.to_vec());
     assert_eq!(published_paths(&state_path), vec!["a.mkv"]);
     std::thread::sleep(Duration::from_millis(600));
-    assert!(!restarted.scan_once().published);
+    assert!(!restarted.scan_once().published());
     assert_eq!(*counters.ended.lock().unwrap(), vec![false, false]);
 }
 
@@ -1613,7 +1701,7 @@ fn system_call_filter_of_an_old_docker_does_not_empty_the_list() {
     let (_temp, movies, tv, state_path) = fixture();
     write_sparse(&movies.join("a.mkv"), BIG);
     let (scanner, counters, _stop) = build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
-    assert!(scanner.scan_once().published);
+    assert!(scanner.scan_once().published());
     let summary = std::thread::spawn(move || {
         refuse_system_call(libc::SYS_faccessat2, libc::EPERM);
         let refused = rustix::fs::accessat(
@@ -1663,7 +1751,7 @@ fn failed_films_are_retried_together() {
     let (updated, counters, _stop) = build(ProbeMode::Slow);
     assert_eq!(updated.scan_once().reused, 3);
     let retry = updated.retry_failed_probes();
-    assert_eq!((retry.probed, retry.published), (3, true));
+    assert_eq!((retry.probed, retry.published()), (3, true));
     assert_eq!(updated.retry_failed_probes().found, 0);
     assert_eq!(counters.published_calls.load(Ordering::SeqCst), 1);
 }
@@ -1681,7 +1769,7 @@ fn rule_added_while_probing_hides_its_films_before_the_list_is_written() {
         };
         let (scanner, counters, _stop) = build_scanner(&movies, &tv, &state_path, mode, "");
         if retrying {
-            assert!(scanner.scan_once().published);
+            assert!(scanner.scan_once().published());
             std::thread::sleep(Duration::from_millis(80));
         }
         let probes = counters.probe_calls.load(Ordering::SeqCst);
@@ -1698,7 +1786,7 @@ fn rule_added_while_probing_hides_its_films_before_the_list_is_written() {
         ));
         write_text(&movies.join(".kinoignore"), "films\n");
         let summary = handle.join().unwrap();
-        assert!(summary.published && summary.completed);
+        assert!(summary.published() && summary.completed());
         assert_eq!(published_paths(&state_path), vec!["open.mkv"]);
         assert_eq!(
             counters.published_calls.load(Ordering::SeqCst),
@@ -1716,7 +1804,7 @@ fn rules_of_a_library_folder_replaced_during_the_scan_count() {
     write_sparse(&movies.join("b.mkv"), BIG);
     write_sparse(&tv.join("old.mkv"), BIG);
     let (scanner, counters, _stop) = build_scanner(&movies, &tv, &state_path, ProbeMode::Slow, "");
-    assert!(scanner.scan_once().published);
+    assert!(scanner.scan_once().published());
     write_sparse(&tv.join("new.mkv"), BIG);
     let probes = counters.probe_calls.load(Ordering::SeqCst);
     let handle = std::thread::spawn(move || scanner.scan_once());
@@ -1726,7 +1814,7 @@ fn rules_of_a_library_folder_replaced_during_the_scan_count() {
     std::fs::rename(&movies, movies.with_extension("old")).unwrap();
     std::fs::create_dir(&movies).unwrap();
     write_text(&movies.join(".kinoignore"), "a.mkv\n");
-    assert!(handle.join().unwrap().published);
+    assert!(handle.join().unwrap().published());
     assert_eq!(
         published_paths(&state_path),
         vec!["b.mkv", "new.mkv", "old.mkv"]
@@ -1740,7 +1828,7 @@ fn library_that_vanishes_before_its_files_are_opened_keeps_its_films() {
     write_sparse(&movies.join("disk/z.mkv"), BIG);
     write_sparse(&tv.join("old.mkv"), BIG);
     let (scanner, counters, _stop) = build_scanner(&movies, &tv, &state_path, ProbeMode::Slow, "");
-    assert!(scanner.scan_once().published);
+    assert!(scanner.scan_once().published());
     write_sparse(&movies.join("disk/m.mkv"), BIG);
     let probes = counters.probe_calls.load(Ordering::SeqCst);
     let films = vec!["disk/a.mkv", "disk/m.mkv", "disk/z.mkv", "old.mkv"];
@@ -1751,10 +1839,10 @@ fn library_that_vanishes_before_its_files_are_opened_keeps_its_films() {
         ));
         std::fs::remove_dir_all(movies.join("disk")).unwrap();
         let summary = pass.join().unwrap();
-        assert!(summary.completed && summary.published);
+        assert!(summary.completed() && summary.published());
     });
     assert_eq!(published_paths(&state_path), films);
-    assert!(scanner.scan_once().completed);
+    assert!(scanner.scan_once().completed());
     assert_eq!(published_paths(&state_path), films);
 }
 
@@ -1765,7 +1853,7 @@ fn rule_added_while_the_disk_vanishes_hides_only_its_own_films() {
     write_sparse(&movies.join("disk/a.mkv"), BIG);
     write_sparse(&tv.join("old.mkv"), BIG);
     let (scanner, counters, _stop) = build_scanner(&movies, &tv, &state_path, ProbeMode::Slow, "");
-    assert!(scanner.scan_once().published);
+    assert!(scanner.scan_once().published());
     write_sparse(&tv.join("new.mkv"), BIG);
     let probes = counters.probe_calls.load(Ordering::SeqCst);
     let handle = std::thread::spawn(move || scanner.scan_once());
@@ -1774,7 +1862,7 @@ fn rule_added_while_the_disk_vanishes_hides_only_its_own_films() {
     ));
     write_text(&movies.join(".kinoignore"), "Old\n");
     std::fs::remove_dir_all(movies.join("disk")).unwrap();
-    assert!(handle.join().unwrap().published);
+    assert!(handle.join().unwrap().published());
     assert_eq!(
         published_paths(&state_path),
         vec!["disk/a.mkv", "new.mkv", "old.mkv"]
@@ -1791,7 +1879,7 @@ fn unreadable_library_and_a_changing_one_take_a_single_pass() {
         write_sparse(&tv.join("old.mkv"), BIG);
         let (scanner, counters, _stop) =
             build_scanner(&movies, &tv, &state_path, ProbeMode::Slow, "");
-        assert!(scanner.scan_once().published);
+        assert!(scanner.scan_once().published());
         write_sparse(&tv.join("new.mkv"), BIG);
         let locked = movies.join(locked);
         if before_the_pass {
@@ -1806,7 +1894,7 @@ fn unreadable_library_and_a_changing_one_take_a_single_pass() {
         std::fs::create_dir(tv.join("downloading")).unwrap();
         let summary = handle.join().unwrap();
         set_mode(&locked, 0o700);
-        assert!(summary.completed && summary.published);
+        assert!(summary.completed() && summary.published());
         assert_eq!(summary.preserved, 2 * usize::from(before_the_pass));
         assert_eq!(counters.begin_calls.load(Ordering::SeqCst), 2);
         assert_eq!(
@@ -1823,7 +1911,7 @@ fn folder_that_opens_but_cannot_be_listed_takes_a_single_pass() {
     write_sparse(&movies.join("a.mkv"), BIG);
     write_sparse(&tv.join("b.mkv"), BIG);
     let (scanner, counters, stop) = build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
-    assert!(scanner.scan_once().published);
+    assert!(scanner.scan_once().published());
     std::os::unix::fs::symlink(".kinoignore", movies.join(".kinoignore")).unwrap();
     let handle = std::thread::spawn(move || {
         refuse_system_call(libc::SYS_getdents64, libc::EIO);
@@ -1834,7 +1922,7 @@ fn folder_that_opens_but_cannot_be_listed_takes_a_single_pass() {
     stop.request();
     let summary = handle.join().unwrap();
     assert_eq!(counters.begin_calls.load(Ordering::SeqCst), 2);
-    assert!(summary.completed);
+    assert!(summary.completed());
     assert_eq!(summary.preserved, 2);
     assert_eq!(published_paths(&state_path), vec!["a.mkv", "b.mkv"]);
 }
@@ -1853,14 +1941,14 @@ fn failed_write_does_not_restart_the_grace_time() {
         "",
         Duration::from_secs(1),
     );
-    assert!(scanner.scan_once().published);
+    assert!(scanner.scan_once().published());
     std::fs::remove_file(movies.join("a.mkv")).unwrap();
     set_mode(&state_path, 0o500);
     let failed = scanner.scan_once();
     set_mode(&state_path, 0o700);
-    assert!(!failed.completed);
+    assert!(!failed.completed());
     std::thread::sleep(Duration::from_millis(1_100));
-    assert!(scanner.scan_once().published);
+    assert!(scanner.scan_once().published());
     assert_eq!(published_paths(&state_path), vec!["b.mkv"]);
 }
 
@@ -1883,7 +1971,7 @@ fn film_removed_while_probing_is_left_out_but_a_vanished_library_is_not() {
             std::fs::remove_file(movies.join("b.mkv")).unwrap();
         }
         let summary = handle.join().unwrap();
-        assert!(summary.published && summary.changed_meanwhile);
+        assert!(summary.published() && summary.changed_meanwhile());
         assert_eq!(counters.begin_calls.load(Ordering::SeqCst), 1);
         let expected = if whole_library {
             vec!["a.mkv", "b.mkv", "c.mkv"]
@@ -1905,7 +1993,7 @@ fn other_change_while_probing_does_not_hold_the_list_back() {
     ));
     write_sparse(&movies.join("b.mkv"), BIG);
     let summary = handle.join().unwrap();
-    assert!(summary.published && summary.changed_meanwhile);
+    assert!(summary.published() && summary.changed_meanwhile());
     assert_eq!(published_paths(&state_path), vec!["a.mkv"]);
 }
 
@@ -1914,16 +2002,16 @@ fn list_lost_by_a_failed_write_is_written_again_without_a_change() {
     let (_temp, movies, tv, state_path) = fixture();
     write_sparse(&movies.join("a.mkv"), BIG);
     let (scanner, _counters, _stop) = build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
-    assert!(scanner.scan_once().published);
+    assert!(scanner.scan_once().published());
     write_sparse(&movies.join("b.mkv"), BIG);
     std::fs::remove_file(state_path.join(PUBLISH_META_FILE)).unwrap();
     std::fs::create_dir(state_path.join(PUBLISH_META_FILE)).unwrap();
-    assert!(!scanner.scan_once().completed);
+    assert!(!scanner.scan_once().completed());
     std::fs::remove_dir(state_path.join(PUBLISH_META_FILE)).unwrap();
     std::fs::remove_file(movies.join("b.mkv")).unwrap();
-    assert!(scanner.scan_once().published);
+    assert!(scanner.scan_once().published());
     assert_eq!(published_paths(&state_path), vec!["a.mkv"]);
-    assert!(!scanner.scan_once().published);
+    assert!(!scanner.scan_once().published());
 }
 
 #[test]
@@ -1931,14 +2019,14 @@ fn pass_is_not_complete_while_no_list_can_be_sent() {
     let (_temp, movies, tv, state_path) = fixture();
     write_sparse(&movies.join("a.mkv"), BIG);
     let (scanner, _counters, _stop) = build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
-    assert!(scanner.scan_once().published);
+    assert!(scanner.scan_once().published());
     drop(scanner);
     std::fs::remove_file(state_path.join(PUBLISH_META_FILE)).unwrap();
     std::fs::create_dir(state_path.join(PUBLISH_META_FILE)).unwrap();
     let (restarted, _counters, _stop) = build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
-    assert!(!restarted.scan_once().completed);
+    assert!(!restarted.scan_once().completed());
     std::fs::remove_dir(state_path.join(PUBLISH_META_FILE)).unwrap();
-    assert!(restarted.scan_once().published);
+    assert!(restarted.scan_once().published());
 }
 
 #[test]
@@ -1948,7 +2036,7 @@ fn stop_during_a_probe_is_no_failure_of_the_film() {
     let (scanner, _counters, _stop) =
         build_scanner(&movies, &tv, &state_path, ProbeMode::StopAndFail, "");
     let stopped = scanner.scan_once();
-    assert!(stopped.aborted);
+    assert!(stopped.aborted());
     assert_eq!(stopped.probe_failures, 0);
     drop(scanner);
     let (restarted, _counters, _stop) = build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
@@ -1967,7 +2055,7 @@ fn restart_retries_a_failed_probe_of_the_last_run() {
     std::thread::sleep(Duration::from_millis(1_100));
     let (restarted, counters, _stop) = build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
     assert_eq!(restarted.scan_once().reused, 1);
-    assert!(restarted.retry_failed_probes().published);
+    assert!(restarted.retry_failed_probes().published());
     assert_eq!(counters.probe_calls.load(Ordering::SeqCst), 1);
 }
 
@@ -1982,7 +2070,7 @@ fn restart_leaves_out_a_root_it_has_never_read_and_keeps_its_probes() {
         write_sparse(&tv.join("show/ep1.mkv"), BIG);
         let (scanner, _counters, _stop) =
             build_scanner(&movies, &tv, &state_path, ProbeMode::FailBroken, "");
-        assert!(scanner.scan_once().published);
+        assert!(scanner.scan_once().published());
         drop(scanner);
         match case {
             "unreadable" => set_mode(&tv, 0o000),
@@ -2002,8 +2090,8 @@ fn restart_leaves_out_a_root_it_has_never_read_and_keeps_its_probes() {
             "empty" => std::fs::remove_dir(&tv).unwrap(),
             _ => {}
         }
-        assert!(first.published, "{case}");
-        assert!(retry.completed && second.completed, "{case}");
+        assert!(first.published(), "{case}");
+        assert!(retry.completed() && second.completed(), "{case}");
         assert_eq!((first.preserved, second.preserved), (0, 0), "{case}");
         let list = std::fs::read_to_string(state_path.join(PUBLISH_FILE)).unwrap();
         assert!(
@@ -2063,7 +2151,7 @@ fn kinoignore_link_to_nothing_hides_its_folder() {
     assert!(!scanner.mtime_changed());
     std::fs::remove_file(movies.join("Films/.kinoignore")).unwrap();
     assert!(scanner.mtime_changed());
-    assert!(scanner.scan_once().published);
+    assert!(scanner.scan_once().published());
     assert_eq!(
         published_paths(&state_path),
         vec!["Films/a.mkv", "keep.mkv"]
@@ -2078,7 +2166,7 @@ fn pass_without_a_change_writes_nothing() {
     write_sparse(&movies.join("b.mkv"), BROKEN);
     let (scanner, counters, _stop) =
         build_scanner(&movies, &tv, &state_path, ProbeMode::FailBroken, "");
-    assert!(scanner.scan_once().published);
+    assert!(scanner.scan_once().published());
     std::thread::sleep(Duration::from_millis(80));
     set_mode(&state_path, 0o500);
     let retry = scanner.retry_failed_probes();
@@ -2088,7 +2176,7 @@ fn pass_without_a_change_writes_nothing() {
     for summary in [retry, scan] {
         assert_eq!(summary.scan_errors, 0);
         assert_eq!(summary.items, 2);
-        assert!(!summary.published);
+        assert!(!summary.published());
     }
 }
 
@@ -2100,22 +2188,22 @@ fn changed_library_publishes_the_same_bytes_as_a_first_scan() {
     }
     write_sparse(&tv.join("show/ep1.mkv"), BIG);
     let (scanner, _counters, _stop) = build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
-    assert!(scanner.scan_once().published);
+    assert!(scanner.scan_once().published());
     let fresh_bytes = |name: &str| {
         let fresh_state = temp.path().join(name);
         let (fresh, _counters, _stop) =
             build_scanner(&movies, &tv, &fresh_state, ProbeMode::Ok, "");
-        assert!(fresh.scan_once().published);
+        assert!(fresh.scan_once().published());
         std::fs::read(fresh_state.join(PUBLISH_FILE)).unwrap()
     };
     write_sparse(&movies.join("b/ep2.mkv"), BIG);
-    assert!(scanner.scan_once().published);
+    assert!(scanner.scan_once().published());
     assert_eq!(
         std::fs::read(state_path.join(PUBLISH_FILE)).unwrap(),
         fresh_bytes("added")
     );
     std::fs::remove_file(movies.join("d.mkv")).unwrap();
-    assert!(scanner.scan_once().published);
+    assert!(scanner.scan_once().published());
     assert_eq!(
         std::fs::read(state_path.join(PUBLISH_FILE)).unwrap(),
         fresh_bytes("deleted")
@@ -2310,7 +2398,7 @@ proptest! {
         let (scanner, _counters, _stop) =
             build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, &env_raw);
         let summary = scanner.scan_once();
-        prop_assert!(summary.published);
+        prop_assert!(summary.published());
         for rel in published_paths(&state_path) {
             let alias = movies.join(rel.as_str());
             prop_assert!(
@@ -2329,4 +2417,991 @@ proptest! {
         }
         prop_assert!(std::fs::read(state_path.join(PUBLISH_FILE)).is_ok());
     }
+}
+
+// The walk logs a folder with an unusable .kinoignore, so the test can act in the middle of it.
+fn walk_marker(folder: &Path) {
+    std::fs::create_dir_all(folder.join(".kinoignore")).unwrap();
+}
+
+fn at_marker(marker: &'static str, act: impl FnOnce() + 'static) -> impl FnMut(&str) + 'static {
+    let mut act = Some(act);
+    move |line| {
+        if line.contains(&format!(" {marker}/.kinoignore"))
+            && let Some(act) = act.take()
+        {
+            act();
+        }
+    }
+}
+
+fn move_all(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        std::fs::rename(entry.path(), to.join(entry.file_name())).unwrap();
+    }
+}
+
+fn four_films(movies: &Path) -> Vec<&'static str> {
+    let films = vec!["a/a.mkv", "b/b.mkv", "y/y.mkv", "z/z.mkv"];
+    for film in &films {
+        write_sparse(&movies.join(film), BIG);
+    }
+    films
+}
+
+// The filter of system calls stays on its thread, so the disk works again for the next scan.
+#[cfg(target_os = "linux")]
+fn scan_that_fails_from(marker: &'static str, scanner: Scanner) -> (Scanner, ScanSummary) {
+    std::thread::spawn(move || {
+        let hook = at_marker(marker, || {
+            refuse_system_call(libc::SYS_getdents64, libc::EIO);
+        });
+        let summary = with_log(hook, || scanner.scan_once());
+        (scanner, summary)
+    })
+    .join()
+    .unwrap()
+}
+
+#[test]
+fn library_that_dies_during_the_walk_keeps_its_films() {
+    for folder_stays in [false, true] {
+        let (temp, movies, tv, state_path) = fixture();
+        let films = four_films(&movies);
+        let (scanner, counters, _stop) =
+            build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
+        assert!(scanner.scan_once().published());
+        walk_marker(&movies.join("m"));
+        let away = temp.path().join("away");
+        let (from, to) = (movies.clone(), away.clone());
+        let hook = at_marker("m", move || {
+            move_all(&from, &to);
+            if !folder_stays {
+                std::fs::remove_dir(&from).unwrap();
+            }
+        });
+        let summary = with_log(hook, || scanner.scan_once());
+        assert!(away.join("y").exists());
+        assert!(summary.completed());
+        assert_eq!(summary.roots_failed, vec![Kind::Movies]);
+        assert_eq!(published_paths(&state_path), films);
+        assert_eq!(scanner.scan_once().roots_failed, vec![Kind::Movies]);
+        assert_eq!(published_paths(&state_path), films);
+        move_all(&away, &movies);
+        assert!(scanner.mtime_changed());
+        assert!(scanner.scan_once().roots_failed.is_empty());
+        assert_eq!(published_paths(&state_path), films);
+        assert_eq!(counters.probe_calls.load(Ordering::SeqCst), 4);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn folders_that_fail_during_the_walk_keep_their_films_for_the_grace_time() {
+    for grace in [Duration::from_secs(3_600), Duration::ZERO] {
+        let (_temp, movies, tv, state_path) = fixture();
+        let films = four_films(&movies);
+        let (scanner, _counters, _stop) =
+            build_scanner_with_grace(&movies, &tv, &state_path, ProbeMode::Ok, "", grace);
+        assert!(scanner.scan_once().published());
+        walk_marker(&movies.join("m"));
+        let (scanner, summary) = scan_that_fails_from("m", scanner);
+        assert!(summary.completed());
+        if grace.is_zero() {
+            assert_eq!(published_paths(&state_path), films[..2]);
+            assert!(summary.roots_failed.is_empty());
+        } else {
+            assert_eq!(published_paths(&state_path), films);
+            assert_eq!((summary.found, summary.preserved), (2, 2));
+            assert_eq!(summary.roots_failed, vec![Kind::Movies]);
+        }
+        assert!(scanner.mtime_changed());
+        assert!(scanner.scan_once().roots_failed.is_empty());
+        assert_eq!(published_paths(&state_path), films);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn films_of_a_failing_folder_leave_when_the_grace_time_ends() {
+    let (_temp, movies, tv, state_path) = fixture();
+    let films = four_films(&movies);
+    let grace = Duration::from_secs(3);
+    let (scanner, _counters, _stop) =
+        build_scanner_with_grace(&movies, &tv, &state_path, ProbeMode::Ok, "", grace);
+    assert!(scanner.scan_once().published());
+    walk_marker(&movies.join("m"));
+    let (scanner, _) = scan_that_fails_from("m", scanner);
+    std::thread::sleep(Duration::from_millis(1_600));
+    let (scanner, _) = scan_that_fails_from("m", scanner);
+    assert_eq!(published_paths(&state_path), films);
+    std::thread::sleep(Duration::from_millis(1_600));
+    let (_scanner, summary) = scan_that_fails_from("m", scanner);
+    assert!(summary.completed() && summary.roots_failed.is_empty());
+    assert_eq!(published_paths(&state_path), films[..2]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn every_loss_has_its_own_grace_time() {
+    let (temp, movies, tv, state_path) = fixture();
+    let films = four_films(&movies);
+    let grace = Duration::from_secs(4);
+    let (scanner, _counters, _stop) =
+        build_scanner_with_grace(&movies, &tv, &state_path, ProbeMode::Ok, "", grace);
+    assert!(scanner.scan_once().published());
+    walk_marker(&movies.join("m"));
+    let (scanner, _) = scan_that_fails_from("m", scanner);
+    std::thread::sleep(Duration::from_secs(2));
+    std::fs::rename(&movies, temp.path().join("away")).unwrap();
+    scanner.scan_once();
+    assert_eq!(published_paths(&state_path), films);
+    std::thread::sleep(Duration::from_millis(2_100));
+    scanner.scan_once();
+    assert_eq!(published_paths(&state_path), films[..2]);
+    std::thread::sleep(Duration::from_secs(2));
+    scanner.scan_once();
+    assert!(published_paths(&state_path).is_empty());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn folder_that_still_fails_when_its_library_returns_gets_no_second_grace_time() {
+    let (temp, movies, tv, state_path) = fixture();
+    let films = four_films(&movies);
+    let grace = Duration::from_secs(4);
+    let (scanner, _counters, _stop) =
+        build_scanner_with_grace(&movies, &tv, &state_path, ProbeMode::Ok, "", grace);
+    assert!(scanner.scan_once().published());
+    walk_marker(&movies.join("m"));
+    let away = temp.path().join("away");
+    std::fs::rename(&movies, &away).unwrap();
+    scanner.scan_once();
+    std::thread::sleep(Duration::from_secs(2));
+    std::fs::rename(&away, &movies).unwrap();
+    let (scanner, _) = scan_that_fails_from("m", scanner);
+    assert_eq!(published_paths(&state_path), films);
+    std::thread::sleep(Duration::from_millis(2_100));
+    let (_scanner, _) = scan_that_fails_from("m", scanner);
+    assert_eq!(published_paths(&state_path), films[..2]);
+}
+
+#[cfg(unix)]
+#[test]
+fn grace_time_that_begins_in_a_retry_pass_ends() {
+    let (_temp, movies, tv, state_path) = fixture();
+    write_sparse(&movies.join("Locked/a.mkv"), BROKEN);
+    let mut config = make_config(&movies, &tv, &state_path, "");
+    Arc::get_mut(&mut config).unwrap().root_missing_grace = Duration::from_secs(2);
+    let (scanner, _counters, _stop) = build_scanner_with_config(config, ProbeMode::FailBroken);
+    assert!(scanner.scan_once().published());
+    let warnings = Arc::new(AtomicUsize::new(0));
+    let noted = Arc::clone(&warnings);
+    let hook = move |line: &str| {
+        noted.fetch_add(
+            usize::from(line.contains("failed during the scan")),
+            Ordering::SeqCst,
+        );
+    };
+    set_mode(&movies.join("Locked"), 0o000);
+    with_log(hook, || {
+        for _ in 0..2 {
+            std::thread::sleep(Duration::from_millis(80));
+            assert!(scanner.retry_failed_probes().completed());
+            assert_eq!(published_paths(&state_path), vec!["Locked/a.mkv"]);
+        }
+        std::thread::sleep(Duration::from_secs(2));
+        assert!(scanner.retry_failed_probes().completed());
+    });
+    set_mode(&movies.join("Locked"), 0o700);
+    assert!(published_paths(&state_path).is_empty());
+    assert_eq!(warnings.load(Ordering::SeqCst), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn film_hidden_in_the_scan_in_which_its_library_dies_leaves_the_list() {
+    for (rule, text) in [(".kinoignore", "secret\n"), ("secret/.kinoignore", "")] {
+        for folder_stays in [false, true] {
+            let (temp, movies, tv, state_path) = fixture();
+            for film in ["a/a.mkv", "secret/s.mkv", "z/z.mkv"] {
+                write_sparse(&movies.join(film), BIG);
+            }
+            std::os::unix::fs::symlink("../secret/s.mkv", movies.join("a/link.mkv")).unwrap();
+            let (scanner, _counters, _stop) =
+                build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
+            assert_eq!(scanner.scan_once().items, 4);
+            write_text(&movies.join(rule), text);
+            walk_marker(&movies.join("t"));
+            let (from, to) = (movies.clone(), temp.path().join("away"));
+            let hook = at_marker("t", move || {
+                move_all(&from, &to);
+                if !folder_stays {
+                    std::fs::remove_dir(&from).unwrap();
+                }
+            });
+            let summary = with_log(hook, || scanner.scan_once());
+            assert_eq!(summary.roots_failed, vec![Kind::Movies]);
+            assert_eq!(published_paths(&state_path), vec!["a/a.mkv", "z/z.mkv"]);
+            scanner.scan_once();
+            assert_eq!(published_paths(&state_path), vec!["a/a.mkv", "z/z.mkv"]);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn link_turned_to_a_hidden_film_leaves_the_list_also_when_the_library_dies() {
+    let (temp, movies, tv, state_path) = fixture();
+    write_sparse(&movies.join("a.mkv"), BIG);
+    write_sparse(&movies.join("secret/s.mkv"), BIG);
+    let link = movies.join("link.mkv");
+    std::os::unix::fs::symlink("a.mkv", &link).unwrap();
+    let (scanner, _counters, _stop) =
+        build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "secret");
+    assert_eq!(scanner.scan_once().items, 2);
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink("secret/s.mkv", &link).unwrap();
+    walk_marker(&movies.join("t"));
+    let away = temp.path().join("away");
+    let hook = at_marker("t", move || move_all(&movies, &away));
+    let summary = with_log(hook, || scanner.scan_once());
+    assert_eq!(summary.roots_failed, vec![Kind::Movies]);
+    assert_eq!(published_paths(&state_path), vec!["a.mkv"]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn rule_that_the_dying_disk_does_not_return_hides_no_film() {
+    let (temp, movies, tv, state_path) = fixture();
+    let films = four_films(&movies);
+    write_text(&movies.join("y/.kinoignore"), "other\n");
+    let (scanner, _counters, _stop) = build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
+    assert!(scanner.scan_once().published());
+    walk_marker(&movies.join("m"));
+    let (from, to) = (movies.clone(), temp.path().join("away"));
+    let summary = std::thread::spawn(move || {
+        let mut fails = at_marker("m", || {
+            refuse_system_call(libc::SYS_read, libc::EIO);
+        });
+        let mut dies = at_marker("y", move || {
+            move_all(&from, &to);
+            std::fs::remove_dir(&from).unwrap();
+        });
+        let hook = move |line: &str| {
+            fails(line);
+            dies(line);
+        };
+        with_log(hook, || scanner.scan_once())
+    })
+    .join()
+    .unwrap();
+    assert!(temp.path().join("away").exists());
+    assert_eq!(summary.roots_failed, vec![Kind::Movies]);
+    assert_eq!(published_paths(&state_path), films);
+}
+
+#[test]
+fn folder_that_was_away_only_for_the_walk_is_looked_at_again() {
+    let (temp, movies, tv, state_path) = fixture();
+    let films = four_films(&movies);
+    for marker in ["m", "yy"] {
+        walk_marker(&movies.join(marker));
+    }
+    let (scanner, _counters, _stop) = build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
+    assert!(scanner.scan_once().published());
+    let modified = std::fs::metadata(&movies).unwrap().modified().unwrap();
+    let (folder, away) = (movies.join("y"), temp.path().join("away"));
+    let mut leaves = at_marker("m", {
+        let (folder, away) = (folder.clone(), away.clone());
+        move || std::fs::rename(folder, away).unwrap()
+    });
+    let mut returns = at_marker("yy", move || {
+        std::fs::rename(away, folder).unwrap();
+        File::open(movies).unwrap().set_modified(modified).unwrap();
+    });
+    let hook = move |line: &str| {
+        leaves(line);
+        returns(line);
+    };
+    with_log(hook, || scanner.scan_once());
+    assert_eq!(published_paths(&state_path), films);
+    assert!(scanner.mtime_changed());
+    assert!(scanner.scan_once().completed());
+    assert!(!scanner.mtime_changed());
+}
+
+#[test]
+fn library_that_comes_back_during_the_walk_keeps_its_films_but_no_hidden_one() {
+    let (temp, movies, tv, state_path) = fixture();
+    four_films(&movies);
+    write_sparse(&movies.join("secret/s.mkv"), BIG);
+    write_sparse(&movies.join("p/p.mkv"), BIG);
+    std::os::unix::fs::symlink("../secret/s.mkv", movies.join("p/link.mkv")).unwrap();
+    let (scanner, counters, _stop) = build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
+    assert_eq!(scanner.scan_once().items, 7);
+    walk_marker(&movies.join("m"));
+    walk_marker(&movies.join("t"));
+    write_sparse(&movies.join("p/new.mkv"), BIG);
+    let away = temp.path().join("away");
+    std::fs::create_dir(&away).unwrap();
+    let paths = |name: &str| (movies.join(name), away.join(name));
+    let ((p, p_away), (secret, secret_away)) = (paths("p"), paths("secret"));
+    let mut dies = at_marker("m", {
+        let paths = [
+            (p.clone(), p_away.clone()),
+            (secret.clone(), secret_away.clone()),
+        ];
+        move || {
+            for (from, to) in paths {
+                std::fs::rename(from, to).unwrap();
+            }
+        }
+    });
+    let rules = movies.join(".kinoignore");
+    let mut returns = at_marker("t", move || {
+        std::fs::rename(p_away, p).unwrap();
+        std::fs::rename(secret_away, secret).unwrap();
+        std::fs::write(rules, "secret\n").unwrap();
+    });
+    let hook = move |line: &str| {
+        dies(line);
+        returns(line);
+    };
+    let summary = with_log(hook, || scanner.scan_once());
+    assert!(movies.join("secret").exists());
+    assert!(summary.completed());
+    let films = vec!["a/a.mkv", "b/b.mkv", "p/p.mkv", "y/y.mkv", "z/z.mkv"];
+    assert_eq!(published_paths(&state_path), films);
+    assert!(scanner.mtime_changed());
+    assert!(scanner.scan_once().roots_failed.is_empty());
+    assert_eq!(published_paths(&state_path).len(), 6);
+    assert_eq!(counters.probe_calls.load(Ordering::SeqCst), 8);
+}
+
+#[test]
+fn folder_deleted_during_the_walk_leaves_the_list() {
+    let (_temp, movies, tv, state_path) = fixture();
+    four_films(&movies);
+    let (scanner, _counters, _stop) = build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
+    assert!(scanner.scan_once().published());
+    walk_marker(&movies.join("m"));
+    let deleted = movies.join("y");
+    let hook = at_marker("m", move || std::fs::remove_dir_all(deleted).unwrap());
+    let summary = with_log(hook, || scanner.scan_once());
+    assert!(!movies.join("y").exists());
+    assert!(summary.completed() && summary.roots_failed.is_empty());
+    assert_eq!(
+        published_paths(&state_path),
+        vec!["a/a.mkv", "b/b.mkv", "z/z.mkv"]
+    );
+}
+
+#[test]
+fn library_that_comes_back_after_the_walk_keeps_its_films() {
+    let (temp, movies, tv, state_path) = fixture();
+    let films = four_films(&movies);
+    let (scanner, counters, _stop) = build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
+    assert!(scanner.scan_once().published());
+    let away = temp.path().join("away");
+    move_all(&movies, &away);
+    std::fs::create_dir_all(movies.join("zz").join(["d"; 70].join("/"))).unwrap();
+    let back = movies.clone();
+    let hook = move |line: &str| {
+        if line.contains("maximum depth") {
+            move_all(&away, &back);
+        }
+    };
+    let summary = with_log(hook, || scanner.scan_once());
+    assert_eq!((summary.found, summary.preserved), (0, 4));
+    assert_eq!(published_paths(&state_path), films);
+    assert!(scanner.mtime_changed());
+    assert_eq!(scanner.scan_once().reused, 4);
+    assert_eq!(counters.probe_calls.load(Ordering::SeqCst), 4);
+}
+
+#[cfg(unix)]
+#[test]
+fn folder_replaced_by_a_link_leaves_the_list() {
+    let (_temp, movies, tv, state_path) = fixture();
+    four_films(&movies);
+    let (scanner, _counters, _stop) = build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
+    assert!(scanner.scan_once().published());
+    std::fs::rename(movies.join("y"), movies.join("moved")).unwrap();
+    std::os::unix::fs::symlink("moved", movies.join("y")).unwrap();
+    assert!(scanner.scan_once().published());
+    assert_eq!(
+        published_paths(&state_path),
+        vec!["a/a.mkv", "b/b.mkv", "moved/y.mkv", "z/z.mkv"]
+    );
+}
+
+struct Running {
+    counters: Counters,
+    stop: Stop,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Running {
+    fn start(ctx: (ScanCtx, Counters, Stop)) -> Self {
+        let (ctx, counters, stop) = ctx;
+        let scanner = Scanner::new(ctx);
+        let running = Self {
+            counters,
+            stop,
+            thread: Some(std::thread::spawn(move || scanner.run())),
+        };
+        assert!(running.reaches(1));
+        running
+    }
+
+    fn passes(&self) -> usize {
+        self.counters.ended.lock().unwrap().len()
+    }
+
+    fn reaches(&self, passes: usize) -> bool {
+        wait_long(|| self.passes() >= passes)
+    }
+
+    fn stays_at(&self, passes: usize) -> bool {
+        self.stays_for(Duration::from_millis(3_300), passes)
+    }
+
+    // An extra scan needs up to 9 s: the agent waits at least a second before each step to it.
+    fn stays_long_at(&self, passes: usize) -> bool {
+        self.stays_for(Duration::from_secs(9), passes)
+    }
+
+    fn stays_for(&self, time: Duration, passes: usize) -> bool {
+        std::thread::sleep(time);
+        self.passes() == passes
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.stop.request();
+        let ended = self.thread.take().unwrap().join();
+        if !std::thread::panicking() {
+            ended.unwrap();
+        }
+    }
+}
+
+fn checking_every_second(
+    dirs: (&Path, &Path, &Path),
+    change: impl FnOnce(&mut Config),
+) -> (ScanCtx, Counters, Stop) {
+    let (movies, tv, state_path) = dirs;
+    let mut config = make_config(movies, tv, state_path, "");
+    let config_mut = Arc::get_mut(&mut config).unwrap();
+    config_mut.mtime_check_interval = Duration::from_secs(1);
+    change(config_mut);
+    let (mut ctx, counters, stop) = scan_ctx(config, ProbeMode::Ok);
+    ctx.trigger_distance = Duration::from_millis(100);
+    (ctx, counters, stop)
+}
+
+#[test]
+fn missing_library_starts_no_full_scan_until_something_changes() {
+    let (temp, movies, tv, state_path) = fixture();
+    write_sparse(&movies.join("a/a.mkv"), BIG);
+    write_sparse(&tv.join("b.mkv"), BIG);
+    let agent = Running::start(checking_every_second((&movies, &tv, &state_path), |_| {}));
+    let away = temp.path().join("away");
+    std::fs::rename(&tv, &away).unwrap();
+    assert!(agent.reaches(2));
+    assert!(agent.stays_long_at(2), "{} passes", agent.passes());
+    write_sparse(&movies.join("a/new.mkv"), BIG);
+    assert!(agent.reaches(3));
+    assert_eq!(
+        published_paths(&state_path),
+        vec!["a/a.mkv", "a/new.mkv", "b.mkv"]
+    );
+    std::fs::rename(&away, &tv).unwrap();
+    write_sparse(&tv.join("c.mkv"), BIG);
+    assert!(agent.reaches(4));
+    assert_eq!(published_paths(&state_path).len(), 4);
+    assert!(agent.stays_at(4), "{} passes", agent.passes());
+}
+
+#[test]
+fn films_of_a_missing_library_leave_when_the_grace_time_ends() {
+    let (_temp, movies, tv, state_path) = fixture();
+    write_sparse(&movies.join("a.mkv"), BIG);
+    write_sparse(&tv.join("b.mkv"), BIG);
+    let agent = Running::start(checking_every_second(
+        (&movies, &tv, &state_path),
+        |config| config.root_missing_grace = Duration::from_secs(3),
+    ));
+    std::fs::remove_dir_all(&tv).unwrap();
+    assert!(agent.reaches(2));
+    assert_eq!(published_paths(&state_path), vec!["a.mkv", "b.mkv"]);
+    assert!(agent.reaches(3));
+    assert_eq!(published_paths(&state_path), vec!["a.mkv"]);
+    assert!(agent.stays_at(3), "{} passes", agent.passes());
+}
+
+#[test]
+fn library_that_was_never_there_does_not_hurry_the_next_scan() {
+    let (_temp, movies, tv, state_path) = fixture();
+    write_sparse(&movies.join("a.mkv"), BIG);
+    let agent = Running::start(checking_every_second(
+        (&movies, &tv, &state_path),
+        |config| config.root_missing_grace = Duration::from_secs(5),
+    ));
+    std::thread::sleep(Duration::from_millis(5_200));
+    std::fs::remove_dir_all(&movies).unwrap();
+    assert!(agent.reaches(2));
+    assert_eq!(published_paths(&state_path), vec!["a.mkv"]);
+    assert!(agent.reaches(3));
+    assert!(published_paths(&state_path).is_empty());
+    assert!(agent.stays_at(3), "{} passes", agent.passes());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn folders_that_go_on_failing_start_no_full_scan() {
+    let (_temp, movies, tv, state_path) = fixture();
+    let films = four_films(&movies);
+    walk_marker(&movies.join("m"));
+    let (ctx, counters, stop) = checking_every_second((&movies, &tv, &state_path), |_| {});
+    let scanner = Scanner::new(ctx);
+    assert!(scanner.scan_once().published());
+    let thread = std::thread::spawn(move || {
+        let hook = at_marker("m", || refuse_system_call(libc::SYS_getdents64, libc::EIO));
+        with_log(hook, || scanner.run());
+    });
+    let agent = Running {
+        counters,
+        stop,
+        thread: Some(thread),
+    };
+    assert!(agent.reaches(2));
+    assert!(agent.stays_long_at(2), "{} passes", agent.passes());
+    assert_eq!(published_paths(&state_path), films);
+}
+
+#[cfg(target_os = "linux")]
+fn film_name(film: &File) -> String {
+    use std::os::fd::AsRawFd;
+
+    let link = format!("/proc/self/fd/{}", film.as_raw_fd());
+    let path = std::fs::read_link(link).unwrap();
+    path.file_name().unwrap().to_str().unwrap().to_owned()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn film_that_has_waited_longest_is_tried_first() {
+    let (_temp, movies, tv, state_path) = fixture();
+    write_sparse(&movies.join("z.mkv"), BROKEN);
+    let config = make_config(&movies, &tv, &state_path, "");
+    let (mut ctx, _counters, _stop) = scan_ctx(config, ProbeMode::Ok);
+    ctx.retry_pass = Duration::ZERO;
+    let tried = Arc::new(Mutex::new(Vec::new()));
+    let noted = Arc::clone(&tried);
+    ctx.probe = Box::new(move |film| {
+        noted.lock().unwrap().push(film_name(&film));
+        ProbeOutcome::Failed {
+            at_unix: now_unix(),
+        }
+    });
+    let scanner = Scanner::new(ctx);
+    assert_eq!(scanner.scan_once().probe_failures, 1);
+    write_sparse(&movies.join("a.mkv"), BROKEN);
+    assert_eq!(scanner.scan_once().probe_failures, 1);
+    std::thread::sleep(Duration::from_millis(80));
+    assert_eq!(scanner.retry_failed_probes().found, 1);
+    assert_eq!(scanner.retry_failed_probes().found, 1);
+    assert_eq!(*tried.lock().unwrap(), ["z.mkv", "a.mkv", "z.mkv", "a.mkv"]);
+}
+
+#[test]
+fn failed_film_that_has_changed_is_tried_at_the_next_folder_check() {
+    let (_temp, movies, tv, state_path) = fixture();
+    let long_ago = UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    let copy = |name: &str, size| {
+        write_sparse(&movies.join(name), size);
+        let film = File::open(movies.join(name)).unwrap();
+        film.set_modified(long_ago).unwrap();
+    };
+    copy("a.mkv", BROKEN);
+    copy("b.mkv", BROKEN);
+    let (mut ctx, counters, stop) = checking_every_second((&movies, &tv, &state_path), |config| {
+        config.probe_fail_retry = Duration::from_secs(3_600);
+    });
+    let probes = Arc::clone(&counters.probe_calls);
+    ctx.probe = Box::new(move |film| {
+        probes.fetch_add(1, Ordering::SeqCst);
+        if film.metadata().unwrap().len() == BROKEN {
+            ProbeOutcome::Failed {
+                at_unix: now_unix(),
+            }
+        } else {
+            ProbeOutcome::Ok(ProbeMeta::default())
+        }
+    });
+    let agent = Running::start((ctx, counters, stop));
+    copy("a.mkv", BIG);
+    assert!(agent.reaches(2));
+    assert_eq!(agent.counters.probe_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        published_index(&state_path)
+            .get(Kind::Movies, "a.mkv")
+            .unwrap()
+            .size,
+        BIG
+    );
+    assert!(agent.stays_at(2), "{} passes", agent.passes());
+}
+
+#[test]
+fn failed_film_that_has_changed_waits_as_after_its_first_failure() {
+    let (_temp, movies, tv, state_path) = fixture();
+    let film = movies.join("a.mkv");
+    write_sparse(&film, BROKEN);
+    let mut config = make_config(&movies, &tv, &state_path, "");
+    Arc::get_mut(&mut config).unwrap().probe_fail_retry = Duration::from_secs(1);
+    let (scanner, _counters, _stop) = build_scanner_with_config(config, ProbeMode::FailBroken);
+    assert_eq!(scanner.scan_once().probe_failures, 1);
+    std::thread::sleep(Duration::from_millis(1_100));
+    assert_eq!(scanner.retry_failed_probes().probe_failures, 1);
+    let changed = UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    File::open(&film).unwrap().set_modified(changed).unwrap();
+    assert_eq!(scanner.scan_once().probe_failures, 1);
+    std::thread::sleep(Duration::from_millis(1_100));
+    assert_eq!(scanner.retry_failed_probes().probe_failures, 1);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn retry_pass_ends_after_a_while_and_the_next_one_goes_on() {
+    let (_temp, movies, tv, state_path) = fixture();
+    let films = ["a.mkv", "b.mkv", "c.mkv", "d.mkv"];
+    for film in films {
+        write_sparse(&movies.join(film), BIG);
+    }
+    let config = make_config(&movies, &tv, &state_path, "");
+    let (mut ctx, counters, _stop) = scan_ctx(config, ProbeMode::Ok);
+    ctx.retry_pass = Duration::from_millis(500);
+    let tried = Arc::new(Mutex::new(Vec::new()));
+    let noted = Arc::clone(&tried);
+    ctx.probe = Box::new(move |file| {
+        noted.lock().unwrap().push(film_name(&file));
+        std::thread::sleep(Duration::from_millis(400));
+        ProbeOutcome::Failed {
+            at_unix: now_unix(),
+        }
+    });
+    let scanner = Scanner::new(ctx);
+    assert_eq!(scanner.scan_once().probe_failures, 4);
+    std::thread::sleep(Duration::from_millis(80));
+    tried.lock().unwrap().clear();
+    let first = scanner.retry_failed_probes();
+    assert!(first.completed() && !first.published());
+    assert_eq!((first.found, first.items), (2, 4));
+    assert_eq!(scanner.retry_failed_probes().found, 2);
+    assert_eq!(*tried.lock().unwrap(), films);
+    assert_eq!(counters.published_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(published_paths(&state_path), films);
+}
+
+#[test]
+fn films_that_fail_slowly_do_not_hold_back_a_new_film() {
+    let (_temp, movies, tv, state_path) = fixture();
+    for number in 0..60 {
+        write_sparse(&movies.join(format!("bad{number:02}.mkv")), BROKEN);
+    }
+    let (mut ctx, counters, stop) = checking_every_second((&movies, &tv, &state_path), |config| {
+        config.probe_fail_retry = Duration::from_millis(100);
+    });
+    ctx.retry_pass = Duration::from_secs(2);
+    let first_scan = Arc::new(AtomicBool::new(true));
+    let scanning = Arc::clone(&first_scan);
+    ctx.probe = Box::new(move |file| {
+        if file.metadata().unwrap().len() != BROKEN {
+            return ProbeOutcome::Ok(ProbeMeta::default());
+        }
+        if !scanning.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        ProbeOutcome::Failed {
+            at_unix: now_unix(),
+        }
+    });
+    let agent = Running::start((ctx, counters, stop));
+    first_scan.store(false, Ordering::SeqCst);
+    assert!(wait_until(|| {
+        agent.counters.begin_calls.load(Ordering::SeqCst) >= 2
+    }));
+    write_sparse(&movies.join("new.mkv"), BIG);
+    assert!(wait_long(|| published_calls_reach(&agent.counters, 2)));
+    assert!(published_paths(&state_path).contains(&"new.mkv".to_owned()));
+}
+
+#[test]
+fn film_that_fails_again_waits_twice_as_long() {
+    let (_temp, movies, tv, state_path) = fixture();
+    write_sparse(&movies.join("a.mkv"), BROKEN);
+    let mut config = make_config(&movies, &tv, &state_path, "");
+    Arc::get_mut(&mut config).unwrap().probe_fail_retry = Duration::from_secs(1);
+    let (scanner, _counters, _stop) =
+        build_scanner_with_config(Arc::clone(&config), ProbeMode::FailBroken);
+    assert_eq!(scanner.scan_once().probe_failures, 1);
+    std::thread::sleep(Duration::from_millis(1_100));
+    assert_eq!(scanner.retry_failed_probes().probe_failures, 1);
+    std::thread::sleep(Duration::from_millis(1_100));
+    assert_eq!(scanner.retry_failed_probes().found, 0);
+    assert!(scanner.scan_once().completed());
+    assert_eq!(scanner.retry_failed_probes().found, 0);
+    std::thread::sleep(Duration::from_millis(1_000));
+    assert_eq!(scanner.retry_failed_probes().probe_failures, 1);
+    drop(scanner);
+    std::thread::sleep(Duration::from_millis(1_100));
+    let (restarted, _counters, _stop) = build_scanner_with_config(config, ProbeMode::FailBroken);
+    assert_eq!(restarted.scan_once().reused, 1);
+    assert_eq!(restarted.retry_failed_probes().probe_failures, 1);
+}
+
+#[test]
+fn first_scan_names_the_excluded_folders_that_it_did_not_find() {
+    let (_temp, movies, tv, state_path) = fixture();
+    let films = [
+        "E\u{301}te\u{301}/a.mkv",
+        "[Private]/b.mkv",
+        "#family/c.mkv",
+        "Found/d.mkv",
+        "Both/e.mkv",
+        ".hidden/f.mkv",
+    ];
+    for film in films {
+        write_sparse(&movies.join(film), BIG);
+    }
+    write_text(&movies.join("Notes/list.txt"), "x");
+    let rules =
+        "\u{c9}t\u{e9},[Private],#family,/media/movies/Found,found,Both/,/both,.hidden,*.txt";
+    let (scanner, _counters, _stop) =
+        build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, rules);
+    let warnings = Arc::new(Mutex::new(Vec::new()));
+    let noted = Arc::clone(&warnings);
+    let hook = move |line: &str| {
+        if line.contains("EXCLUDE_DIRS") {
+            noted.lock().unwrap().push(line.to_owned());
+        }
+    };
+    with_log(hook, || {
+        assert!(scanner.scan_once().completed());
+        assert!(scanner.scan_once().completed());
+    });
+    assert_eq!(published_paths(&state_path).len(), 3);
+    let warnings = warnings.lock().unwrap();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    let named = "\"\u{c9}t\u{e9}\", \"[Private]\", \"#family\", \"/media/movies/Found\"";
+    assert!(warnings[0].contains(named), "{warnings:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn rules_are_not_called_wrong_while_a_library_cannot_be_read() {
+    for damage in ["missing", "empty", "locked"] {
+        let (temp, movies, tv, state_path) = fixture();
+        write_sparse(&movies.join("a.mkv"), BIG);
+        write_sparse(&tv.join("Private/b.mkv"), BIG);
+        let (before, _counters, _stop) =
+            build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
+        assert_eq!(before.scan_once().items, 2);
+        drop(before);
+        let away = temp.path().join("away");
+        if damage == "locked" {
+            set_mode(&tv, 0o000);
+        } else {
+            std::fs::rename(&tv, &away).unwrap();
+        }
+        if damage == "empty" {
+            std::fs::create_dir(&tv).unwrap();
+        }
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let noted = Arc::clone(&lines);
+        let hook = move |line: &str| {
+            if line.contains("EXCLUDE_DIRS") {
+                noted.lock().unwrap().push(line.to_owned());
+            }
+        };
+        let (scanner, _counters, _stop) =
+            build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "Private,wrong");
+        with_log(hook, || {
+            assert!(scanner.scan_once().completed());
+            assert!(lines.lock().unwrap().is_empty(), "{damage}: {lines:?}");
+            if damage == "locked" {
+                set_mode(&tv, 0o700);
+            } else {
+                std::fs::rename(&away, &tv).unwrap();
+            }
+            assert!(scanner.scan_once().completed());
+            assert!(scanner.scan_once().completed());
+        });
+        let lines = lines.lock().unwrap();
+        assert_eq!(lines.len(), 1, "{damage}: {lines:?}");
+        assert!(lines[0].contains("\"wrong\"") && !lines[0].contains("Private"));
+        assert!(
+            lines[0].contains("docs/settings.md") && lines[0].len() < 200,
+            "{lines:?}"
+        );
+    }
+}
+
+#[test]
+fn rule_with_escaped_brackets_hides_the_folder() {
+    let rules = parse_env("[[]Private]");
+    assert!(is_excluded(
+        &["[Private]", "a.mkv"],
+        &rules,
+        false,
+        Some(BIG)
+    ));
+}
+
+#[test]
+fn last_line_of_a_scan_counts_the_films_that_could_not_be_read() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_temp, movies, tv, state_path) = fixture();
+    write_sparse(&movies.join("a.mkv"), BIG);
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let noted = Arc::clone(&lines);
+    let hook = move |line: &str| {
+        if line.contains("Catalog scan finished") {
+            noted.lock().unwrap().push(line.to_owned());
+        }
+    };
+    let (scanner, _counters, _stop) =
+        build_scanner(&movies, &tv, &state_path, ProbeMode::FailBroken, "");
+    with_log(hook, || {
+        assert!(scanner.scan_once().completed());
+        write_sparse(&movies.join("b.mkv"), BROKEN);
+        write_sparse(&movies.join("closed.mkv"), BIG);
+        let closed = std::fs::Permissions::from_mode(0o000);
+        std::fs::set_permissions(movies.join("closed.mkv"), closed).unwrap();
+        assert!(scanner.scan_once().completed());
+        assert!(scanner.scan_once().completed());
+    });
+    let lines = lines.lock().unwrap();
+    assert_eq!(lines.len(), 3);
+    assert!(lines[0].starts_with("INFO Catalog scan finished: 1 media files in "));
+    assert!(lines[0].ends_with('s'));
+    for line in &lines[1..] {
+        assert!(line.starts_with("WARN Catalog scan finished: 2 media files in "));
+        assert!(
+            line.contains("; files and folders that could not be opened: 1 "),
+            "{line}"
+        );
+        assert!(
+            line.contains("; films that ffprobe could not read: 1 "),
+            "{line}"
+        );
+        assert!(line.ends_with("; the log names them, at most 20 an hour)"));
+        assert!(!line.contains(".mkv"), "{line}");
+    }
+}
+
+#[test]
+fn saved_files_that_cannot_be_used_are_named_with_the_reason() {
+    let (_temp, movies, tv, state_path) = fixture();
+    for name in ["a.mkv", "b.mkv", "c.mkv"] {
+        write_sparse(&movies.join(name), BIG);
+    }
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let noted = Arc::clone(&lines);
+    let hook = move |line: &str| {
+        if line.starts_with("WARN") {
+            noted.lock().unwrap().push(line.to_owned());
+        }
+    };
+    let files = ["catalog.v1.jsonl", "dirs.v1.jsonl", "journal.v1.jsonl"];
+    drop(build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, ""));
+    for file in files {
+        std::fs::create_dir(state_path.join(file)).unwrap();
+    }
+    with_log(hook, || {
+        let (scanner, _counters, _stop) =
+            build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
+        scanner.scan_once();
+    });
+    let lines = lines.lock().unwrap();
+    let count = |text: &str| lines.iter().filter(|line| line.contains(text)).count();
+    for text in [
+        "cannot read the saved film list: ",
+        "cannot read the saved folders: ",
+        "cannot read the saved probe results: ",
+        "cannot save probe results: ",
+    ] {
+        assert_eq!(count(text), 1, "{text}: {lines:?}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn saved_probe_results_that_cannot_be_removed_are_named() {
+    let (_temp, movies, tv, state_path) = fixture();
+    write_sparse(&movies.join("a.mkv"), BIG);
+    write_sparse(&movies.join("b.mkv"), BIG);
+    let config = make_config(&movies, &tv, &state_path, "");
+    let (mut ctx, _counters, _stop) = scan_ctx(config, ProbeMode::Ok);
+    let journal = state_path.join("journal.v1.jsonl");
+    ctx.probe = Box::new(move |film| {
+        if film_name(&film) == "b.mkv" {
+            std::fs::remove_file(&journal).unwrap();
+            std::fs::create_dir(&journal).unwrap();
+        }
+        ProbeOutcome::Ok(ProbeMeta::default())
+    });
+    let warnings = Arc::new(AtomicUsize::new(0));
+    let noted = Arc::clone(&warnings);
+    let hook = move |line: &str| {
+        let named = line.contains("cannot remove the saved probe results: ");
+        noted.fetch_add(usize::from(named), Ordering::SeqCst);
+    };
+    let scanner = Scanner::new(ctx);
+    assert!(with_log(hook, || scanner.scan_once()).published());
+    assert_eq!(warnings.load(Ordering::SeqCst), 1);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn link_to_a_name_that_no_request_can_ask_for_is_not_listed() {
+    let (_temp, movies, tv, state_path) = fixture();
+    write_sparse(&movies.join("a\\b.mkv"), BIG);
+    write_sparse(&movies.join("c.mkv"), BIG);
+    for (target, link) in [("a\\b.mkv", "bad.mkv"), ("c.mkv", "good.mkv")] {
+        std::os::unix::fs::symlink(target, movies.join(link)).unwrap();
+    }
+    let (scanner, _counters, _stop) = build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
+    assert!(scanner.scan_once().published());
+    assert_eq!(published_paths(&state_path), vec!["c.mkv", "good.mkv"]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn folder_with_a_very_old_date_does_not_look_unreadable() {
+    let temp = tempfile::tempdir_in("/dev/shm").unwrap();
+    let [movies, tv, state_path] = ["movies", "tv", "state"].map(|name| temp.path().join(name));
+    let film = movies.join("Old/a.mkv");
+    write_sparse(&film, BIG);
+    std::fs::create_dir(&tv).unwrap();
+    write_text(&movies.join("Old/.kinoignore"), "b.mkv");
+    let date = std::time::UNIX_EPOCH - Duration::from_secs(9_300_000_000);
+    for path in [&film, &movies.join("Old/.kinoignore"), &movies.join("Old")] {
+        let times = std::fs::FileTimes::new().set_modified(date);
+        File::open(path).unwrap().set_times(times).unwrap();
+    }
+    let (scanner, _counters, _stop) = build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "");
+    let summary = scanner.scan_once();
+    assert_eq!((summary.items, summary.scan_errors), (1, 0));
+    assert!(!scanner.mtime_changed());
+    assert_eq!(scanner.scan_once().reused, 1);
+    write_text(&movies.join("Old/.kinoignore"), "a.mkv");
+    assert!(scanner.mtime_changed());
 }

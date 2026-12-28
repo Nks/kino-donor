@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::File;
@@ -9,7 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use cap_std::fs::{Dir, OpenOptions, OpenOptionsExt};
-use rustix::fs::OFlags;
+use rustix::fs::{Mode, OFlags};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -124,15 +125,13 @@ impl StateDir {
         Journal::new(self, flush_every)
     }
 
-    pub fn save_dirs<I>(&self, entries: I) -> io::Result<()>
-    where
-        I: IntoIterator,
-        I::Item: IntoDirEntry,
-    {
+    pub fn save_dirs(&self, dirs: &HashMap<String, i64>) -> io::Result<()> {
         let mut output = AtomicWriter::create(self, DIRS_FILE)?;
-        for entry in entries {
-            let (path, mtime_ns) = entry.into_dir_entry();
-            let line = DirEntry { path, mtime_ns };
+        for (path, mtime_ns) in dirs {
+            let line = DirEntry {
+                path: path.as_str().into(),
+                mtime_ns: *mtime_ns,
+            };
             let mut bytes = serde_json::to_vec(&line).map_err(json_error)?;
             bytes.push(b'\n');
             output.write_all(&bytes)?;
@@ -141,11 +140,17 @@ impl StateDir {
     }
 
     pub fn load_dirs(&self) -> HashMap<String, i64> {
-        read_dirs(self).unwrap_or_default()
+        read_dirs(self).unwrap_or_else(|error| {
+            log::warn!("cannot read the saved folders: {error}");
+            HashMap::new()
+        })
     }
 
     pub fn load_journal(&self) -> JournalMap {
-        read_journal(self).unwrap_or_default()
+        read_journal(self).unwrap_or_else(|error| {
+            log::warn!("cannot read the saved probe results: {error}");
+            HashMap::new()
+        })
     }
 
     pub fn load_index(&self) -> Option<Index> {
@@ -159,7 +164,10 @@ impl StateDir {
                 shared.rebuild_after = None;
                 return None;
             }
-            Err(_) => return None,
+            Err(error) => {
+                log::warn!("cannot read the saved film list: {error}");
+                return None;
+            }
         };
         shared.set_catalog(open_read(self, CATALOG_FILE).ok(), generation);
         if let Some(publish) = self.valid_publish(&catalog, index.len()) {
@@ -306,8 +314,10 @@ impl StateDir {
     }
 
     fn sync_dir(&self) -> io::Result<()> {
-        let owned = self.dir.as_fd().try_clone_to_owned()?;
-        File::from(owned).sync_all()
+        // With glibc, cap-std opens a folder with O_PATH, and fsync refuses such a handle.
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        let folder = rustix::fs::openat(self.dir.as_ref(), ".", flags, Mode::empty())?;
+        Ok(rustix::fs::fsync(folder)?)
     }
 }
 
@@ -732,62 +742,10 @@ impl Journal {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DirEntry {
-    pub path: String,
-    pub mtime_ns: i64,
-}
-
-pub trait IntoDirEntry {
-    fn into_dir_entry(self) -> (String, i64);
-}
-
-impl IntoDirEntry for DirEntry {
-    fn into_dir_entry(self) -> (String, i64) {
-        (self.path, self.mtime_ns)
-    }
-}
-
-impl IntoDirEntry for &DirEntry {
-    fn into_dir_entry(self) -> (String, i64) {
-        (self.path.clone(), self.mtime_ns)
-    }
-}
-
-impl<P> IntoDirEntry for (P, i64)
-where
-    P: AsRef<str>,
-{
-    fn into_dir_entry(self) -> (String, i64) {
-        (self.0.as_ref().to_owned(), self.1)
-    }
-}
-
-impl<P> IntoDirEntry for (P, &i64)
-where
-    P: AsRef<str>,
-{
-    fn into_dir_entry(self) -> (String, i64) {
-        (self.0.as_ref().to_owned(), *self.1)
-    }
-}
-
-impl<P> IntoDirEntry for &(P, i64)
-where
-    P: AsRef<str>,
-{
-    fn into_dir_entry(self) -> (String, i64) {
-        (self.0.as_ref().to_owned(), self.1)
-    }
-}
-
-impl<P> IntoDirEntry for &(P, &i64)
-where
-    P: AsRef<str>,
-{
-    fn into_dir_entry(self) -> (String, i64) {
-        (self.0.as_ref().to_owned(), *self.1)
-    }
+#[derive(Serialize, Deserialize)]
+struct DirEntry<'a> {
+    path: Cow<'a, str>,
+    mtime_ns: i64,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -980,8 +938,8 @@ fn read_dirs(state: &StateDir) -> io::Result<HashMap<String, i64>> {
             CappedLine::End => break,
             CappedLine::Oversized(_) => {}
             CappedLine::Line(line) => {
-                if let Ok(entry) = serde_json::from_slice::<DirEntry>(&line) {
-                    result.insert(entry.path, entry.mtime_ns);
+                if let Ok(entry) = serde_json::from_slice::<DirEntry<'_>>(&line) {
+                    result.insert(entry.path.into_owned(), entry.mtime_ns);
                 }
             }
         }
@@ -1032,4 +990,26 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    #[test]
+    fn folder_is_synced_also_through_a_handle_that_only_names_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut state = StateDir::open(temp.path()).unwrap();
+        let path_only = rustix::fs::openat(
+            rustix::fs::CWD,
+            temp.path(),
+            OFlags::PATH | OFlags::DIRECTORY,
+            Mode::empty(),
+        )
+        .unwrap();
+        state.dir = Arc::new(Dir::from_std_file(File::from(path_only)));
+        state.sync_dir().unwrap();
+    }
 }

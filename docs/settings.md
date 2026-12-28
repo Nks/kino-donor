@@ -52,10 +52,12 @@ If the file with the counted traffic, `usage.json`, is damaged, the agent writes
 | `TV_HOST_DIR` | `./media/tv` | Folder with series on your machine. Only `compose.yaml` reads it. |
 | `MOVIES_DIR` | `/media/movies` | Folder with films inside the container. |
 | `TV_DIR` | `/media/tv` | Folder with series inside the container. |
-| `EXCLUDE_DIRS` | empty | Names or paths that are not published, separated by commas, such as `Private,/Family/Videos`. Capital letters do not matter. |
-| `ROOT_MISSING_GRACE_SEC` | `21600` | How long the last list is kept when a media folder disappears while the agent runs. If the folder is missing at the start, its films leave the list. |
+| `EXCLUDE_DIRS` | empty | Names or paths that are not published, separated by commas, such as `Private,/Family/Videos`. Capital letters do not matter. The [rules](#rules-in-kinoignore) for `*`, `?`, `[ ]`, `/` and `#` are the same as in `.kinoignore`. |
+| `ROOT_MISSING_GRACE_SEC` | `21600` | How long the last list is kept when a media folder disappears while the agent runs, see below. If the folder is missing at the start, its films leave the list. |
 | `PLEX_DB` | none | Plex database, read to find film numbers. |
 | `JELLYFIN_DB` | none | Jellyfin database, read to find film numbers. |
+
+When a media folder disappears while the agent runs, its films stay on the list for `ROOT_MISSING_GRACE_SEC`. The same is true for a folder in it that a disk error makes unreadable. The time counts for each film from the scan that first misses it. The agent looks every minute if the media folder is back, and then scans, at least 5 minutes after the last scan. A folder that you delete, or that the agent has no right to read, leaves the list with the next scan if the library still has other films. If not, it looks like a library that has disappeared, and its films stay for the same time.
 
 To use a database, mount its folder read-only and name the file:
 
@@ -80,9 +82,20 @@ Mount the folder, not the single file: the server keeps its newest entries in a 
 - A rule without `/` is compared with every name in the folder and below.
 - A rule with `/` at the start or in the middle is a path from the folder of the file.
 - A rule that ends with `/` is only for folders.
+- For a name with a bracket write `[[]`: the rule `[[]Private]` hides the folder `[Private]`.
+- Accents must be stored in the same way. A name from a Mac can look the same as your rule and still be another one. Copy the name from the output of `scan`.
 - A `.kinoignore` that cannot be used hides its whole folder. The reason is in the log. Common reasons: it cannot be read, it is UTF-16, it is larger than 256 KB, it has more than 1,000 rules, or a rule is longer than 1,024 characters.
 
 Never published: files smaller than 1 MiB, hidden files, samples, extras and trailers, system folders, links that leave the library, and all files other than mkv, mp4, m4v, avi, ts, webm and mov. `scan` gives the reason for each file.
+
+A rule in `EXCLUDE_DIRS` that matches nothing hides nothing. `scan` names such rules at its end. The log names them once, after the first scan in which no library is missing. Common reasons:
+
+- An accent or a bracket in the name, as above.
+- The path starts at the wrong place. Write `/Private`, not `/media/movies/Private`.
+- The rule starts with `#`, so it is a comment.
+- The folder lies in a folder that is hidden already. It stays hidden, but the agent does not look into it.
+
+Rules in `.kinoignore` are not checked in this way, so look for the folder in the output of `scan`.
 
 ## Scan
 
@@ -93,12 +106,16 @@ Never published: files smaller than 1 MiB, hidden files, samples, extras and tra
 | `MEDIA_DB_CHECK_INTERVAL_SEC` | `60` | Time between looks into `PLEX_DB` and `JELLYFIN_DB` for changed films, at least 10. `0` switches it off. |
 | `SCAN_YIELD_TO_STREAMS` | `true` | Slows the scan down while streams run. |
 | `PROBE_TIMEOUT_SEC` | `20` | Time limit to read the details of one film, at least 1. |
-| `PROBE_FAIL_RETRY_SEC` | `600` | Wait before such a film is tried again, at least 30. |
+| `PROBE_FAIL_RETRY_SEC` | `600` | First wait before such a film is tried again, at least 30. It doubles after each failure, up to one day, and begins again after a restart. A film whose size or date has changed is tried at the next quick check. |
 | `PROBE_CACHE_FLUSH_EVERY` | `25` | Number of films between two saves during a scan, at least 1. |
 | `CATALOG_REFRESH_INTERVAL_SEC` | `86400` | Time after which an unchanged list is sent again, at least 300. |
 | `PAUSED_CATALOG_RETRY_SEC` | `600` | First wait before the list is offered again when the hub does not take it, at least 60. It doubles after each failure in a row. |
 
 While the list waits, the status messages go on without it. Each wait is up to a fifth longer by chance. The longest wait is 2 hours, or longer only if you set more than 100 minutes. The list is sent earlier when the hub ends a pause, when it accepts a token that it refused before, and when the list has changed after the first failure. If the hub does not take it then either, the wait goes on growing. After a restart, the agent offers the list at the end of its first scan and begins again with the first wait.
+
+Films that failed are tried for one minute at a time, so that they do not hold back new films.
+
+The last line of a scan in the log is a warning if something could not be read. It counts the files and folders that could not be opened, and the films that `ffprobe` could not read. `scan` lists the files and folders. The log names each film when it is tried, at most 20 films an hour.
 
 If the log says `media process ... is still there after the kill`, a disk does not answer. No other film is read until it does, so check the disk.
 

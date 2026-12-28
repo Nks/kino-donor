@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use kino_donor::catalog::index::SharedIndex;
-use kino_donor::catalog::scan::{FilmNumbers, ScanCtx, Scanner, TRIGGER_DISTANCE};
+use kino_donor::catalog::scan::{FilmNumbers, RETRY_PASS, ScanCtx, Scanner, TRIGGER_DISTANCE};
 use kino_donor::catalog::state::{PUBLISH_FILE, StateDir};
 use kino_donor::config::Config;
 use kino_donor::fsroot::Roots;
@@ -481,6 +481,7 @@ fn scanner(
         on_published: Box::new(|| {}),
         end_pass: Box::new(|_| {}),
         trigger_distance: TRIGGER_DISTANCE,
+        retry_pass: RETRY_PASS,
     })
 }
 
@@ -496,7 +497,7 @@ fn check_tree(seed: u64) -> Vec<String> {
     let retry = retry && !first_pass;
     let scanner = scanner(base, &world, &passes, retry);
     if !first_pass {
-        assert!(scanner.scan_once().completed);
+        assert!(scanner.scan_once().completed());
     }
     let last = listed(&base.join("state"));
     {
@@ -524,7 +525,7 @@ fn check_tree(seed: u64) -> Vec<String> {
     let mut faults = Vec::new();
     let nothing_to_do = (retry && last.is_empty())
         || (first_pass && world.now.iter().all(|library| library.folders.is_empty()));
-    if !nothing_to_do && (!summary.completed || passes.load(Ordering::SeqCst) != 1) {
+    if !nothing_to_do && (!summary.completed() || passes.load(Ordering::SeqCst) != 1) {
         faults.push(format!("passes: {passes:?}, {summary:?}"));
     }
     let stages = world.stages.clone();

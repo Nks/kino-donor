@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
-use crate::catalog::ignore::parse_env;
+use crate::catalog::ignore::{UnmatchedRules, parse_env};
 use crate::catalog::scan::walk_explained;
 use crate::config::{Config, LandlockMode};
 use crate::fsroot::MediaRoot;
@@ -147,6 +147,7 @@ pub fn scan() -> ExitCode {
         Err(code) => return code,
     };
     let rules = parse_env(&config.exclude_dirs);
+    let mut unmatched = UnmatchedRules::new(&config.exclude_dirs);
     let mut output = Output::new();
     let mut published = 0usize;
     let mut bytes = 0u64;
@@ -157,6 +158,7 @@ pub fn scan() -> ExitCode {
         (Kind::Tv, &config.tv_dir),
     ] {
         let mut exclude = |rel: &Path, reason: &'static str| {
+            unmatched.saw(rel);
             print_excluded(&mut output, &mut reasons, kind, rel, reason);
         };
         let root = match MediaRoot::open(kind, path) {
@@ -193,6 +195,9 @@ pub fn scan() -> ExitCode {
     output.line(&format!("total\tpublish\t{published}\t{bytes} bytes"));
     for (reason, count) in &reasons {
         output.line(&format!("total\texclude\t{count}\t{reason}"));
+    }
+    if let Some(warning) = unmatched.warning() {
+        output.line(&format!("warning: {}", escape_text(&warning)));
     }
     let written = output.finish();
     ExitCode::from(u8::from(errors > 0 || !written))

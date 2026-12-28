@@ -1063,6 +1063,26 @@ fn paranoid_mode_ends_before_the_hub_hears_anything() {
 }
 
 #[test]
+fn scan_names_the_rules_that_matched_nothing() {
+    let fixture = Fixture::new();
+    fs::create_dir(fixture.movies.join("[Private]")).unwrap();
+    fs::create_dir(fixture.movies.join("Family")).unwrap();
+    let rules = "[Private],Family,wrong\u{202e}";
+    let output = fixture.output(&["scan"], &[("EXCLUDE_DIRS", rules)]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let stdout = text(&output.stdout);
+    let last = stdout.lines().last().unwrap();
+    assert!(
+        last.starts_with("warning: EXCLUDE_DIRS: ")
+            && last.contains("\"[Private]\", \"wrong\\u202e\"; ")
+            && last.contains("docs/settings.md"),
+        "{stdout}"
+    );
+    let output = fixture.output(&["scan"], &[("EXCLUDE_DIRS", "Family")]);
+    assert!(!text(&output.stdout).contains("warning"), "{output:?}");
+}
+
+#[test]
 fn the_start_says_why_landlock_cannot_be_enforced() {
     if landlock::skip_requested() {
         return;
