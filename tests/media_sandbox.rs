@@ -1351,6 +1351,17 @@ fn prlimit_on_self_works_inside_cage() {
 }
 
 #[test]
+fn a_caged_program_has_a_small_stack() {
+    let script = "import resource; print(resource.getrlimit(resource.RLIMIT_STACK))";
+    let output = run_python(script, LandlockMode::Off);
+    assert_eq!(
+        stdout_text(&output).trim(),
+        "(1048576, 1048576)",
+        "{output:?}"
+    );
+}
+
+#[test]
 fn prlimit_that_sets_a_limit_is_refused_inside_cage() {
     for target in ["0", "os.getpid()"] {
         let script = python_attempt(&format!(
