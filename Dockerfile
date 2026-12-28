@@ -127,6 +127,7 @@ RUN --mount=type=bind,from=ffmpeg,target=/ffmpeg --mount=type=bind,from=rust,tar
     fi \
  && install -D -m 0644 /ffmpeg/usr/share/doc/libc6-dev/copyright /out/licenses/glibc/COPYRIGHT \
  && install -m 0644 /ffmpeg/usr/share/common-licenses/LGPL-2.1 /out/licenses/glibc/COPYING.LGPLv2.1 \
+ && install -D -m 0644 /ffmpeg/usr/share/doc/zlib1g-dev/copyright /out/licenses/zlib/COPYRIGHT \
  && printf '%s\n' \
       "Version: ${version}" \
       "Source URL: https://snapshot.debian.org/package/glibc/${version}/" \

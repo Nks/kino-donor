@@ -220,11 +220,11 @@ fi
 
 if ! printf '%s\n' "$fs_listing" | awk '
 BEGIN {
-  n = split("kino-donor licenses licenses/MIT licenses/ffmpeg licenses/ffmpeg/COPYING.LGPLv2.1 licenses/ffmpeg/CONFIGURE licenses/ffmpeg/SOURCE licenses/ffmpeg/VERSION licenses/third-party.txt licenses/crates licenses/glibc licenses/glibc/COPYRIGHT licenses/glibc/COPYING.LGPLv2.1 licenses/glibc/SOURCE licenses/rust licenses/rust/COPYRIGHT-library.html usr usr/local usr/local/bin usr/local/bin/ffmpeg usr/local/bin/ffprobe state tmp", expected, " ")
+  n = split("kino-donor licenses licenses/MIT licenses/ffmpeg licenses/ffmpeg/COPYING.LGPLv2.1 licenses/ffmpeg/CONFIGURE licenses/ffmpeg/SOURCE licenses/ffmpeg/VERSION licenses/third-party.txt licenses/crates licenses/glibc licenses/glibc/COPYRIGHT licenses/glibc/COPYING.LGPLv2.1 licenses/glibc/SOURCE licenses/rust licenses/rust/COPYRIGHT-library.html licenses/zlib licenses/zlib/COPYRIGHT usr usr/local usr/local/bin usr/local/bin/ffmpeg usr/local/bin/ffprobe state tmp", expected, " ")
   for (i = 1; i <= n; i++) wanted[expected[i]] = 1
   m = split(".dockerenv dev dev/console dev/pts dev/shm etc etc/hostname etc/hosts etc/mtab etc/resolv.conf proc sys", runtime_paths, " ")
   for (i = 1; i <= m; i++) runtime[runtime_paths[i]] = 1
-  n = split("kino-donor licenses/MIT licenses/ffmpeg/COPYING.LGPLv2.1 licenses/ffmpeg/CONFIGURE licenses/ffmpeg/SOURCE licenses/ffmpeg/VERSION licenses/third-party.txt licenses/glibc/COPYRIGHT licenses/glibc/COPYING.LGPLv2.1 licenses/glibc/SOURCE licenses/rust/COPYRIGHT-library.html usr/local/bin/ffmpeg usr/local/bin/ffprobe", file_paths, " ")
+  n = split("kino-donor licenses/MIT licenses/ffmpeg/COPYING.LGPLv2.1 licenses/ffmpeg/CONFIGURE licenses/ffmpeg/SOURCE licenses/ffmpeg/VERSION licenses/third-party.txt licenses/glibc/COPYRIGHT licenses/glibc/COPYING.LGPLv2.1 licenses/glibc/SOURCE licenses/rust/COPYRIGHT-library.html licenses/zlib/COPYRIGHT usr/local/bin/ffmpeg usr/local/bin/ffprobe", file_paths, " ")
   for (i = 1; i <= n; i++) file_wanted[file_paths[i]] = 1
   n = split("kino-donor usr/local/bin/ffmpeg usr/local/bin/ffprobe", binary_paths, " ")
   for (i = 1; i <= n; i++) binary_wanted[binary_paths[i]] = 1
@@ -336,6 +336,7 @@ tail -n +2 "$tmp_dir/licenses/third-party.txt" | while read -r name version _; d
 done || exit 1
 grep -q 'GNU C Library' "$tmp_dir/licenses/glibc/COPYRIGHT" || fail "no licence text for glibc"
 grep -q 'GNU LESSER GENERAL PUBLIC LICENSE' "$tmp_dir/licenses/glibc/COPYING.LGPLv2.1" || fail "no LGPL text for glibc"
+grep -q 'Jean-loup Gailly' "$tmp_dir/licenses/zlib/COPYRIGHT" || fail "no licence text for zlib"
 glibc=$(sed -n 's/^Version: \([0-9].*\)$/\1/p' "$tmp_dir/licenses/glibc/SOURCE")
 grep -qxF "Source URL: https://snapshot.debian.org/package/glibc/$glibc/" "$tmp_dir/licenses/glibc/SOURCE" ||
   fail "the source of glibc is not named"
