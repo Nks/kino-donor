@@ -162,25 +162,17 @@ pub fn merge(sources: &[ProviderIds]) -> ProviderIds {
 
 pub fn path_suffix_keys(file_path: &str) -> (String, String, String) {
     let normalized = file_path.replace('\\', "/");
-    let parts: Vec<String> = normalized
-        .split('/')
+    let mut parts = normalized
+        .rsplit('/')
         .filter(|part| !part.is_empty())
-        .map(casefold)
-        .collect();
-    let mut reversed = parts.iter().rev();
-    let Some(base) = reversed.next().cloned() else {
-        return (String::new(), String::new(), String::new());
+        .map(casefold);
+    let base = parts.next().unwrap_or_default();
+    let mut longer = |end: &str| match parts.next() {
+        Some(parent) => format!("{parent}/{end}"),
+        None => end.to_owned(),
     };
-    let second = reversed.next().cloned();
-    let third = reversed.next().cloned();
-    let pair = match second.as_ref() {
-        Some(parent) => format!("{parent}/{base}"),
-        None => base.clone(),
-    };
-    let triple = match (third.as_ref(), second.as_ref()) {
-        (Some(grandparent), Some(parent)) => format!("{grandparent}/{parent}/{base}"),
-        _ => pair.clone(),
-    };
+    let pair = longer(&base);
+    let triple = longer(&pair);
     (triple, pair, base)
 }
 
