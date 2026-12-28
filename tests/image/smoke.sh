@@ -337,7 +337,7 @@ done || exit 1
 grep -q 'GNU C Library' "$tmp_dir/licenses/glibc/COPYRIGHT" || fail "no licence text for glibc"
 grep -q 'GNU LESSER GENERAL PUBLIC LICENSE' "$tmp_dir/licenses/glibc/COPYING.LGPLv2.1" || fail "no LGPL text for glibc"
 glibc=$(sed -n 's/^Version: \([0-9].*\)$/\1/p' "$tmp_dir/licenses/glibc/SOURCE")
-[ -n "$glibc" ] && grep -qxF "Source URL: https://snapshot.debian.org/package/glibc/$glibc/" "$tmp_dir/licenses/glibc/SOURCE" ||
+grep -qxF "Source URL: https://snapshot.debian.org/package/glibc/$glibc/" "$tmp_dir/licenses/glibc/SOURCE" ||
   fail "the source of glibc is not named"
 
 # The second user finds the files of the first one, as after a change of user: in compose.yaml.
