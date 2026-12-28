@@ -605,6 +605,8 @@ fn a_webhook_call_looks_at_folders_and_databases_at_once() {
     agent.trigger.look_soon();
     assert!(agent.reaches(3), "the new entry was not noticed");
     assert!(agent.stays_at(3), "scans go on without a call");
+    library.write_film("three", 1_048_577);
+    assert!(agent.stays_at(3), "the agent looks again without a call");
 }
 
 #[test]
