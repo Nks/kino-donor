@@ -3060,6 +3060,28 @@ fn films_of_a_missing_library_leave_when_the_grace_time_ends() {
 }
 
 #[test]
+fn end_of_one_grace_time_starts_one_scan_while_another_goes_on() {
+    let (_temp, movies, tv, state_path) = fixture();
+    write_sparse(&movies.join("a.mkv"), BIG);
+    write_sparse(&tv.join("b.mkv"), BIG);
+    let agent = Running::start(checking_every_second(
+        (&movies, &tv, &state_path),
+        |config| config.root_missing_grace = Duration::from_secs(8),
+    ));
+    std::fs::remove_dir_all(&movies).unwrap();
+    assert!(agent.reaches(2));
+    std::thread::sleep(Duration::from_secs(3));
+    std::fs::remove_dir_all(&tv).unwrap();
+    assert!(agent.reaches(3));
+    assert_eq!(published_paths(&state_path), vec!["a.mkv", "b.mkv"]);
+    assert!(agent.reaches(4));
+    assert_eq!(published_paths(&state_path), vec!["b.mkv"]);
+    assert!(agent.reaches(5));
+    assert!(published_paths(&state_path).is_empty());
+    assert!(agent.stays_at(5), "{} passes", agent.passes());
+}
+
+#[test]
 fn library_that_was_never_there_does_not_hurry_the_next_scan() {
     let (_temp, movies, tv, state_path) = fixture();
     write_sparse(&movies.join("a.mkv"), BIG);

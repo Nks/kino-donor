@@ -1218,7 +1218,10 @@ impl Scanner {
             };
         schedule.library_check = None;
         if summary.completed() && !summary.roots_failed.is_empty() {
-            let since = self.state.lost.values().min().copied();
+            let index = self.ctx.index.load();
+            let kept = |(kind, rel): &(Kind, String)| index.get(*kind, rel).is_some();
+            let lost = self.state.lost.iter().filter(|(film, _)| kept(film));
+            let since = lost.map(|(_, at)| *at).min();
             let grace_end = since.and_then(|at| at.checked_add(self.ctx.config.root_missing_grace));
             schedule.library_missing(finished, grace_end);
         }
