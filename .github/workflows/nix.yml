@@ -31,6 +31,7 @@ jobs:
     name: Package and NixOS service (${{ matrix.system }})
     runs-on: ${{ matrix.runner }}
     strategy:
+      fail-fast: false
       matrix:
         include:
           - runner: ubuntu-24.04
