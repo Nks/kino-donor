@@ -2650,6 +2650,27 @@ fn film_hidden_in_the_scan_in_which_its_library_dies_leaves_the_list() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn link_turned_to_a_hidden_film_leaves_the_list_also_when_the_library_dies() {
+    let (temp, movies, tv, state_path) = fixture();
+    write_sparse(&movies.join("a.mkv"), BIG);
+    write_sparse(&movies.join("secret/s.mkv"), BIG);
+    let link = movies.join("link.mkv");
+    std::os::unix::fs::symlink("a.mkv", &link).unwrap();
+    let (scanner, _counters, _stop) =
+        build_scanner(&movies, &tv, &state_path, ProbeMode::Ok, "secret");
+    assert_eq!(scanner.scan_once().items, 2);
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink("secret/s.mkv", &link).unwrap();
+    walk_marker(&movies.join("t"));
+    let away = temp.path().join("away");
+    let hook = at_marker("t", move || move_all(&movies, &away));
+    let summary = with_log(hook, || scanner.scan_once());
+    assert_eq!(summary.roots_failed, vec![Kind::Movies]);
+    assert_eq!(published_paths(&state_path), vec!["a.mkv"]);
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn rule_that_the_dying_disk_does_not_return_hides_no_film() {
