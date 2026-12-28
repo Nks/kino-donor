@@ -12,7 +12,8 @@
    - `Dockerfile`: FFmpeg. The README names the FFmpeg version too.
    - `.github/workflows/release.yml`: BuildKit (three places) and the SBOM scanner (two places).
    - `.github/workflows/ci.yml`: cargo-deny.
-   - `tests/image/smoke.sh`: Alpine (three places), the same as in the `Dockerfile`, and Python.
+   - `tests/image/smoke.sh`: Alpine (three places) and Python.
+   - `tests/image/paranoid.sh`: Alpine, the same as in `tests/image/smoke.sh`.
    - `tests/e2e/run.sh`: Python, the same as in `tests/image/smoke.sh`.
    - `docs/paranoid.md`: gluetun (two places).
 2. Set the version in `Cargo.toml` and `Cargo.lock`, and add it to `CHANGELOG.md`.

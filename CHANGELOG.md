@@ -13,6 +13,7 @@ First release. It replaces the Python donor agent 2.2 and works with the same hu
 - The log names the films that `ffprobe` cannot read, and the reason: at most 20 films an hour.
 - The container is read-only, has no shell and does not run as root.
 - `ffmpeg` and `ffprobe` run locked in: without network and, on a kernel with Landlock, without access to the token and your other files.
+- The programs in the image are linked statically with glibc. `/licenses/glibc` in the image names its source.
 - Images are signed.
 - The speed limit now covers subtitles too.
 - After a problem, the agent comes back to the hub slowly and at random times.
