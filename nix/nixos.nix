@@ -9,10 +9,20 @@ let
   inherit (lib) mkDefault mkOption types;
   cfg = config.services.kino-donor;
   tmpDir = "/run/kino-donor";
-  mediaDirs = [
+  setting = name: toString (cfg.settings.${name} or "");
+  readOnlyPaths = [
     cfg.moviesDir
     cfg.tvDir
-  ];
+  ]
+  ++ lib.filter (path: path != "") [ (setting "HUB_CA_FILE") ]
+  # A media server keeps its newest entries in a second file beside the database.
+  ++ map dirOf (
+    lib.filter (path: path != "") [
+      (setting "PLEX_DB")
+      (setting "JELLYFIN_DB")
+    ]
+  );
+  quotePath = path: builtins.toJSON (lib.replaceStrings [ "%" ] [ "%%" ] path);
   limit =
     default: description:
     mkOption {
@@ -43,6 +53,12 @@ in
       type = types.externalPath;
       example = "/run/secrets/kino-donor";
       description = "Absolute path to the donor token, read by systemd at service startup.";
+    };
+    webhookTokenFile = mkOption {
+      type = types.nullOr types.externalPath;
+      default = null;
+      example = "/run/secrets/kino-donor-webhook";
+      description = "Absolute path to the password for webhook calls, read by systemd at service startup.";
     };
     moviesDir = mkOption {
       type = types.externalPath;
@@ -78,7 +94,7 @@ in
       );
       default = { };
       example = {
-        TZ = "Asia/Yekaterinburg";
+        TZ = "Europe/Berlin";
         LANDLOCK = "require";
       };
       description = "Additional non-secret environment variables for kino-donor.";
@@ -94,9 +110,11 @@ in
             ++ [
               "DONOR_TOKEN"
               "DONOR_TOKEN_FILE"
+              "WEBHOOK_TOKEN"
+              "WEBHOOK_TOKEN_FILE"
             ]
           ) == [ ];
-        message = "Use services.kino-donor.tokenFile and the dedicated module options instead of overriding managed variables in settings.";
+        message = "services.kino-donor.settings must not contain a secret, because everybody on this machine can read it: use tokenFile and webhookTokenFile. It must not contain a variable that has an option of its own either.";
       }
     ];
 
@@ -125,18 +143,31 @@ in
       wantedBy = [ "multi-user.target" ];
       after = [ "network-online.target" ];
       wants = [ "network-online.target" ];
-      unitConfig.RequiresMountsFor = map builtins.toJSON (mediaDirs ++ [ tmpDir ]);
+      unitConfig.RequiresMountsFor = map quotePath (readOnlyPaths ++ [ tmpDir ]);
       environment = lib.mapAttrs (_: v: if builtins.isBool v then lib.boolToString v else toString v) (
         { CHILD_MEMORY_LIMIT_MB = 320; } // cfg.settings // managed
       );
+      # The service sees an empty root with its package and the paths below.
+      confinement = {
+        enable = true;
+        binSh = null;
+      };
       serviceConfig = {
         User = "kino-donor";
         Group = "kino-donor";
-        LoadCredential = "token:${cfg.tokenFile}";
-        Environment = "DONOR_TOKEN_FILE=%d/token";
+        LoadCredential = [
+          "token:${cfg.tokenFile}"
+        ]
+        ++ lib.optional (cfg.webhookTokenFile != null) "webhook-token:${cfg.webhookTokenFile}";
+        Environment = [
+          "DONOR_TOKEN_FILE=%d/token"
+        ]
+        ++ lib.optional (cfg.webhookTokenFile != null) "WEBHOOK_TOKEN_FILE=%d/webhook-token";
         ExecStart = "${lib.getExe cfg.package} run";
+
         Restart = "on-failure";
         RestartSec = 10;
+
         MemoryMax = mkDefault "448M";
         MemorySwapMax = mkDefault 0;
         CPUQuota = mkDefault "200%";
@@ -147,13 +178,46 @@ in
         StateDirectory = "kino-donor";
         StateDirectoryMode = "0700";
         UMask = "0077";
+        BindPaths = [ tmpDir ];
+        BindReadOnlyPaths = [
+          "/etc/hosts"
+          "-/etc/resolv.conf"
+        ]
+        ++ map quotePath readOnlyPaths;
         ProtectSystem = "strict";
-        ReadWritePaths = [ tmpDir ];
-        ReadOnlyPaths = map builtins.toJSON mediaDirs;
+        # Not true: that would also hide a library below /home.
+        ProtectHome = "tmpfs";
+        PrivateTmp = "disconnected";
+
         NoNewPrivileges = true;
         CapabilityBoundingSet = "";
-        PrivateDevices = true;
-        PrivateTmp = true;
+        PrivateIPC = true;
+        RemoveIPC = true;
+        ProtectProc = "invisible";
+        ProcSubset = "pid";
+        ProtectKernelLogs = true;
+        ProtectClock = true;
+        ProtectHostname = true;
+        LockPersonality = true;
+        MemoryDenyWriteExecute = true;
+        RestrictNamespaces = true;
+        RestrictRealtime = true;
+        RestrictSUIDSGID = true;
+        # IPAddressDeny stays out: the hub and the DNS server can have any address.
+        RestrictAddressFamilies = [
+          "AF_INET"
+          "AF_INET6"
+        ];
+        SocketBindDeny = "any";
+        SocketBindAllow = lib.optional (setting "WEBHOOK_PORT" != "") "tcp:${setting "WEBHOOK_PORT"}";
+        SystemCallArchitectures = "native";
+        SystemCallErrorNumber = "EPERM";
+        SystemCallFilter = [
+          "@system-service"
+          "~@privileged @resources"
+          # The agent locks itself and its children in, and gives the children limits and a low priority.
+          "@sandbox setpriority setrlimit"
+        ];
       };
     };
   };
