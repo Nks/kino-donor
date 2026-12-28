@@ -20,6 +20,9 @@ grep -q -- '--disable-everything' ffmpeg-version.txt || fail "ffmpeg not built w
 grep -q -- '--disable-network' ffmpeg-version.txt || fail "ffmpeg not built with --disable-network"
 grep -q -- '--disable-autodetect' ffmpeg-version.txt || fail "ffmpeg not built with --disable-autodetect"
 grep -q -- '--disable-iconv' ffmpeg-version.txt || fail "ffmpeg not built with --disable-iconv"
+for flag in -D_FORTIFY_SOURCE=2 -fstack-protector-strong; do
+  grep -q -- "$flag" ffmpeg-version.txt || fail "ffmpeg not built with $flag"
+done
 grep -q -- '--enable-zlib' ffmpeg-version.txt || fail "ffmpeg not built with --enable-zlib"
 if grep -qE -- '--enable-(gpl|nonfree)' ffmpeg-version.txt; then fail "GPL or nonfree enabled"; fi
 if grep -q 'libx26\|libvpx' ffmpeg-version.txt; then fail "external encoder library present"; fi
@@ -39,6 +42,14 @@ check_protocols() {
 }
 check_protocols "$KINO_FFMPEG"
 check_protocols "$KINO_FFPROBE"
+
+check_demuxers() {
+  out="$(timeout 10 "$1" -hide_banner -demuxers)" || fail "$1 -demuxers failed"
+  names="$(printf '%s\n' "$out" | awk 'listed {print $2} /^ *--/ {listed = 1}' | sort | tr '\n' ' ')"
+  [ "$names" = "avi matroska,webm mov,mp4,m4a,3gp,3g2,mj2 mpegts " ] || fail "$1 has other demuxers: '$names'"
+}
+check_demuxers "$KINO_FFMPEG"
+check_demuxers "$KINO_FFPROBE"
 
 probe_json() {
   timeout 30 "$KINO_FFPROBE" -v error -protocol_whitelist fd -fd 0 -i fd: \

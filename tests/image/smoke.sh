@@ -23,7 +23,7 @@ helper_container="kino-donor-pack-smoke-helper-container-$run_id"
 writable_container="kino-donor-pack-smoke-writable-$run_id"
 media_container="kino-donor-pack-smoke-media-$run_id"
 root_container="kino-donor-pack-smoke-root-$run_id"
-compose_container="kino-donor-pack-smoke-compose-$run_id"
+python_container="kino-donor-pack-smoke-python-$run_id"
 tmp_dir=
 
 docker_cmd() {
@@ -31,7 +31,7 @@ docker_cmd() {
 }
 
 cleanup() {
-  for name in "$version_container" "$config_container" "$sandbox_container" "$inspect_container" "$secret_container" "$helper_container" "$writable_container" "$media_container" "$root_container" "$compose_container"; do
+  for name in "$version_container" "$config_container" "$sandbox_container" "$inspect_container" "$secret_container" "$helper_container" "$writable_container" "$media_container" "$root_container" "$python_container"; do
     docker_cmd rm -f "$name" >/dev/null 2>&1 || true
   done
   for volume in "$state_volume" "$write_state_volume" "$secret_volume" "$helper_volume"; do
@@ -56,6 +56,15 @@ docker_cmd volume create "$write_state_volume" >/dev/null || fail "could not cre
 docker_cmd volume create "$secret_volume" >/dev/null || fail "could not create secret volume"
 docker_cmd volume create "$helper_volume" >/dev/null || fail "could not create helper volume"
 
+# run_python <file in tests/image> <arguments>
+run_python() {
+  script=$1
+  shift
+  docker_cmd run --rm -i --name "$python_container" --network none \
+    python:3.12-alpine@sha256:3ed2b2d6f92e4b4fce1ae0ea0e6759f05799626387ec288962e947565ab7d3dc \
+    python -c "$(cat "$root/tests/image/$script")" "$@"
+}
+
 # check_compose <services> <compose files>
 check_compose() {
   services=$1
@@ -63,9 +72,7 @@ check_compose() {
   docker_cmd compose --env-file /dev/null "$@" config --format json > "$tmp_dir/compose.json" ||
     fail "could not read the compose files"
   # shellcheck disable=SC2086 # One argument for each service.
-  docker_cmd run --rm -i --name "$compose_container" --network none \
-    python:3.12-alpine@sha256:3ed2b2d6f92e4b4fce1ae0ea0e6759f05799626387ec288962e947565ab7d3dc \
-    python -c "$(cat "$root/tests/image/compose_limits.py")" $services < "$tmp_dir/compose.json" ||
+  run_python compose_limits.py $services < "$tmp_dir/compose.json" ||
     fail "the compose files do not set the promised limits"
 }
 check_compose kino-donor -f "$root/compose.yaml"
@@ -199,6 +206,12 @@ fi
 docker_cmd image inspect --format '{{json .Config.Env}}' "$image" | grep -qF '"MALLOC_TRIM_THRESHOLD_=131072"' ||
   fail "the image does not make glibc give freed memory back"
 
+health=$(docker_cmd image inspect --format '{{json .Config.Healthcheck}}' "$image") || fail "could not inspect the health check"
+case $health in
+  *'"/kino-donor","healthcheck"]'*) ;;
+  *) fail "the image has no health check: $health" ;;
+esac
+
 if ! image_shell=$(docker_cmd image inspect --format '{{json .Config.Shell}}' "$image"); then
   fail "could not inspect the image shell"
 fi
@@ -212,6 +225,7 @@ export_file=$tmp_dir/export.tar
 if ! docker_cmd export --output "$export_file" "$inspect_container"; then
   fail "could not export the image filesystem"
 fi
+run_python hardening.py < "$export_file" || fail "the programs have lost a protection"
 if ! fs_listing=$(tar --numeric-owner -tvf "$export_file" 2>/dev/null); then
   if ! fs_listing=$(tar -tvf "$export_file"); then
     fail "could not read the exported image filesystem"
