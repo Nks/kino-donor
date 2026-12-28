@@ -21,7 +21,6 @@ use super::{jellyfin, plex};
 use crate::types::ProviderIds;
 
 const SQLITE_LENGTH_LIMIT: i32 = 1024 * 1024;
-const SQLITE_READONLY_CANTINIT: i32 = 1544;
 /// The cache size has to follow the first look at the schema, because that sets it to a value from
 /// the file.
 const SETTINGS: &str = "PRAGMA temp_store = MEMORY; PRAGMA query_only = ON; \
@@ -140,7 +139,7 @@ fn open_database(path: &Path) -> Result<(Connection, bool), Box<dyn Error>> {
     }
     let read_only = OpenFlags::SQLITE_OPEN_READ_ONLY;
     match open_with(path, read_only) {
-        Err(error) if cannot_open(&error) => {
+        Err(error) if error.sqlite_error_code() == Some(ErrorCode::CannotOpen) => {
             let database = open_with(&immutable_uri(path), read_only | OpenFlags::SQLITE_OPEN_URI)?;
             Ok((database, holds_data(&side_file(path, "-wal"))))
         }
@@ -161,18 +160,6 @@ fn open_with(path: &Path, flags: OpenFlags) -> rusqlite::Result<Connection> {
 fn names_something_missing(error: &rusqlite::Error) -> bool {
     matches!(error, rusqlite::Error::SqlInputError { .. })
         || error.sqlite_error_code() == Some(ErrorCode::Unknown)
-}
-
-fn cannot_open(error: &rusqlite::Error) -> bool {
-    let wal_cannot_initialize = match error {
-        rusqlite::Error::SqliteFailure(error, _) => {
-            error.extended_code.get() == SQLITE_READONLY_CANTINIT
-        }
-        _ => false,
-    };
-    error.sqlite_error_code() == Some(rusqlite::ErrorCode::CannotOpen)
-        || wal_cannot_initialize
-        || error.to_string().contains("cannot open")
 }
 
 fn immutable_uri(absolute: &Path) -> PathBuf {
