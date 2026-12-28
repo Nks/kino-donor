@@ -186,6 +186,7 @@ struct Pass {
     last_failed_before: Option<Instant>,
     lost: HashMap<(Kind, String), Instant>,
     loss_seen: Option<Instant>,
+    unread_rules: Vec<String>,
     summary: ScanSummary,
 }
 
@@ -323,6 +324,13 @@ impl<'a> LateCheck<'a> {
             .as_deref()
             .filter(|_| !self.unreadable_dirs.contains(""));
         kept_path_excluded(readable, &mut self.walk, &self.unreadable_dirs, rel, size)
+    }
+
+    /// The `.kinoignore` files that could not be read although their folders can.
+    fn unread_rules(&mut self) -> Vec<String> {
+        let mut unread = self.walk.unread_rules();
+        unread.retain(|rel| self.list_error_above(rel).is_none());
+        unread
     }
 
     /// Lists each folder above a film once, from the library down to the first one that fails.
@@ -729,6 +737,8 @@ impl Scanner {
             if self.ctx.stop.is_set() {
                 return pass.summary.ended(PassEnd::Aborted);
             }
+            let unread_rules = pass.unread_rules.drain(..);
+            dirs.extend(unread_rules.map(|key| (key, UNREADABLE_MTIME)));
         }
         self.state.lost = std::mem::take(&mut pass.lost);
         if self.state.saved_dirs != dirs
@@ -773,7 +783,7 @@ impl Scanner {
         let had_catalog = self.ctx.index.is_ready();
         let previous_index = self.ctx.index.load();
         let env_rules = parse_env(&self.ctx.config.exclude_dirs);
-        let mut locked_dirs = Vec::new();
+        let mut locked = Vec::new();
         let mut unopened = Vec::new();
         let mut plan = CatalogPlan::new(&self.ctx.state);
         for kind in Kind::ALL {
@@ -821,12 +831,15 @@ impl Scanner {
                 pass.failed_now.push((key, wait));
                 continue;
             };
-            if path_excluded(&root, &mut new_walk_state(&env_rules), rel, entry.size) {
+            let mut walk = new_walk_state(&env_rules);
+            if path_excluded(&root, &mut walk, rel, entry.size) {
+                let unread_rules = walk.unread_rules().into_iter();
+                locked.extend(unread_rules.map(|rel| encode_dir_key(*kind, &rel)));
                 if let Some(parent) = Path::new(rel).parent().and_then(Path::to_str)
                     && !parent.is_empty()
                     && root.dir().read_dir(parent).is_err()
                 {
-                    locked_dirs.push(encode_dir_key(*kind, parent));
+                    locked.push(encode_dir_key(*kind, parent));
                     unopened.push((*kind, Cow::Owned(rel.clone()), entry));
                 }
                 retried.insert(entry.offset, Retried::LeaveOut);
@@ -867,11 +880,12 @@ impl Scanner {
                 return pass.summary.ended(PassEnd::Aborted);
             }
         }
+        locked.append(&mut pass.unread_rules);
         self.state.lost.extend(pass.lost.drain());
         let previous_len = previous_index.len();
         let finished = plan.finish(previous_len, had_catalog);
         self.finish_pass(pass, finished, previous_len, false, |state| {
-            for key in locked_dirs {
+            for key in locked {
                 state.saved_dirs.insert(key, UNREADABLE_MTIME);
             }
         })
@@ -1387,6 +1401,9 @@ impl Scanner {
                     LateState::Gone | LateState::Refused => lost.push((false, film)),
                 }
             }
+            let unread_rules = check.unread_rules().into_iter();
+            pass.unread_rules
+                .extend(unread_rules.map(|rel| encode_dir_key(kind, &rel)));
             if present {
                 left_out.extend(gone);
                 lost.retain(|(failed, _)| *failed);

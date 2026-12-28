@@ -668,6 +668,14 @@ impl WalkState<'_> {
         self.counts.scan_errors
     }
 
+    pub(super) fn unread_rules(&self) -> Vec<String> {
+        self.dirs
+            .iter()
+            .filter(|dir| dir.mtime_ns == UNREADABLE_MTIME)
+            .map(|dir| dir.rel.clone())
+            .collect()
+    }
+
     fn watch_if_recent(&mut self, path: &Path, metadata: &cap_std::fs::Metadata) {
         let mtime_ns = mtime_from(metadata);
         if written_lately(mtime_ns) {

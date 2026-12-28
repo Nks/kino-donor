@@ -2002,6 +2002,74 @@ fn film_removed_while_probing_is_left_out_but_a_vanished_library_is_not() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn films_come_back_when_a_kinoignore_that_failed_late_can_be_read_again() {
+    let (_temp, movies, tv, state_path) = fixture();
+    for film in ["Films/a.mkv", "Films/b.mkv", "locked.mkv", "z.mkv"] {
+        write_sparse(&movies.join(film), BIG);
+    }
+    let rules = movies.join("Films/.kinoignore");
+    write_text(&rules, "other\n");
+    let config = make_config(&movies, &tv, &state_path, "");
+    let (mut ctx, _counters, _stop) = scan_ctx(config, ProbeMode::Ok);
+    let fails = Arc::new(AtomicBool::new(false));
+    let (failing, wanted) = (rules.clone(), Arc::clone(&fails));
+    ctx.provider_ids = Box::new(move |_, _, _| {
+        if wanted.load(Ordering::SeqCst) {
+            set_mode(&failing, 0o000);
+        }
+        FilmNumbers::default()
+    });
+    let mut scanner = Scanner::new(ctx);
+    assert!(scanner.scan_once().published());
+    set_mode(&movies.join("locked.mkv"), 0o000);
+    fails.store(true, Ordering::SeqCst);
+    assert!(scanner.scan_once().published());
+    fails.store(false, Ordering::SeqCst);
+    assert_eq!(published_paths(&state_path), vec!["z.mkv"]);
+    assert!(!scanner.mtime_changed());
+    set_mode(&rules, 0o600);
+    assert!(scanner.mtime_changed());
+    assert!(scanner.scan_once().published());
+    assert_eq!(
+        published_paths(&state_path),
+        vec!["Films/a.mkv", "Films/b.mkv", "z.mkv"]
+    );
+    assert!(!scanner.mtime_changed());
+}
+
+#[cfg(unix)]
+#[test]
+fn films_come_back_when_a_kinoignore_that_failed_in_a_retry_can_be_read_again() {
+    for (broken, left) in [("Films/b.mkv", None), ("Locked/b.mkv", Some("Locked"))] {
+        let (_temp, movies, tv, state_path) = fixture();
+        write_sparse(&movies.join("Films/a.mkv"), BIG);
+        write_sparse(&movies.join(broken), BROKEN);
+        let rules = movies.join("Films/.kinoignore");
+        write_text(&rules, "other\n");
+        let (mut scanner, _counters, _stop) =
+            build_scanner(&movies, &tv, &state_path, ProbeMode::FailBroken, "");
+        assert!(scanner.scan_once().published());
+        set_mode(&rules, 0o000);
+        if let Some(folder) = left {
+            set_mode(&movies.join(folder), 0o000);
+        }
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(scanner.retry_failed_probes().published());
+        let hidden = left.map_or(broken, |_| "Films/a.mkv");
+        assert!(!published_paths(&state_path).contains(&hidden.to_owned()));
+        assert!(!scanner.mtime_changed());
+        set_mode(&rules, 0o600);
+        assert!(scanner.mtime_changed(), "{broken}");
+        if let Some(folder) = left {
+            set_mode(&movies.join(folder), 0o700);
+        }
+        scanner.scan_once();
+        assert_eq!(published_paths(&state_path), vec!["Films/a.mkv", broken]);
+    }
+}
+
 #[test]
 fn other_change_while_probing_does_not_hold_the_list_back() {
     let (_temp, movies, tv, state_path) = fixture();
