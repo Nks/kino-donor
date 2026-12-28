@@ -262,6 +262,8 @@ In the access log, `closed_by_hub` is normal: players close the connection when 
 
 ## Check the signature of an image
 
+You need `cosign` 3 or later. An older one says `no signatures found`, although the image is signed.
+
 The notes of each release contain this command with the right values:
 
 ```sh

@@ -318,7 +318,7 @@ jobs:
           notes="$RUNNER_TEMP/release-notes.md"
           {
             printf "Image digest: \`%s@%s\`\n\n" "$IMAGE_NAME" "$DIGEST"
-            printf "Verify the signature with cosign:\n\n\`\`\`sh\n"
+            printf "Verify the signature with cosign 3 or later:\n\n\`\`\`sh\n"
             printf "cosign verify --certificate-identity '%s' --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' '%s@%s'\n" "$identity" "$IMAGE_NAME" "$DIGEST"
             printf "\`\`\`\n"
           } > "$notes"
