@@ -1303,10 +1303,9 @@ impl Scanner {
             let known = self.state.lost.get(&film).copied();
             let since = known.unwrap_or(now);
             let stays = since.elapsed() < self.ctx.config.root_missing_grace;
-            if stays {
-                newly_lost += usize::from(known.is_none());
-                pass.lost.insert(film, since);
-            }
+            newly_lost += usize::from(stays && known.is_none());
+            // Its time stays over if the list without it cannot be saved.
+            pass.lost.insert(film, since);
             stays
         });
         (films, newly_lost)

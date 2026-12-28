@@ -1961,11 +1961,13 @@ fn failed_write_does_not_restart_the_grace_time() {
     );
     assert!(scanner.scan_once().published());
     std::fs::remove_file(movies.join("a.mkv")).unwrap();
-    set_mode(&state_path, 0o500);
-    let failed = scanner.scan_once();
-    set_mode(&state_path, 0o700);
-    assert!(!failed.completed());
-    std::thread::sleep(Duration::from_millis(1_100));
+    for _at_its_start_and_at_its_end in 0..2 {
+        set_mode(&state_path, 0o500);
+        let failed = scanner.scan_once();
+        set_mode(&state_path, 0o700);
+        assert!(!failed.completed());
+        std::thread::sleep(Duration::from_millis(1_100));
+    }
     assert!(scanner.scan_once().published());
     assert_eq!(published_paths(&state_path), vec!["b.mkv"]);
 }
