@@ -1121,7 +1121,7 @@ fn failed_write_replays_retry_from_the_old_index_and_journal() {
         .saturating_mul(1_000_000_000)
         .saturating_add(metadata.mtime_nsec());
     let state = StateDir::open(&state_path).unwrap();
-    let journal = state.journal(2).unwrap();
+    let mut journal = state.journal(2).unwrap();
     journal
         .append(&Record {
             kind: Kind::Movies,

@@ -227,17 +227,17 @@ fn publish_has_python_shaped_values_and_order() {
 #[test]
 fn journal_and_dirs_survive_restart_and_clear() {
     let (_temp, state) = open_state();
-    let journal = Journal::new(&state, 2).unwrap();
+    let mut journal = Journal::new(&state, 2).unwrap();
     for index in 0..3 {
         journal.append(&record(index)).unwrap();
     }
-    let loaded = journal.load();
+    let loaded = state.load_journal();
     assert_eq!(loaded.len(), 3);
     let value = record(1);
     let key = (value.kind, value.path.clone(), value.size, value.mtime_ns);
     assert_eq!(loaded.get(&key), Some(&value.probe));
     journal.clear().unwrap();
-    assert!(journal.load().is_empty());
+    assert!(state.load_journal().is_empty());
     assert!(!state.path.join(JOURNAL_FILE).exists());
 
     let mut dirs = HashMap::from([("one".to_owned(), 10_i64), ("a \"b\"".to_owned(), -20_i64)]);
@@ -718,9 +718,9 @@ fn torn_journal_line_is_closed_before_next_append() {
         serde_json::to_vec(&record(0)).unwrap(),
     )
     .unwrap();
-    let journal = Journal::new(&state, 10).unwrap();
+    let mut journal = Journal::new(&state, 10).unwrap();
     journal.append(&record(1)).unwrap();
-    assert_eq!(journal.load().len(), 2);
+    assert_eq!(state.load_journal().len(), 2);
 }
 
 #[test]

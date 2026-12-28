@@ -1,12 +1,13 @@
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex, MutexGuard};
+use std::sync::{LazyLock, Mutex};
 
 use regex_lite::Regex;
 
 use crate::catalog::decode_utf8_ignore;
 use crate::fsroot::{MediaRoot, OpenFile, normalize_rel};
+use crate::sync::lock;
 use crate::types::{Kind, ProviderIds};
 
 use super::merge;
@@ -171,10 +172,6 @@ pub fn for_video(root: &MediaRoot, rel: &str) -> ProviderIds {
     merge::merge(&sources)
 }
 
-pub fn clear_cache() {
-    nfo_cache().clear();
-}
-
 fn parse_cached(
     root: &MediaRoot,
     candidate_rel: &str,
@@ -185,7 +182,7 @@ fn parse_cached(
         mtime_ns: opened.mtime_ns,
         size: opened.size,
     };
-    let mut cache = nfo_cache();
+    let mut cache = lock(&NFO_CACHE);
     if let Some(ids) = cache.get(&key) {
         return Some(ids.clone());
     }
@@ -201,13 +198,6 @@ fn parse_cached(
     }
     cache.insert(key, parsed.clone());
     Some(parsed)
-}
-
-fn nfo_cache() -> MutexGuard<'static, HashMap<NfoCacheKey, ProviderIds>> {
-    match NFO_CACHE.lock() {
-        Ok(cache) => cache,
-        Err(poisoned) => poisoned.into_inner(),
-    }
 }
 
 fn parse_guid(text: &str, urls_only: bool) -> ProviderIds {

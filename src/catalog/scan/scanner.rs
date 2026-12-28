@@ -4,7 +4,7 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use log::{info, warn};
 
@@ -24,6 +24,7 @@ use crate::catalog::state::{CatalogWriter, Journal, JournalMap, Record, StateDir
 use crate::config::Config;
 use crate::fsroot::{FsError, MediaRoot, Roots, canonical_relative};
 use crate::shutdown::Stop;
+use crate::time::unix_now;
 use crate::types::{Kind, ProbeOutcome, ProviderIds};
 
 pub const TRIGGER_DISTANCE: Duration = Duration::from_secs(300);
@@ -964,7 +965,7 @@ impl Scanner {
         merge(&[found.ids, old])
     }
 
-    fn open_journal<'p>(&self, pass: &'p mut Pass) -> Option<&'p Journal> {
+    fn open_journal<'p>(&self, pass: &'p mut Pass) -> Option<&'p mut Journal> {
         if pass.journal.is_none() {
             let flush_every = self.ctx.config.probe_cache_flush_every;
             match self.ctx.state.journal(flush_every) {
@@ -972,7 +973,7 @@ impl Scanner {
                 Err(error) => pass.journal_failed(&error),
             }
         }
-        pass.journal.as_ref()
+        pass.journal.as_mut()
     }
 
     fn failed_film_changed(&mut self) -> bool {
@@ -1270,7 +1271,7 @@ impl Scanner {
         if set_aside.is_empty() {
             return;
         }
-        let saved = self.ctx.state.journal(usize::MAX).and_then(|journal| {
+        let saved = self.ctx.state.journal(usize::MAX).and_then(|mut journal| {
             set_aside
                 .iter()
                 .try_for_each(|((kind, path, size, mtime_ns), probe)| {
@@ -1490,10 +1491,7 @@ fn encode_dir_key(kind: Kind, rel: &str) -> String {
 }
 
 fn saved_attempt(at_unix: u64, retry: Duration) -> Instant {
-    let since = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .saturating_sub(Duration::from_secs(at_unix));
+    let since = Duration::from_secs(unix_now().saturating_sub(at_unix));
     let now = Instant::now();
     now.checked_sub(since.min(retry)).unwrap_or(now)
 }

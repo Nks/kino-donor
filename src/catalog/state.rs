@@ -6,7 +6,7 @@ use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cap_std::fs::{Dir, OpenOptions, OpenOptionsExt};
@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::catalog::index::{Entry, Index};
+use crate::sync::lock;
 use crate::types::{Kind, ProbeMeta, ProbeOutcome, ProviderIds};
 
 pub const CATALOG_FILE: &str = "catalog.v1.jsonl";
@@ -111,10 +112,6 @@ impl StateDir {
             shared.set_catalog(open_read(&state, CATALOG_FILE).ok(), 0);
         }
         Ok(state)
-    }
-
-    pub fn dir(&self) -> &Dir {
-        self.dir.as_ref()
     }
 
     pub fn writer(&self) -> io::Result<CatalogWriter> {
@@ -672,11 +669,6 @@ pub type JournalMap = HashMap<JournalKey, ProbeOutcome>;
 pub struct Journal {
     state: StateDir,
     flush_every: usize,
-    inner: Mutex<JournalInner>,
-}
-
-#[derive(Debug)]
-struct JournalInner {
     file: Option<File>,
     since_flush: usize,
 }
@@ -688,52 +680,32 @@ impl Journal {
         Ok(Self {
             state: state.clone(),
             flush_every: flush_every.max(1),
-            inner: Mutex::new(JournalInner {
-                file: Some(file),
-                since_flush: 0,
-            }),
+            file: Some(file),
+            since_flush: 0,
         })
     }
 
-    pub fn append(&self, record: &Record) -> io::Result<()> {
+    pub fn append(&mut self, record: &Record) -> io::Result<()> {
         let mut bytes = serde_json::to_vec(record).map_err(json_error)?;
         bytes.push(b'\n');
-        let mut inner = lock(&self.inner);
-        if inner.file.is_none() {
-            inner.file = Some(open_append(&self.state, JOURNAL_FILE)?);
-        }
-        let next_since_flush = inner.since_flush.saturating_add(1);
-        {
-            let file = inner
-                .file
-                .as_mut()
-                .ok_or_else(|| io::Error::other("journal is not open"))?;
-            ensure_newline(file)?;
-            file.write_all(&bytes)?;
-            if next_since_flush >= self.flush_every {
-                file.sync_all()?;
-            }
-        }
-        if next_since_flush >= self.flush_every {
-            self.state.sync_dir()?;
-        }
-        inner.since_flush = if next_since_flush >= self.flush_every {
-            0
-        } else {
-            next_since_flush
+        let file = match &mut self.file {
+            Some(file) => file,
+            closed => closed.insert(open_append(&self.state, JOURNAL_FILE)?),
         };
+        ensure_newline(file)?;
+        file.write_all(&bytes)?;
+        self.since_flush = self.since_flush.saturating_add(1);
+        if self.since_flush >= self.flush_every {
+            file.sync_all()?;
+            self.state.sync_dir()?;
+            self.since_flush = 0;
+        }
         Ok(())
     }
 
-    pub fn load(&self) -> JournalMap {
-        let _inner = lock(&self.inner);
-        read_journal(&self.state).unwrap_or_default()
-    }
-
-    pub fn clear(&self) -> io::Result<()> {
-        let mut inner = lock(&self.inner);
-        drop(inner.file.take());
-        inner.since_flush = 0;
+    pub fn clear(&mut self) -> io::Result<()> {
+        self.file = None;
+        self.since_flush = 0;
         match self.state.dir.remove_file(JOURNAL_FILE) {
             Ok(()) => self.state.sync_dir(),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -984,12 +956,6 @@ fn hex_digest(bytes: &[u8]) -> String {
 
 fn json_error(error: serde_json::Error) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error)
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 #[cfg(test)]

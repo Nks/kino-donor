@@ -7,13 +7,14 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
-use std::sync::{Mutex, PoisonError};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use super::merge::{Numbers, ProviderIndex};
 use crate::config::{Config, LandlockMode};
 use crate::media::probe::warn_sandbox;
 use crate::media::sandbox::{self, ChildError, ChildSpec, Limits};
+use crate::sync::lock;
 use crate::types::ProviderIds;
 
 pub const READER_COMMAND: &str = "read-database";
@@ -125,7 +126,7 @@ impl MediaDatabase {
         take: impl FnOnce(&mut dyn BufRead) -> Result<T, Unread> + Send + 'static,
     ) -> Result<T, Unread> {
         let started = Instant::now();
-        let pauses = || PAUSES.lock().unwrap_or_else(PoisonError::into_inner);
+        let pauses = || lock(&PAUSES);
         if let Some((end, reason)) = pauses().get(&self.path)
             && started < *end
         {

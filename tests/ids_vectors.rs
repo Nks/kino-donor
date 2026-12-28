@@ -15,9 +15,7 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use kino_donor::catalog::ids::merge::{ProviderIndex, merge, path_suffix_keys};
-use kino_donor::catalog::ids::nfo::{
-    clear_cache, for_video, parse, parse_guid_ids, parse_provider_urls_only,
-};
+use kino_donor::catalog::ids::nfo::{for_video, parse, parse_guid_ids, parse_provider_urls_only};
 use kino_donor::fsroot::MediaRoot;
 use kino_donor::types::{Kind, ProviderIds};
 use proptest::prelude::*;
@@ -401,8 +399,7 @@ fn nfo_text_without_numbers_costs_next_to_nothing() {
 }
 
 #[test]
-fn nfo_cache_uses_file_state_and_can_be_cleared() {
-    clear_cache();
+fn nfo_cache_uses_file_state() {
     let temp = tempfile::tempdir().unwrap();
     let root_path = temp.path().join("root");
     let show_path = root_path.join("show");
@@ -417,13 +414,12 @@ fn nfo_cache_uses_file_state_and_can_be_cleared() {
     fs::write(&nfo_path, b"<imdbid>tt7654321</imdbid>").unwrap();
     let file = OpenOptions::new().write(true).open(&nfo_path).unwrap();
     file.set_modified(modified).unwrap();
-    drop(file);
     let cached = for_video(&root, "show/episode.mkv");
     assert_eq!(cached.imdb.as_deref(), Some("tt1234567"));
-    clear_cache();
+    file.set_modified(modified + Duration::from_secs(1))
+        .unwrap();
     let refreshed = for_video(&root, "show/episode.mkv");
     assert_eq!(refreshed.imdb.as_deref(), Some("tt7654321"));
-    clear_cache();
 }
 
 #[test]

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
 
+use crate::sync::lock;
 use crate::types::Kind;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,81 +50,27 @@ impl Index {
     }
 }
 
-#[derive(Debug)]
-struct SharedState {
-    index: Mutex<Option<Arc<Index>>>,
-    ready: Condvar,
-}
-
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SharedIndex {
-    state: Arc<SharedState>,
+    current: Arc<Mutex<Option<Arc<Index>>>>,
 }
 
 impl SharedIndex {
     pub fn new() -> Self {
-        Self {
-            state: Arc::new(SharedState {
-                index: Mutex::new(None),
-                ready: Condvar::new(),
-            }),
-        }
+        Self::default()
     }
 
     pub fn load(&self) -> Arc<Index> {
-        lock(&self.state.index)
-            .clone()
-            .unwrap_or_else(|| Arc::new(Index::new()))
+        lock(&self.current).clone().unwrap_or_default()
     }
 
     pub fn store(&self, index: Index) {
-        let mut current = lock(&self.state.index);
-        *current = Some(Arc::new(index));
-        drop(current);
-        self.state.ready.notify_all();
+        *lock(&self.current) = Some(Arc::new(index));
     }
 
     pub fn is_ready(&self) -> bool {
-        lock(&self.state.index).is_some()
+        lock(&self.current).is_some()
     }
-
-    pub fn wait_ready(&self, timeout: Duration) -> bool {
-        let started = Instant::now();
-        let mut current = lock(&self.state.index);
-        loop {
-            if current.is_some() {
-                return true;
-            }
-            let elapsed = started.elapsed();
-            if elapsed >= timeout {
-                return false;
-            }
-            let (next, result) = self
-                .state
-                .ready
-                .wait_timeout(current, timeout - elapsed)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            current = next;
-            if current.is_some() {
-                return true;
-            }
-            if result.timed_out() {
-                return false;
-            }
-        }
-    }
-}
-
-impl Default for SharedIndex {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 #[cfg(test)]
@@ -166,12 +112,10 @@ mod tests {
     fn shared_index_becomes_ready_on_store() {
         let shared = SharedIndex::new();
         assert!(!shared.is_ready());
-        assert!(!shared.wait_ready(Duration::from_millis(1)));
         let mut index = Index::new();
         index.insert(Kind::Movies, Box::<str>::from("movie.mkv"), entry());
         shared.store(index);
         assert!(shared.is_ready());
-        assert!(shared.wait_ready(Duration::ZERO));
         assert_eq!(shared.load().len(), 1);
     }
 }
