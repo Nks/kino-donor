@@ -1,0 +1,26 @@
+name: An idea
+description: Something new, or something that could work better.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What do you want to do that you cannot do now?
+      description: The problem first, not the solution.
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: How could it work?
+  - type: textarea
+    id: cost
+    attributes:
+      label: What would it cost?
+      description: Does it need an open port, more rights, more memory, a new crate, or more data for the hub? Such a feature is off by default.
+  - type: checkboxes
+    id: help
+    attributes:
+      label: Help
+      options:
+        - label: I can write it or test it.

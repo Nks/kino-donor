@@ -1,0 +1,61 @@
+name: Something does not work
+description: The agent does something wrong, or a document is wrong.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **This page is public.** Remove your token, IP addresses, folders and the names of your films before you paste anything. The log contains film names.
+
+        The [troubleshooting list](https://github.com/Nks/kino-donor#troubleshooting) may already have the answer.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What happens, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How can we see it too?
+      description: What you did before it happened. Does it happen every time?
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: The answer of `docker compose exec kino-donor /kino-donor version`, or the commit that you built.
+    validations:
+      required: true
+  - type: dropdown
+    id: setup
+    attributes:
+      label: How do you run it?
+      options:
+        - Docker Compose
+        - Docker Compose in paranoid mode
+        - NixOS service
+        - Something else
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: System
+      description: Linux distribution, kernel (`uname -r`), and amd64 or arm64.
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: "`docker compose logs --tail 100 kino-donor`, and the answer of `check-config` if the agent does not start."
+      render: text
+  - type: checkboxes
+    id: private
+    attributes:
+      label: Private data
+      options:
+        - label: I removed my token, IP addresses, folders and film names.
+          required: true
