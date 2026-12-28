@@ -119,6 +119,8 @@ The last line of a scan in the log is a warning if something could not be read. 
 
 If the log says `media process ... is still there after the kill`, a disk does not answer. Until it does, no other film is read, or the database that the line names is left alone. So check the disk.
 
+If a scan stands still for 5 minutes, for example because a network folder does not answer, the log says so once, and once more when it goes on. Until then the film list stays as it is. `healthcheck` does not fail for this, because a restart does not help.
+
 ### Find new films faster
 
 A new film is normally found within an hour. With `PLEX_DB` or `JELLYFIN_DB` it takes about a minute after the server has added it: the agent sees new and removed films, and new film numbers. Playing a film starts nothing.

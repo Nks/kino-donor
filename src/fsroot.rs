@@ -11,6 +11,7 @@ use rustix::fs::{Mode, OFlags};
 use rustix::io::Errno;
 
 use crate::config::Config;
+use crate::progress::Progress;
 use crate::sync::lock;
 use crate::types::Kind;
 
@@ -42,7 +43,7 @@ pub(crate) fn path_or_root(rel: &str) -> &Path {
 
 pub(crate) fn canonical_relative(root: &MediaRoot, rel: &str) -> Result<String, FsError> {
     let resolved = root
-        .dir
+        .dir()
         .canonicalize(path_or_root(rel))
         .map_err(resolve_error)?;
     let mut parts = Vec::new();
@@ -68,6 +69,7 @@ pub struct MediaRoot {
     dir: Dir,
     device: u64,
     inode: u64,
+    progress: Progress,
 }
 
 impl MediaRoot {
@@ -80,6 +82,7 @@ impl MediaRoot {
             dir,
             device: metadata.dev(),
             inode: metadata.ino(),
+            progress: Progress::default(),
         })
     }
 
@@ -92,6 +95,7 @@ impl MediaRoot {
     }
 
     pub fn dir(&self) -> &Dir {
+        self.progress.step();
         &self.dir
     }
 
@@ -107,7 +111,7 @@ impl MediaRoot {
         options.read(true);
         options.custom_flags(OFlags::NONBLOCK.bits().cast_signed());
         let file = self
-            .dir
+            .dir()
             .open_with(&normalized, &options)
             .map_err(map_open_error)?;
         opened_file(file)
@@ -225,6 +229,7 @@ pub struct Roots {
     tv_dir: PathBuf,
     movies: Mutex<Option<Arc<MediaRoot>>>,
     tv: Mutex<Option<Arc<MediaRoot>>>,
+    progress: Progress,
 }
 
 impl Roots {
@@ -234,10 +239,16 @@ impl Roots {
             tv_dir: config.tv_dir.clone(),
             movies: Mutex::new(None),
             tv: Mutex::new(None),
+            progress: Progress::default(),
         };
         let _ = roots.get(Kind::Movies);
         let _ = roots.get(Kind::Tv);
         roots
+    }
+
+    /// Each use of a library counts as a step.
+    pub fn progress(&self) -> &Progress {
+        &self.progress
     }
 
     pub fn get(&self, kind: Kind) -> Option<Arc<MediaRoot>> {
@@ -266,7 +277,10 @@ impl Roots {
                 && cached.inode == StdMetadataExt::ino(&metadata)
         });
         if !matches {
-            *root = MediaRoot::open(kind, path).ok().map(Arc::new);
+            let progress = self.progress.clone();
+            *root = MediaRoot::open(kind, path)
+                .ok()
+                .map(|opened| Arc::new(MediaRoot { progress, ..opened }));
         }
         root.clone()
     }
@@ -283,7 +297,10 @@ mod tests {
         clippy::unimplemented
     )]
 
+    use std::time::Duration;
+
     use super::*;
+    use crate::progress::{ProgressWatch, Turn};
 
     #[test]
     fn normalization_resolves_components() {
@@ -380,6 +397,32 @@ mod tests {
     }
 
     #[test]
+    fn each_use_of_a_library_is_a_step() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("a.mkv"), b"film").unwrap();
+        let roots = Roots {
+            movies_dir: temp.path().to_path_buf(),
+            tv_dir: temp.path().join("tv"),
+            movies: std::sync::Mutex::new(None),
+            tv: std::sync::Mutex::new(None),
+            progress: Progress::default(),
+        };
+        let root = roots.get(Kind::Movies).unwrap();
+        roots.progress().set_at_work(true);
+        let mut watch = ProgressWatch::new(roots.progress().clone(), Duration::ZERO);
+        let uses: [&dyn Fn() -> bool; 3] = [
+            &|| root.dir().exists("a.mkv"),
+            &|| root.open_file("a.mkv").is_ok(),
+            &|| canonical_relative(&root, "a.mkv").is_ok(),
+        ];
+        for used in uses {
+            while watch.look() != Some(Turn::StandsStill) {}
+            assert!(used());
+            assert_eq!(watch.look(), Some(Turn::GoesOn));
+        }
+    }
+
+    #[test]
     fn roots_reopen_a_recreated_root() {
         let temp = tempfile::tempdir().unwrap();
         let root_path = temp.path().join("root");
@@ -392,6 +435,7 @@ mod tests {
             tv_dir: tv_path,
             movies: std::sync::Mutex::new(None),
             tv: std::sync::Mutex::new(None),
+            progress: Progress::default(),
         };
         let first = roots.get(Kind::Movies).unwrap();
         assert_eq!(first.open_file("real.mkv").unwrap().size, 3);

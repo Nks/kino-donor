@@ -31,6 +31,7 @@ use crate::isolation::{self, Container, Isolation, Level, Line};
 use crate::landlock::{self, Enforced, Policy};
 use crate::logging;
 use crate::media::{probe, sandbox, subs};
+use crate::progress::{ProgressWatch, STANDSTILL, Turn};
 use crate::serve;
 use crate::shutdown::install_signal_handlers;
 use crate::sync::{lock, wait_while};
@@ -125,6 +126,7 @@ pub fn run() -> ExitCode {
     let media_ids = Arc::new(PassCache::new(move || MediaServerIds::load(&ids_config)));
     let mut scanner = make_scanner(&app, &shared_heartbeat, &scanned, &media_ids);
     let scan_trigger = scanner.trigger();
+    let scan_watch = Mutex::new(ProgressWatch::new(scanner.progress(), STANDSTILL));
     let _scanner_thread = match thread::Builder::new()
         .name("catalog-scanner".to_owned())
         .spawn(move || scanner.run())
@@ -179,6 +181,7 @@ pub fn run() -> ExitCode {
         pool: pool.clone(),
         shared: shared_heartbeat,
         wake: wake_signal,
+        scan_watch,
         started_at,
     });
     let beating = Arc::clone(&donor);
@@ -379,6 +382,7 @@ fn make_scanner(
     let begin_ids = Arc::clone(media_ids);
     let ended_ids = Arc::clone(media_ids);
     let roots = Roots::open(app.cfg.as_ref());
+    let progress = roots.progress().clone();
     let published = Arc::clone(scanned);
     let shared = Arc::clone(shared_heartbeat);
     let scanned = Arc::clone(scanned);
@@ -390,7 +394,12 @@ fn make_scanner(
         state: app.state.clone(),
         stop: app.stop.clone(),
         probe: Box::new(move |file: File| -> ProbeOutcome {
-            probe::probe(probe_config.as_ref(), &probe_stop, file)
+            // It is asked all the time while a film waits for its turn or is read.
+            let is_stopped = || {
+                progress.step();
+                probe_stop.is_set()
+            };
+            probe::probe(probe_config.as_ref(), &is_stopped, file)
         }),
         begin_pass: Box::new(move || begin_ids.clear()),
         provider_ids: Box::new(ids),
@@ -485,6 +494,7 @@ struct RunningDonor {
     pool: PoolHandle,
     shared: Arc<SharedHeartbeat>,
     wake: Arc<WakeSignal>,
+    scan_watch: Mutex<ProgressWatch>,
     started_at: u64,
 }
 
@@ -525,6 +535,15 @@ impl Donor for RunningDonor {
     fn usage_tick(&self) {
         self.app.usage.tick();
         sandbox::has_stuck_children();
+        let turn = lock(&self.scan_watch).look();
+        match turn {
+            Some(Turn::StandsStill) => log::warn!(
+                "The scan has stood still for {} minutes; perhaps a disk or a network folder does not answer. The film list stays as it is until the scan goes on",
+                STANDSTILL.as_secs() / 60
+            ),
+            Some(Turn::GoesOn) => log::info!("The scan goes on"),
+            None => {}
+        }
     }
 
     fn active_streams(&self) -> usize {
@@ -777,6 +796,8 @@ impl WakeSignal {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
+    use std::time::Instant;
+
     use super::*;
     use crate::landlock::LandlockMode;
     use crate::types::ProviderIds;
@@ -1016,6 +1037,43 @@ mod tests {
             let list = std::fs::read_to_string(&list).unwrap();
             assert!(list.contains(number), "{list}");
         }
+    }
+
+    #[test]
+    fn a_scan_that_waits_for_the_subtitles_of_a_film_does_not_stand_still() {
+        let temp = tempfile::tempdir().unwrap();
+        let movies = temp.path().join("movies");
+        std::fs::create_dir(&movies).unwrap();
+        let film = File::create(movies.join("film.mkv")).unwrap();
+        film.set_len(1_048_577).unwrap();
+        let state = temp.path().join("state");
+        let (config, _) = Config::from_lookup(&|name| match name {
+            "DONOR_TOKEN" => Some("test-token".into()),
+            "MOVIES_DIR" => Some(movies.clone().into()),
+            "STATE_DIR" => Some(state.clone().into()),
+            _ => None,
+        })
+        .unwrap();
+        let app = Arc::new(App::new(Arc::new(config)).unwrap());
+        let scanned: Arc<ScannedCallback> = Arc::new(|| {});
+        let heartbeat = Arc::new(SharedHeartbeat::new());
+        let media_ids = Arc::new(PassCache::new(|| MediaServerIds {
+            databases: Vec::new(),
+        }));
+        let mut scanner = make_scanner(&app, &heartbeat, &scanned, &media_ids);
+        let limit = Duration::from_secs(1);
+        let mut watch = ProgressWatch::new(scanner.progress(), limit);
+        let subtitles = sandbox::media_slot(&|| false, None).unwrap();
+        let scan = thread::Builder::new().spawn(move || scanner.run()).unwrap();
+        let started = Instant::now();
+        while started.elapsed() < limit * 3 {
+            assert_eq!(watch.look(), None);
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!app.index.is_ready(), "the scan did not wait");
+        app.stop.request();
+        scan.join().unwrap();
+        drop(subtitles);
     }
 
     #[test]

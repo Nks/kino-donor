@@ -20,7 +20,6 @@ use kino_donor::media::sandbox::{
     ChildError, ChildSpec, Limits, SlotError, has_stuck_children, media_slot, run,
     set_test_sandbox_exe,
 };
-use kino_donor::shutdown::Stop;
 use kino_donor::types::ProbeOutcome;
 use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 
@@ -95,7 +94,7 @@ fn a_child_that_outlives_the_kill_bars_new_children_until_it_is_reaped() {
     );
     let (config, _) =
         Config::from_lookup(&|name| (name == "DONOR_TOKEN").then(|| "test-token".into())).unwrap();
-    let outcome = probe(&config, &Stop::new(), File::open("/dev/null").unwrap());
+    let outcome = probe(&config, &|| false, File::open("/dev/null").unwrap());
     assert!(matches!(outcome, ProbeOutcome::Failed { at_unix } if at_unix > 0));
     assert!(refused.elapsed() < Duration::from_secs(1));
     while has_stuck_children() {

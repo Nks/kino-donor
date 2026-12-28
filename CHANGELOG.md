@@ -19,6 +19,7 @@ First release. It replaces the Python donor agent 2.2 and works with the same hu
 - The speed limit now covers subtitles too.
 - After a problem, the agent comes back to the hub slowly and at random times.
 - The last line of a scan in the log counts the files that could not be opened or read by `ffprobe`.
+- The log says when a scan stands still, for example because a network folder does not answer.
 - `scan` and the log name the rules in `EXCLUDE_DIRS` that match nothing.
 - When the hub does not take the film list, the agent waits longer before each new try, and does not send the whole list with every status message.
 - A wrong setting stops the start. The Python agent used the default. For the speed limit this means: `.5` or `fast` was 300, and `1,000` was 1. Both now stop the start.

@@ -14,7 +14,6 @@ use serde_json::Value;
 use super::sandbox::{self, ChildError, ChildSpec, Limits, SlotError};
 use super::subs::cap_stderr;
 use crate::config::Config;
-use crate::shutdown::Stop;
 use crate::sync::lock;
 use crate::time::unix_now;
 use crate::types::{ProbeMeta, ProbeOutcome, is_truthy};
@@ -91,9 +90,9 @@ fn name_in_library(cfg: &Config, path: Option<&Path>) -> String {
         .into_owned()
 }
 
-pub fn probe(cfg: &Config, stop: &Stop, input: File) -> ProbeOutcome {
+pub fn probe(cfg: &Config, is_stopped: &dyn Fn() -> bool, input: File) -> ProbeOutcome {
     let path = path_of(&input);
-    let slot = match sandbox::media_slot(&|| stop.is_set(), None) {
+    let slot = match sandbox::media_slot(is_stopped, None) {
         Ok(slot) => slot,
         Err(SlotError::Stopped) => return ProbeOutcome::Failed { at_unix: 0 },
         Err(SlotError::Busy) => {
@@ -131,7 +130,7 @@ pub fn probe(cfg: &Config, stop: &Stop, input: File) -> ProbeOutcome {
             ..Default::default()
         },
     };
-    let reason = match sandbox::run(&slot, spec, cfg.landlock, &|| false) {
+    let reason = match sandbox::run(&slot, spec, cfg.landlock, is_stopped) {
         Ok(output) if output.status.success() => match parse(&output.stdout) {
             Ok(meta) => return ProbeOutcome::Ok(meta),
             Err(ProbeError) => Some("its answer cannot be read".to_owned()),

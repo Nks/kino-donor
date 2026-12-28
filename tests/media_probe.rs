@@ -245,7 +245,7 @@ fn real_ffprobe_reports_generated_file() {
         .unwrap();
     assert!(status.success());
     let file = File::open(&path).unwrap();
-    let outcome = probe(&test_config(), &Stop::new(), file);
+    let outcome = probe(&test_config(), &|| false, file);
     let ProbeOutcome::Ok(meta) = outcome else {
         panic!("probe failed: {outcome:?}");
     };
@@ -260,7 +260,7 @@ fn garbage_input_fails() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("garbage.bin");
     std::fs::write(&path, b"not a media file").unwrap();
-    let outcome = probe(&test_config(), &Stop::new(), File::open(&path).unwrap());
+    let outcome = probe(&test_config(), &|| false, File::open(&path).unwrap());
     assert!(matches!(outcome, ProbeOutcome::Failed { .. }));
 }
 
@@ -274,7 +274,7 @@ fn a_probe_that_waits_for_the_slot_sees_the_stop_signal() {
         move || {
             sender.send(probe(
                 &test_config(),
-                &stop,
+                &|| stop.is_set(),
                 File::open("/dev/null").unwrap(),
             ))
         }
@@ -294,7 +294,7 @@ fn sandbox_that_cannot_start_is_one_warn_line() {
     let path = dir.path().join("garbage.bin");
     std::fs::write(&path, b"not a media file").unwrap();
     let mut config = test_config();
-    probe(&config, &Stop::new(), File::open(&path).unwrap());
+    probe(&config, &|| false, File::open(&path).unwrap());
     assert!(SANDBOX_LINES.lock().unwrap().is_empty());
 
     let liar = dir.path().join("liar");
@@ -304,12 +304,12 @@ fn sandbox_that_cannot_start_is_one_warn_line() {
     );
     config.ffprobe_path = liar;
     config.landlock = LandlockMode::Off;
-    probe(&config, &Stop::new(), File::open(&path).unwrap());
+    probe(&config, &|| false, File::open(&path).unwrap());
     assert!(SANDBOX_LINES.lock().unwrap().is_empty());
 
     config.ffprobe_path = PathBuf::from("/nonexistent-kd-ffprobe");
     for _ in 0..2 {
-        let outcome = probe(&config, &Stop::new(), File::open(&path).unwrap());
+        let outcome = probe(&config, &|| false, File::open(&path).unwrap());
         assert!(matches!(outcome, ProbeOutcome::Failed { .. }));
     }
     let lines = SANDBOX_LINES.lock().unwrap();

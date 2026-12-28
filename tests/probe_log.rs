@@ -16,7 +16,6 @@ use std::time::Duration;
 use kino_donor::config::{Config, LandlockMode};
 use kino_donor::media::probe::probe;
 use kino_donor::media::sandbox::set_test_sandbox_exe;
-use kino_donor::shutdown::Stop;
 use kino_donor::types::ProbeOutcome;
 
 static WARNINGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -52,7 +51,7 @@ fn a_failed_probe_names_the_film_and_the_reason_but_does_not_flood_the_log() {
     config.tv_dir = dir.path().join("mounted");
     config.ffprobe_path = PathBuf::from("/usr/bin/ffprobe");
     let warnings = |config: &Config| {
-        let outcome = probe(config, &Stop::new(), File::open(&film).unwrap());
+        let outcome = probe(config, &|| false, File::open(&film).unwrap());
         assert!(matches!(outcome, ProbeOutcome::Failed { .. }));
         std::mem::take(&mut *WARNINGS.lock().unwrap())
     };

@@ -15,7 +15,7 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Once};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use kino_donor::catalog::ignore::{KinoIgnore, is_excluded, parse_env, parse_kinoignore};
 use kino_donor::catalog::index::{Index, SharedIndex};
@@ -28,6 +28,7 @@ use kino_donor::catalog::state::{
 };
 use kino_donor::config::Config;
 use kino_donor::fsroot::{MediaRoot, Roots};
+use kino_donor::progress::{ProgressWatch, Turn};
 use kino_donor::shutdown::Stop;
 use kino_donor::types::{Kind, ProbeMeta, ProbeOutcome, ProviderIds};
 use proptest::prelude::*;
@@ -3085,6 +3086,47 @@ fn checking_every_second(
     let (mut ctx, counters, stop) = scan_ctx(config, ProbeMode::Ok);
     ctx.trigger_distance = Duration::from_millis(100);
     (ctx, counters, stop)
+}
+
+#[test]
+fn a_scan_that_stands_still_is_reported_once_and_so_is_its_end() {
+    let (_temp, movies, tv, state_path) = fixture();
+    write_sparse(&movies.join("a.mkv"), BIG);
+    write_sparse(&movies.join("b.mkv"), BIG);
+    let (mut ctx, counters, stop) = checking_every_second((&movies, &tv, &state_path), |config| {
+        config.mtime_check_interval = Duration::from_secs(3_600);
+    });
+    ctx.trigger_distance = Duration::from_secs(3_600);
+    let answers = Arc::new(AtomicBool::new(false));
+    let disk = Arc::clone(&answers);
+    ctx.provider_ids = Box::new(move |_, _, _| {
+        while !disk.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        FilmNumbers::default()
+    });
+    let mut scanner = Scanner::new(ctx);
+    let limit = Duration::from_secs(1);
+    let mut watch = ProgressWatch::new(scanner.progress(), limit);
+    let running = Running {
+        counters,
+        stop,
+        thread: Some(std::thread::spawn(move || scanner.run())),
+    };
+    let mut turns_of = |time: Duration| {
+        let started = Instant::now();
+        let mut turns = Vec::new();
+        while started.elapsed() < time {
+            turns.extend(watch.look());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        turns
+    };
+    let turns = turns_of(limit * 3);
+    answers.store(true, Ordering::SeqCst);
+    assert_eq!(turns, [Turn::StandsStill]);
+    assert_eq!(turns_of(limit * 3), [Turn::GoesOn]);
+    assert_eq!(running.passes(), 1);
 }
 
 #[test]

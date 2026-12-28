@@ -10,6 +10,7 @@ pub mod isolation;
 pub mod landlock;
 pub mod logging;
 pub mod media;
+pub mod progress;
 pub mod relay;
 pub mod run;
 pub mod serve;

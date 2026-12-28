@@ -23,6 +23,7 @@ use crate::catalog::index::{Entry, Index, SharedIndex};
 use crate::catalog::state::{CatalogWriter, Journal, JournalMap, Record, StateDir};
 use crate::config::Config;
 use crate::fsroot::{FsError, MediaRoot, Roots, canonical_relative};
+use crate::progress::Progress;
 use crate::shutdown::Stop;
 use crate::time::unix_now;
 use crate::types::{Kind, ProbeOutcome, ProviderIds, is_video_name};
@@ -502,6 +503,10 @@ impl Scanner {
 
     pub fn trigger(&self) -> ScanTrigger {
         self.trigger.clone()
+    }
+
+    pub fn progress(&self) -> Progress {
+        self.ctx.roots.progress().clone()
     }
 
     pub fn scan_once(&mut self) -> ScanSummary {
@@ -1077,6 +1082,8 @@ impl Scanner {
         if self.ctx.stop.is_set() {
             return;
         }
+        let progress = self.progress();
+        progress.set_at_work(true);
         let first = self.scan_once();
         if self.ctx.stop.is_set() || first.aborted() {
             return;
@@ -1110,9 +1117,11 @@ impl Scanner {
             let (action, wait) = action_wait(&schedule, Instant::now());
             let wanted =
                 || schedule.look.is_none() && self.trigger.look_wanted.load(Ordering::SeqCst);
+            progress.set_at_work(false);
             if self.ctx.stop.wait_or(wait, wanted) {
                 return;
             }
+            progress.set_at_work(true);
             if self.ctx.stop.is_set() {
                 return;
             }
