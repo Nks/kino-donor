@@ -312,8 +312,27 @@ pub fn extract(
     rel: &str,
     max_bytes: usize,
 ) -> Result<SubsReply, SubsError> {
+    extract_impl(ctx, root, rel, max_bytes, false)
+}
+
+pub fn extract_sidecars(
+    ctx: &SubsCtx<'_>,
+    root: &MediaRoot,
+    rel: &str,
+    max_bytes: usize,
+) -> Result<SubsReply, SubsError> {
+    extract_impl(ctx, root, rel, max_bytes, true)
+}
+
+fn extract_impl(
+    ctx: &SubsCtx<'_>,
+    root: &MediaRoot,
+    rel: &str,
+    max_bytes: usize,
+    sidecars_only: bool,
+) -> Result<SubsReply, SubsError> {
     let mut found = Found::new(max_bytes);
-    let result = collect(ctx, root, rel, &mut found);
+    let result = collect(ctx, root, rel, &mut found, sidecars_only);
     let Found {
         tracks, left_out, ..
     } = found;
@@ -327,7 +346,13 @@ pub fn extract(
     }
 }
 
-fn collect(ctx: &SubsCtx<'_>, root: &MediaRoot, rel: &str, found: &mut Found) -> Result<(), Ended> {
+fn collect(
+    ctx: &SubsCtx<'_>,
+    root: &MediaRoot,
+    rel: &str,
+    found: &mut Found,
+    sidecars_only: bool,
+) -> Result<(), Ended> {
     if (ctx.is_stopped)() {
         return Err(Ended::Stopped);
     }
@@ -339,6 +364,9 @@ fn collect(ctx: &SubsCtx<'_>, root: &MediaRoot, rel: &str, found: &mut Found) ->
         return Err(SubsFailure::NotAllowed.into());
     }
     add_sidecars(ctx, root, &target.rel, found)?;
+    if sidecars_only {
+        return Ok(());
+    }
     add_embedded(ctx, root, &target, found)
 }
 

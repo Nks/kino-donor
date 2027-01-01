@@ -53,7 +53,8 @@ pub fn handle_line(
             kind,
             path,
             max_bytes,
-        } => handle_subs(app, out, kind, &path, max_bytes, judge),
+            sidecars_only,
+        } => handle_subs(app, out, kind, &path, max_bytes, sidecars_only, judge),
     }
 }
 
@@ -257,6 +258,7 @@ fn handle_subs(
     kind: Kind,
     path: &str,
     max_bytes: Result<usize, WireError>,
+    sidecars_only: bool,
     judge: &dyn Fn(Verdict),
 ) -> io::Result<()> {
     if inactive(app) {
@@ -306,7 +308,12 @@ fn handle_subs(
         failures: &app.failures,
         is_excluded: &is_excluded,
     };
-    match subs::extract(&ctx, root.as_ref(), &path, max_bytes) {
+    let result = if sidecars_only {
+        subs::extract_sidecars(&ctx, root.as_ref(), &path, max_bytes)
+    } else {
+        subs::extract(&ctx, root.as_ref(), &path, max_bytes)
+    };
+    match result {
         Err(SubsError::Stopped) => {
             access.result = AccessResult::Stopped;
             Ok(())

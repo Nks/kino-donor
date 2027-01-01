@@ -189,6 +189,8 @@ A call only means "look now". The agent throws away what is in it, and starts a 
 
 A subtitle request can read the whole film from your disk, each time. The speed limit and the traffic limits count only what is sent. The agent reads one film at a time for this.
 
+The hub can ask for only the files beside a film with `sidecars_only`. Then the film is not read.
+
 ## Connection
 
 | Setting | Default | Meaning |

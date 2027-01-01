@@ -20,6 +20,7 @@ pub enum Command {
         kind: Kind,
         path: String,
         max_bytes: Result<usize, WireError>,
+        sidecars_only: bool,
     },
 }
 
@@ -103,10 +104,20 @@ pub fn parse(line: &[u8]) -> Result<Command, WireError> {
                 kind,
                 path,
                 max_bytes: parse_max_bytes(&object),
+                sidecars_only: parse_sidecars_only(&object),
             })
         }
         _ => Err(WireError::UnknownOp),
     }
+}
+
+fn parse_sidecars_only(object: &Map<String, Value>) -> bool {
+    // Only absent, null or false means false. A broken value must not cost
+    // the owner a full read of the film.
+    !matches!(
+        object.get("sidecars_only"),
+        None | Some(Value::Null) | Some(Value::Bool(false))
+    )
 }
 
 fn parse_identity(object: &Map<String, Value>) -> Result<(Kind, String), WireError> {

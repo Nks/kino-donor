@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- The hub can ask for only the subtitle files beside a film, without reading the film.
+
 ## 3.0.0
 
 First release. It replaces the Python donor agent 2.2 and works with the same hub and the same token.

@@ -313,6 +313,7 @@ fn heartbeat_prefix(heartbeat: &Heartbeat, include_items: bool) -> Vec<u8> {
     text.push_str(&number(heartbeat.rtt_ms));
     text.push_str(",\"scanning\":");
     text.push_str(if heartbeat.scanning { "true" } else { "false" });
+    text.push_str(",\"sidecars_only\":true");
     if let Some(observed) = heartbeat.observed_mbps {
         text.push_str(",\"observed_mbps\":");
         text.push_str(&number(observed));

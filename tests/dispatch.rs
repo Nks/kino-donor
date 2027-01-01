@@ -226,6 +226,17 @@ fn subs_command(path: &str) -> Vec<u8> {
     .unwrap()
 }
 
+fn subs_command_sidecars_only(path: &str) -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({
+        "op": "extract_subs",
+        "kind": "movies",
+        "path": path,
+        "max_bytes": 65536,
+        "sidecars_only": true
+    }))
+    .unwrap()
+}
+
 struct FailAfterWriter {
     accepted: usize,
     fail_after: usize,
@@ -704,9 +715,9 @@ fn dispatch_a_system_error_is_refused_and_its_cause_is_logged() {
     assert!(warnings("../../outside.mkv").is_empty());
 }
 
-fn sidecar_texts(app: &App, film: &str) -> Vec<String> {
+fn sidecar_texts_with_command(app: &App, command: &[u8]) -> Vec<String> {
     let mut output = Vec::new();
-    handle_line(app, &mut output, &subs_command(film), &|_| {}).unwrap();
+    handle_line(app, &mut output, command, &|_| {}).unwrap();
     let reply: Value = serde_json::from_slice(&output).unwrap();
     let mut texts: Vec<String> = reply["tracks"]
         .as_array()
@@ -721,6 +732,49 @@ fn sidecar_texts(app: &App, film: &str) -> Vec<String> {
         .collect();
     texts.sort();
     texts
+}
+
+fn sidecar_texts(app: &App, film: &str) -> Vec<String> {
+    sidecar_texts_with_command(app, &subs_command(film))
+}
+
+#[test]
+fn dispatch_sidecars_only_skips_media_tools_and_keeps_hidden_files_hidden() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut app = single_file_app(&temp, "movie.mkv", b"abcdef".to_vec(), false, None);
+    let movies = temp.path().join("movies");
+    fs::write(movies.join("movie.en.srt"), b"visible").unwrap();
+    fs::write(movies.join("movie.fr.srt"), b"hidden").unwrap();
+    fs::write(movies.join(".kinoignore"), b"movie.fr.srt\n").unwrap();
+
+    let streams = r#"{"streams":[{"index":1,"codec_name":"subrip"}]}"#;
+    let config = std::sync::Arc::get_mut(&mut app.cfg).unwrap();
+    let ffprobe = temp.path().join("fake-ffprobe");
+    let ffmpeg = temp.path().join("fake-ffmpeg");
+    let ffmpeg_runs = temp.path().join("ffmpeg-started");
+    write_program(&ffprobe, &format!("#!/bin/sh\necho '{streams}'\n"));
+    write_program(
+        &ffmpeg,
+        &format!(
+            "#!/bin/sh\necho run > '{}'\nfor last; do :; done\necho embedded-subtitle > \"$last\"\n",
+            ffmpeg_runs.display()
+        ),
+    );
+    config.ffprobe_path = ffprobe;
+    config.ffmpeg_path = ffmpeg;
+    config.landlock = kino_donor::config::LandlockMode::Off;
+    kino_donor::media::sandbox::set_test_sandbox_exe(env!("CARGO_BIN_EXE_kino-donor").into());
+
+    let texts = sidecar_texts_with_command(&app, &subs_command_sidecars_only("movie.mkv"));
+    assert_eq!(texts, vec!["visible".to_owned()]);
+    assert!(!ffmpeg_runs.exists());
+
+    let texts = sidecar_texts(&app, "movie.mkv");
+    assert_eq!(
+        texts,
+        vec!["embedded-subtitle\n".to_owned(), "visible".to_owned()]
+    );
+    assert!(ffmpeg_runs.exists());
 }
 
 #[test]
