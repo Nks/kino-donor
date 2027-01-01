@@ -740,26 +740,6 @@ fn sidecar_texts(app: &App, film: &str) -> Vec<String> {
 
 #[test]
 fn dispatch_sidecars_only_skips_media_tools_and_keeps_hidden_files_hidden() {
-    // Keep the inherited trace descriptor away from tests that spawn this binary.
-    if std::env::var_os("KINO_SIDECAR_TRACE_CHILD").is_none() {
-        let output = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "dispatch_sidecars_only_skips_media_tools_and_keeps_hidden_files_hidden",
-                "--nocapture",
-            ])
-            .env("KINO_SIDECAR_TRACE_CHILD", "1")
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        return;
-    }
-
     let temp = tempfile::tempdir().unwrap();
     let mut app = single_file_app(&temp, "movie.mkv", b"abcdef".to_vec(), false, None);
     let movies = temp.path().join("movies");
@@ -771,22 +751,8 @@ fn dispatch_sidecars_only_skips_media_tools_and_keeps_hidden_files_hidden() {
     let config = std::sync::Arc::get_mut(&mut app.cfg).unwrap();
     let ffprobe = temp.path().join("fake-ffprobe");
     let ffmpeg = temp.path().join("fake-ffmpeg");
-    let ffprobe_runs = temp.path().join("ffprobe-started");
-    let ffprobe_held = temp.path().join("ffprobe-held");
     let ffmpeg_runs = temp.path().join("ffmpeg-started");
-    fs::write(&ffprobe_held, "").unwrap();
-    // The ffprobe sandbox cannot open a trace file, so inherit a writable descriptor.
-    let ffprobe_trace = rustix::fs::open(
-        &ffprobe_held,
-        rustix::fs::OFlags::WRONLY,
-        rustix::fs::Mode::empty(),
-    )
-    .unwrap();
-    let ffprobe_fd = std::os::fd::AsRawFd::as_raw_fd(&ffprobe_trace);
-    write_program(
-        &ffprobe,
-        &format!("#!/bin/sh\necho run >&{ffprobe_fd}\necho '{streams}'\n"),
-    );
+    write_program(&ffprobe, &format!("#!/bin/sh\necho '{streams}'\n"));
     write_program(
         &ffmpeg,
         &format!(
@@ -801,24 +767,18 @@ fn dispatch_sidecars_only_skips_media_tools_and_keeps_hidden_files_hidden() {
 
     let texts = sidecar_texts_with_command(&app, &subs_command_sidecars_only("movie.mkv"));
     assert_eq!(texts, vec!["visible".to_owned()]);
-    assert!(!ffprobe_runs.exists());
-    assert_eq!(fs::read_to_string(&ffprobe_held).unwrap(), "");
     assert!(!ffmpeg_runs.exists());
-    // Keep the trace path absent until the full request.
-    fs::rename(&ffprobe_held, &ffprobe_runs).unwrap();
 
     let texts = sidecar_texts(&app, "movie.mkv");
     assert_eq!(
         texts,
         vec!["embedded-subtitle\n".to_owned(), "visible".to_owned()]
     );
-    assert!(ffprobe_runs.exists());
-    assert_eq!(fs::read_to_string(&ffprobe_runs).unwrap(), "run\n");
     assert!(ffmpeg_runs.exists());
 }
 
 #[test]
-fn dispatch_sidecars_only_ignores_a_remembered_full_extraction_failure() {
+fn dispatch_sidecars_only_starts_no_ffprobe_and_ignores_a_remembered_failure() {
     let temp = tempfile::tempdir().unwrap();
     let mut app = single_file_app(&temp, "movie.mkv", b"abcdef".to_vec(), false, None);
     let movies = temp.path().join("movies");
@@ -831,6 +791,30 @@ fn dispatch_sidecars_only_ignores_a_remembered_full_extraction_failure() {
     config.landlock = kino_donor::config::LandlockMode::Off;
     kino_donor::media::sandbox::set_test_sandbox_exe(env!("CARGO_BIN_EXE_kino-donor").into());
 
+    let check_sidecars_only = |app: &App| {
+        let mut output = Vec::new();
+        handle_line(
+            app,
+            &mut output,
+            &subs_command_sidecars_only("movie.mkv"),
+            &|_| {},
+        )
+        .unwrap();
+        let reply: Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(reply["ok"], true);
+        let tracks = reply["tracks"].as_array().unwrap();
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0]["source"], "external");
+        let data = STANDARD
+            .decode(tracks[0]["data_b64"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(data, b"visible".to_vec());
+    };
+
+    // Starting ffprobe here would fail the request and remember that failure.
+    check_sidecars_only(&app);
+    assert_eq!(app.failures.len(), 0);
+
     let mut output = Vec::new();
     handle_line(&app, &mut output, &subs_command("movie.mkv"), &|_| {}).unwrap();
     let reply: Value = serde_json::from_slice(&output).unwrap();
@@ -838,23 +822,7 @@ fn dispatch_sidecars_only_ignores_a_remembered_full_extraction_failure() {
     assert_eq!(reply["error"], "ffprobe_failed");
     assert_eq!(app.failures.len(), 1);
 
-    let mut output = Vec::new();
-    handle_line(
-        &app,
-        &mut output,
-        &subs_command_sidecars_only("movie.mkv"),
-        &|_| {},
-    )
-    .unwrap();
-    let reply: Value = serde_json::from_slice(&output).unwrap();
-    assert_eq!(reply["ok"], true);
-    let tracks = reply["tracks"].as_array().unwrap();
-    assert_eq!(tracks.len(), 1);
-    assert_eq!(tracks[0]["source"], "external");
-    let data = STANDARD
-        .decode(tracks[0]["data_b64"].as_str().unwrap())
-        .unwrap();
-    assert_eq!(data, b"visible".to_vec());
+    check_sidecars_only(&app);
 }
 
 #[test]
