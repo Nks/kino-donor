@@ -222,6 +222,45 @@ fn serve_parser_strict_integers_and_defaults() {
 }
 
 #[test]
+fn serve_parser_sidecars_only_defaults_and_broken_values() {
+    let cases: &[(&[u8], bool)] = &[
+        (br#"{"op":"extract_subs","path":"movie.mkv"}"#, false),
+        (
+            br#"{"op":"extract_subs","path":"movie.mkv","sidecars_only":null}"#,
+            false,
+        ),
+        (
+            br#"{"op":"extract_subs","path":"movie.mkv","sidecars_only":false}"#,
+            false,
+        ),
+        (
+            br#"{"op":"extract_subs","path":"movie.mkv","sidecars_only":true}"#,
+            true,
+        ),
+        (
+            br#"{"op":"extract_subs","path":"movie.mkv","sidecars_only":"true"}"#,
+            true,
+        ),
+        (
+            br#"{"op":"extract_subs","path":"movie.mkv","sidecars_only":1}"#,
+            true,
+        ),
+        (
+            br#"{"op":"extract_subs","path":"movie.mkv","sidecars_only":[]}"#,
+            true,
+        ),
+    ];
+    for &(line, expected) in cases {
+        match parse(line).unwrap() {
+            Command::ExtractSubs { sidecars_only, .. } => {
+                assert_eq!(sidecars_only, expected, "line: {line:?}");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+}
+
+#[test]
 fn serve_parser_enforces_line_limit() {
     let mut line = br#"{"op":"ping"}"#.to_vec();
     line.resize(8 * 1024, b' ');

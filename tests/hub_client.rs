@@ -1118,6 +1118,7 @@ fn hub_heartbeat_body_matches_publish_file() {
     assert_eq!(parsed["rtt_ms"], 12.3);
     assert_eq!(parsed["scanning"], false);
     assert_eq!(parsed["observed_mbps"], 250.0);
+    assert_eq!(parsed["sidecars_only"], true);
     assert_eq!(
         parsed["items"],
         serde_json::from_slice::<serde_json::Value>(&publish_bytes).unwrap()
@@ -1140,6 +1141,7 @@ fn hub_heartbeat_body_matches_publish_file() {
     let parsed: serde_json::Value = serde_json::from_slice(&requests[1].body).unwrap();
     assert!(parsed.get("items").is_none());
     assert_eq!(parsed["scanning"], true);
+    assert_eq!(parsed["sidecars_only"], true);
 }
 
 #[test]
