@@ -271,7 +271,7 @@ The notes of each release contain this command with the right values:
 
 ```sh
 cosign verify \
-  --certificate-identity 'https://github.com/Nks/kino-donor/.github/workflows/release.yml@refs/tags/v3.0.0' \
+  --certificate-identity 'https://github.com/Nks/kino-donor/.github/workflows/release.yml@refs/tags/v3.1.0' \
   --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
   'ghcr.io/nks/kino-donor@sha256:<digest>'
 ```

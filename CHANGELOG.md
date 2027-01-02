@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 3.1.0
 
 - The hub can ask for only the subtitle files beside a film, without reading the film.
 
